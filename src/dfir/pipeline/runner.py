@@ -24,6 +24,7 @@ from dfir.store.loader import delete_rows, load_rows
 
 _OK = ("done", "partial")
 _POLL_S = 0.02
+_STARTUP_GUARD_S = 120  # spawn + imports must finish within this, no 'started' otherwise
 
 
 @dataclass
@@ -41,8 +42,9 @@ def _child(conn, parser_name: str, module: str, item: EvidenceItem, ctx: StepCon
 
         if module:
             importlib.import_module(module)
-        out = get_parser(parser_name).run(item, ctx)
-        conn.send(("ok", out))
+        parser = get_parser(parser_name)
+        conn.send(("started", None))  # imports done: the parent starts the step clock now
+        conn.send(("ok", parser.run(item, ctx)))
     except BaseException as e:  # noqa: BLE001
         conn.send(("err", f"{type(e).__name__}: {e}"))
     finally:
@@ -130,7 +132,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
     mpctx = mp.get_context("spawn")
     workers = max(1, settings.workers)
     ready: list = []  # (key, item, st, ctx, module)
-    running: list = []  # [key, item, st, proc, conn, started_at]
+    running: list = []  # [key, item, st, proc, conn, spawned_at, run_started_at | None]
     try:
         while todo or ready or running:
             progressed = True
@@ -171,7 +173,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
                 except Exception as e:  # noqa: BLE001
                     fail_unrun(key, item, st, f"could not start worker: {type(e).__name__}: {e}")
                     continue
-                running.append([key, item, st, proc, parent_conn, time.monotonic()])
+                running.append([key, item, st, proc, parent_conn, time.monotonic(), None])
             if not running:
                 if not ready:
                     for key in list(todo):  # unsatisfiable (cycle)
@@ -180,19 +182,25 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
                 continue
             time.sleep(_POLL_S)
             for r in list(running):
-                key, item, st, proc, conn, started = r
+                key, item, st, proc, conn, spawned, run_started = r
                 msg = None
-                try:
-                    if conn.poll():
-                        msg = conn.recv()
-                except (EOFError, OSError):
-                    msg = None
-                if msg is None and not proc.is_alive():
-                    try:  # result may have landed just before exit
-                        if conn.poll():
-                            msg = conn.recv()
+                eof = False
+
+                def drain():
+                    nonlocal msg, eof
+                    try:
+                        while msg is None and conn.poll():
+                            m = conn.recv()
+                            if m[0] == "started":
+                                r[6] = time.monotonic()
+                            else:
+                                msg = m
                     except (EOFError, OSError):
-                        msg = None
+                        eof = True
+
+                drain()
+                if msg is None and not proc.is_alive():
+                    drain()  # result may have landed just before exit
                     if msg is None:
                         proc.join(5)
                         running.remove(r)
@@ -209,11 +217,17 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
                         complete(key, item, st, msg[1])
                     else:
                         fail_unrun(key, item, st, msg[1])
-                elif time.monotonic() - started > settings.step_timeout_s:
+                elif r[6] is not None and time.monotonic() - r[6] > settings.step_timeout_s:
                     running.remove(r)
                     _stop(proc)
                     conn.close()
                     fail_unrun(key, item, st, f"timeout after {settings.step_timeout_s}s")
+                elif r[6] is None and time.monotonic() - spawned > _STARTUP_GUARD_S:
+                    running.remove(r)
+                    _stop(proc)
+                    conn.close()
+                    fail_unrun(key, item, st,
+                               f"worker failed to start within {_STARTUP_GUARD_S}s")
     finally:
         for r in running:  # abnormal exit: never leave children behind
             _stop(r[3])

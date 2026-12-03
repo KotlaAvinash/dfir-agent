@@ -51,7 +51,7 @@ class Sleep2Parser:
     name = "sleep2_parser"
 
     def run(self, item, ctx):
-        time.sleep(2)
+        time.sleep(1)
         return StepOutput("done", None, {}, [])
 
 
@@ -60,7 +60,7 @@ class HangParser:
     name = "hang_parser"
 
     def run(self, item, ctx):
-        time.sleep(120)
+        time.sleep(60)
         return StepOutput("done", None, {}, [])
 
 

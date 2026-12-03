@@ -9,8 +9,11 @@ if (-not (Get-Command py -ErrorAction SilentlyContinue) -or -not (py -3.12 --ver
 if (-not (Test-Path .venv)) { py -3.12 -m venv .venv }
 $py = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 & $py -m pip install --upgrade pip
+if ($LASTEXITCODE -ne 0) { throw 'pip upgrade failed' }
 & $py -m pip install -e '.[dev]'
+if ($LASTEXITCODE -ne 0) { throw 'pip install failed' }
 & $py -m pip freeze --exclude-editable | Out-File -Encoding ascii requirements.lock
+if ($LASTEXITCODE -ne 0) { throw 'pip freeze failed' }
 
 $hayDir = Join-Path $PSScriptRoot 'tools\hayabusa'
 $hayExe = Join-Path $hayDir 'hayabusa.exe'
@@ -31,6 +34,9 @@ if (-not (Test-Path $hayExe)) {
 
 Push-Location $hayDir
 & $hayExe update-rules
+$rc = $LASTEXITCODE
 Pop-Location
+if ($rc -ne 0) { throw "hayabusa update-rules failed (exit $rc)" }
 
 & $py -m dfir.doctor
+exit $LASTEXITCODE

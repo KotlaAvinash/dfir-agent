@@ -24,10 +24,14 @@ def _check_import(module: str, name: str) -> ToolCheck:
         return ToolCheck(name, False, f"import failed: {e}")
 
 
+def python_version_ok(v: tuple[int, int]) -> bool:
+    return (3, 11) <= tuple(v[:2]) < (3, 14)
+
+
 def check_tools(settings: Settings) -> list[ToolCheck]:
     checks = []
     v = sys.version_info
-    checks.append(ToolCheck("python", v >= (3, 12), f"{v.major}.{v.minor}.{v.micro}"))
+    checks.append(ToolCheck("python", python_version_ok((v.major, v.minor)), f"{v.major}.{v.minor}.{v.micro}"))
     checks.append(_check_import("dissect.target", "dissect"))
     checks.append(_check_import("duckdb", "duckdb"))
 

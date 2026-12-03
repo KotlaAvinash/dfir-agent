@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dfir"
+version = "0.1.0"
+description = "Autonomous DFIR agent"
+requires-python = ">=3.12,<3.13"
+dependencies = ["dissect", "duckdb", "pyyaml", "typer", "anthropic", "openai"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+dfir = "dfir.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: slow tests (real tools / large inputs)"]

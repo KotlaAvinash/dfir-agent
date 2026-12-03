@@ -81,3 +81,12 @@ def test_router_all_fail_lists_each_provider(ypath, altenv):
 def test_router_unknown_role(ypath):
     with pytest.raises(ModelError):
         Router(ypath, factories={}).for_role("nope")
+
+
+def test_router_programming_errors_propagate(ypath, altenv):
+    class Buggy(Failing):
+        def step(self, user_text=None, tool_results=None):
+            raise KeyError("bug")
+    r = Router(ypath, factories={"a": lambda c: Buggy(), "b": lambda c: FakeModel([OK()])})
+    with pytest.raises(KeyError):
+        r.for_role("lead").start("s", []).step(user_text="x")

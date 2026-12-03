@@ -98,7 +98,7 @@ def test_anthropic_pause_turn_auto_resends():
     t = conv.step(user_text="go")
     assert len(stub.requests) == 2
     assert stub.requests[1]["messages"][-1] == {"role": "assistant", "content": p.content}
-    assert t.stop == "end" and t.text == "part2"
+    assert t.stop == "end" and t.text == "part1 part2"
     assert t.usage == {"input_tokens": 4, "output_tokens": 6}
 
 
@@ -194,3 +194,22 @@ def test_fake_model_script_and_exception():
         conv.step(tool_results=[ToolResult("1", "r")])
     assert f.calls[0]["user_text"] == "x" and f.calls[1]["tool_results"][0].call_id == "1"
     assert f.name == "fake"
+
+
+def test_anthropic_missing_credentials_is_model_error(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    conv = AnthropicModel("m").start("s", [])
+    with pytest.raises(ModelError, match="ANTHROPIC_API_KEY"):
+        conv.step(user_text="go")
+
+
+def test_openai_empty_reply_content_is_empty_string_and_error_prefix():
+    stub = StubOpenAI([oai_resp(tool_calls=[oai_call("c1", "sql", "{}")], finish="tool_calls"),
+                       oai_resp(content=None)])
+    conv = OpenAICompatModel("m", "u", "k", client=stub).start("s", [SQL_SPEC])
+    conv.step(user_text="go")
+    conv.step(tool_results=[ToolResult("c1", "bad", is_error=True)])
+    msgs = stub.requests[1]["messages"]
+    assert msgs[3]["content"] == "ERROR: bad"
+    assert conv.history[-1] == {"role": "assistant", "content": ""}

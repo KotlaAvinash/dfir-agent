@@ -75,9 +75,6 @@ class FallbackConversation:
             except ModelError as e:
                 errors.append(f"{provider}: {e}")
                 continue
-            except Exception as e:  # construction/credential failures
-                errors.append(f"{provider}: {type(e).__name__}: {e}")
-                continue
             self._bound = conv
             self.model_name = getattr(model, "name", provider)
             return turn

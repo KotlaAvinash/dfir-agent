@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import anthropic
 
@@ -46,12 +47,15 @@ class AnthropicConversation:
             self.history.append({"role": "user", "content": blocks})
 
         in_tok = out_tok = 0
+        text_parts: list[str] = []
         for _ in range(_MAX_PAUSES):
             resp = self._create()
             usage = getattr(resp, "usage", None)
             in_tok += getattr(usage, "input_tokens", 0) or 0
             out_tok += getattr(usage, "output_tokens", 0) or 0
             self.history.append({"role": "assistant", "content": resp.content})
+            if resp.stop_reason != "refusal":
+                text_parts += [b.text for b in resp.content if b.type == "text"]
             if resp.stop_reason != "pause_turn":
                 break
         else:
@@ -60,12 +64,10 @@ class AnthropicConversation:
         stop = _STOP.get(resp.stop_reason)
         if stop is None:
             raise ModelError(f"anthropic: unexpected stop_reason {resp.stop_reason!r}")
-        text_parts, calls = [], []
+        calls = []
         if stop != "refusal":
             for b in resp.content:
-                if b.type == "text":
-                    text_parts.append(b.text)
-                elif b.type == "tool_use":
+                if b.type == "tool_use":
                     args = b.input
                     if isinstance(args, str):
                         try:
@@ -86,6 +88,8 @@ class AnthropicModel:
     @property
     def client(self):
         if self._client is None:
+            if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
+                raise ModelError("anthropic: no credentials; set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN")
             self._client = anthropic.Anthropic(max_retries=3)
         return self._client
 

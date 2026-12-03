@@ -62,7 +62,7 @@ class OpenAIConversation:
             if native:
                 for r in tool_results:
                     self.history.append({"role": "tool", "tool_call_id": r.call_id,
-                                         "content": r.content})
+                                         "content": ("ERROR: " + r.content) if r.is_error else r.content})
             else:
                 body = "\n".join(
                     f"[{r.call_id}]{' ERROR' if r.is_error else ''}: {r.content}"
@@ -82,7 +82,7 @@ class OpenAIConversation:
 
         raw_calls = getattr(msg, "tool_calls", None) or []
         if native:
-            asst: dict = {"role": "assistant", "content": content or None}
+            asst: dict = {"role": "assistant", "content": content}
             calls = []
             if raw_calls:
                 asst["tool_calls"] = [{"id": c.id, "type": "function", "function": {

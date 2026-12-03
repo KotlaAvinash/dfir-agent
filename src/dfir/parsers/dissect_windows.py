@@ -165,12 +165,15 @@ class DissectWindows:
             return self._run(item, ctx, holder)
         finally:
             for t in holder:
-                close = getattr(t, "close", None)
-                if callable(close):
-                    try:
+                # dissect's Target.__getattr__ resolves unknown names as plugin
+                # functions and raises PluginNotFoundError (not AttributeError),
+                # so the lookup itself must be guarded, not only the call.
+                try:
+                    close = getattr(t, "close", None)
+                    if callable(close):
                         close()
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
 
     def _run(self, item: EvidenceItem, ctx: StepContext, holder: list) -> StepOutput:
         try:

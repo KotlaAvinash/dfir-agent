@@ -127,6 +127,12 @@ class _FakeTarget:
         t.fs = _FS(cls.with_logs)
         return t
 
+    def __getattr__(self, attr):
+        # Mirror dissect.target.Target: unknown attributes are resolved as plugin
+        # functions and raise PluginNotFoundError (not AttributeError).
+        from dissect.target.exceptions import PluginNotFoundError
+        raise PluginNotFoundError(f"Can't find plugin with function `{attr}`")
+
     def get_function(self, name):
         from dissect.target.exceptions import UnsupportedPluginError
         spec = self.plugins[name]
@@ -154,6 +160,14 @@ def _setup(tmp_path, plugins, monkeypatch, osname="windows", logs=True):
     ctx = StepContext(case_dir=tmp_path, work_dir=tmp_path / "work", settings=st)
     item = EvidenceItem(evidence_id="E001", path=tmp_path / "x.E01")
     return item, ctx
+
+
+def test_target_without_close_does_not_fail_step(tmp_path, monkeypatch):
+    # Regression: real dissect Targets raise PluginNotFoundError for unknown
+    # attributes such as `close`; cleanup must not turn a good parse into a failure.
+    item, ctx = _setup(tmp_path, {"prefetch": _gen_ok}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert out.status == "done", out.notes
 
 
 def test_run_partial_with_skips_and_midstream_errors(tmp_path, monkeypatch):

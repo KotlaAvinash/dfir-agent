@@ -72,3 +72,12 @@ class CrashParser:
         import os
 
         os._exit(3)
+
+
+@register
+class CtxParser:
+    name = "ctx_parser"
+
+    def run(self, item, ctx):
+        return StepOutput("done", None, {"work_dir": str(ctx.work_dir), "case_dir": str(ctx.case_dir),
+                                         "dep": ctx.dep_artifacts}, [])

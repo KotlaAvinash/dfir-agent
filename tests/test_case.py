@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 from dfir.case import Case
 from dfir.custody import Custody
@@ -40,3 +41,12 @@ def test_case_open_rejects_unsafe_ids(tmp_path, bad):
 
 def test_case_open_accepts_spaces(tmp_path):
     assert Case.open(tmp_path, "t 1").dir == tmp_path / "t 1"
+
+
+def test_case_dir_is_absolute_for_relative_root(tmp_path, monkeypatch):
+    # Regression (C1): a relative --cases-dir leaked relative paths into tool argv.
+    monkeypatch.chdir(tmp_path)
+    c = Case.open(Path("cases"), "rel")
+    assert c.dir.is_absolute() and c.dir == (tmp_path / "cases" / "rel").resolve()
+    assert c.work_dir.is_absolute()
+    assert Case.validate_id(Path("cases"), "rel").is_absolute()

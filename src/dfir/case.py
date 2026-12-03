@@ -38,7 +38,7 @@ class Case:
         target = (root_r / case_id).resolve()
         if target.parent != root_r:
             raise bad(f"does not resolve directly under {root_r}")
-        return Path(root) / case_id
+        return root_r / case_id  # absolute: tool argv / cwd changes must not reinterpret it
 
     @classmethod
     def open(cls, root: Path, case_id: str) -> "Case":

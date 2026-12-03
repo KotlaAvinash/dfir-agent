@@ -24,9 +24,13 @@ csv.field_size_limit(1 << 28)  # Details / ExtraFieldInfo can be very large
 
 
 def build_argv(exe: Path, evtx_dir: Path, out_csv: Path) -> list[str]:
-    """Exact hayabusa command line: non-interactive, UTC, verbose profile, no rule update."""
-    return [str(exe), SUBCOMMAND,
-            "-d", str(evtx_dir), "-o", str(out_csv),
+    """Exact hayabusa command line: non-interactive, UTC, verbose profile, no rule update.
+
+    Paths are made absolute: hayabusa runs with cwd = its own directory (so it finds
+    ./rules and ./config), where relative case paths would resolve to the wrong place.
+    """
+    return [str(Path(exe).resolve()), SUBCOMMAND,
+            "-d", str(Path(evtx_dir).resolve()), "-o", str(Path(out_csv).resolve()),
             "-p", "verbose",
             "-U",   # UTC timestamps
             "-w",   # no wizard prompt
@@ -106,22 +110,23 @@ class Hayabusa:
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         evtx_dir_s = (ctx.dep_artifacts.get("dissect_windows") or {}).get("evtx_dir")
-        evtx_dir = Path(evtx_dir_s) if evtx_dir_s else None
+        evtx_dir = Path(evtx_dir_s).resolve() if evtx_dir_s else None
         has_evtx = False
         if evtx_dir is not None and evtx_dir.is_dir():
             has_evtx = any(f.is_file() and f.suffix.lower() == ".evtx" for f in evtx_dir.iterdir())
         if not has_evtx:
             return StepOutput("failed", notes=["no EVTX to scan"], tool="hayabusa")
 
-        exe = Path(ctx.settings.tools.get("hayabusa", ""))
+        exe = Path(ctx.settings.tools.get("hayabusa", "")).resolve()
         if not exe.is_file():
             return StepOutput("failed", notes=[f"hayabusa executable not found: {exe}"],
                               tool="hayabusa")
         version = _tool_version(exe)
 
-        ctx.work_dir.mkdir(parents=True, exist_ok=True)
-        out_csv = ctx.work_dir / "hayabusa.csv"
-        log = ctx.work_dir / "hayabusa.log"
+        work = Path(ctx.work_dir).resolve()
+        work.mkdir(parents=True, exist_ok=True)
+        out_csv = work / "hayabusa.csv"
+        log = work / "hayabusa.log"
         out_csv.unlink(missing_ok=True)
         timeout = max(_MIN_TIMEOUT_S, int(ctx.settings.step_timeout_s) - 60)
         argv = build_argv(exe, evtx_dir, out_csv)  # relative ./rules resolves against cwd
@@ -141,7 +146,7 @@ class Hayabusa:
             return StepOutput("failed", tool="hayabusa", tool_version=version,
                               notes=[f"hayabusa exited {proc.returncode}: {_log_tail(log)}"])
 
-        rows_file = ctx.work_dir / "rows.jsonl"
+        rows_file = work / "rows.jsonl"
         n = 0
         notes: list[str] = []
         try:

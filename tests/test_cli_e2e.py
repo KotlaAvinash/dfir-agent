@@ -216,3 +216,17 @@ def test_real_e2e(tmp_path):
     assert (case_dir / "report" / "report.md").exists()
     findings = json.loads((case_dir / "report" / "findings.json").read_text(encoding="utf-8"))
     assert len(findings) >= 1 and all(f["event_ids"] for f in findings)
+
+
+def test_default_relative_cases_dir_gives_absolute_step_paths(env, monkeypatch):
+    # Regression (C1): the default --cases-dir is relative; tools (hayabusa) run with
+    # another cwd, so every path handed to a step must be absolute.
+    tmp_path, ev, brief, cfg = env
+    monkeypatch.setattr(runner, "load_playbook",
+                        lambda name: Playbook(name, [PlaybookStep("ctx", "ctx_parser")]))
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case", "rel", str(ev))
+    assert res.exit_code == 0, res.output
+    arts = json.loads((tmp_path / "cases" / "rel" / "state" / "artifacts.json").read_text(encoding="utf-8"))
+    a = arts["E001"]["ctx"]
+    assert Path(a["work_dir"]).is_absolute() and Path(a["case_dir"]).is_absolute()

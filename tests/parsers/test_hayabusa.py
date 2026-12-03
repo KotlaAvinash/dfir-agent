@@ -180,3 +180,30 @@ def test_real_hayabusa_on_exported_evtx(tmp_path):
     assert text == "" or text.startswith('"Timestamp","RuleTitle"')
     rows = [json.loads(x) for x in out.rows_file.read_text(encoding="utf-8").splitlines()]
     assert all(r["kind"] == "detection" and r["event"]["ts_utc"].endswith("+00:00") for r in rows)
+
+
+def test_relative_paths_become_absolute_in_argv(tmp_path, monkeypatch):
+    # Regression (C1): hayabusa runs with cwd=its own dir, so relative -d/-o resolved
+    # under tools/hayabusa and it reported "No .evtx files were found".
+    monkeypatch.chdir(tmp_path)
+    rel_evtx = Path("cases") / "c" / "work" / "E001" / "evtx"
+    rel_evtx.mkdir(parents=True)
+    (rel_evtx / "Security.evtx").write_bytes(b"x")
+    fake = _Fake(0, FIXTURE.read_text(encoding="utf-8"))
+    monkeypatch.setattr(hb.subprocess, "run", fake)
+    st = Settings(workers=1, tools={"hayabusa": REAL_EXE}, step_timeout_s=7200)
+    ctx = StepContext(case_dir=Path("cases") / "c", work_dir=Path("cases") / "c" / "work" / "E001" / "hb",
+                      settings=st, dep_artifacts={"dissect_windows": {"evtx_dir": str(rel_evtx)}})
+    out = Hayabusa().run(EvidenceItem(evidence_id="E001", path=Path("x.E01")), ctx)
+    assert out.status == "done", out.notes
+    argv = [c for c in fake.calls if c[0][1] == "dfir-timeline"][0][0]
+    d, o = Path(argv[argv.index("-d") + 1]), Path(argv[argv.index("-o") + 1])
+    assert d.is_absolute() and d == rel_evtx.resolve()
+    assert o.is_absolute() and o.parent == (tmp_path / "cases" / "c" / "work" / "E001" / "hb").resolve()
+
+
+def test_build_argv_resolves_paths(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    a = build_argv(Path("C:/h/hayabusa.exe"), Path("rel/evtx"), Path("rel/o.csv"))
+    assert a[a.index("-d") + 1] == str(tmp_path.resolve() / "rel" / "evtx")
+    assert a[a.index("-o") + 1] == str(tmp_path.resolve() / "rel" / "o.csv")

@@ -1,0 +1,163 @@
+"""Hayabusa: scan extracted EVTX with Sigma rules and emit detection rows."""
+from __future__ import annotations
+
+import csv
+import json
+import re
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+from dfir.intake.manifest import EvidenceItem
+from dfir.pipeline.base import StepContext, StepOutput, register
+
+# Hayabusa 4.5.1 renamed ``csv-timeline`` to ``dfir-timeline`` (CSV is still its default output).
+SUBCOMMAND = "dfir-timeline"
+_MITRE = re.compile(r"T\d{4}(?:\.\d{3})?")
+_VERSION = re.compile(r"Hayabusa\s+v?(\d+(?:\.\d+)+)", re.IGNORECASE)
+_SEVERITY = {"info": "info", "informational": "info", "low": "low", "med": "medium",
+             "medium": "medium", "high": "high", "crit": "critical", "critical": "critical"}
+_MIN_TIMEOUT_S = 60
+
+csv.field_size_limit(1 << 28)  # Details / ExtraFieldInfo can be very large
+
+
+def build_argv(exe: Path, evtx_dir: Path, out_csv: Path) -> list[str]:
+    """Exact hayabusa command line: non-interactive, UTC, verbose profile, no rule update."""
+    return [str(exe), SUBCOMMAND,
+            "-d", str(evtx_dir), "-o", str(out_csv),
+            "-p", "verbose",
+            "-U",   # UTC timestamps
+            "-w",   # no wizard prompt
+            "-C",   # overwrite output
+            "-q",   # no banner
+            "-K",   # no colour
+            "-N",   # no results summary
+            "-Q"]   # do not write error logs outside our work dir
+
+
+def _ts_utc(s: str) -> str | None:
+    s = (s or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f %z", "%Y-%m-%d %H:%M:%S %z"):
+        try:
+            return datetime.strptime(s, fmt).astimezone(timezone.utc).isoformat()
+        except ValueError:
+            pass
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def csv_to_rows(csv_path: Path, evidence_id: str) -> Iterator[dict]:
+    """Stream a Hayabusa verbose CSV as ``kind: detection`` rows."""
+    with Path(csv_path).open("r", encoding="utf-8-sig", newline="") as fh:
+        for rec in csv.DictReader(fh):
+            title = rec.get("RuleTitle") or ""
+            channel, eid = rec.get("Channel") or "", rec.get("EventID") or ""
+            tags = f"{rec.get('MitreTags') or ''} {rec.get('MitreTactics') or ''}"
+            mitre = list(dict.fromkeys(_MITRE.findall(tags)))
+            level = (rec.get("Level") or "").strip().lower()
+            yield {
+                "kind": "detection",
+                "rule_id": rec.get("RuleID") or title,
+                "rule_name": title,
+                "severity": _SEVERITY.get(level, "info"),
+                "mitre": mitre,
+                "event": {
+                    "ts_utc": _ts_utc(rec.get("Timestamp") or ""),
+                    "host": rec.get("Computer") or None,
+                    "artifact": "hayabusa",
+                    "event_type": f"{channel}:{eid}",
+                    "message": f"{title} | {rec.get('Details') or ''}",
+                    "extra": {k: v for k, v in rec.items() if k is not None},
+                    "raw_ref": f"{evidence_id}:{channel}:{eid}#{rec.get('RecordID') or ''}",
+                },
+            }
+
+
+def _tool_version(exe: Path) -> str:
+    try:
+        p = subprocess.run([str(exe), "help"], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL, cwd=str(exe.parent))
+        m = _VERSION.search((p.stdout or "") + (p.stderr or ""))
+        return m.group(1) if m else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _log_tail(log: Path, n: int = 8) -> str:
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return " / ".join(x.strip() for x in lines[-n:] if x.strip())
+
+
+@register
+class Hayabusa:
+    name = "hayabusa"
+
+    def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
+        evtx_dir_s = (ctx.dep_artifacts.get("dissect_windows") or {}).get("evtx_dir")
+        evtx_dir = Path(evtx_dir_s) if evtx_dir_s else None
+        has_evtx = False
+        if evtx_dir is not None and evtx_dir.is_dir():
+            has_evtx = any(f.is_file() and f.suffix.lower() == ".evtx" for f in evtx_dir.iterdir())
+        if not has_evtx:
+            return StepOutput("failed", notes=["no EVTX to scan"], tool="hayabusa")
+
+        exe = Path(ctx.settings.tools.get("hayabusa", ""))
+        if not exe.is_file():
+            return StepOutput("failed", notes=[f"hayabusa executable not found: {exe}"],
+                              tool="hayabusa")
+        version = _tool_version(exe)
+
+        ctx.work_dir.mkdir(parents=True, exist_ok=True)
+        out_csv = ctx.work_dir / "hayabusa.csv"
+        log = ctx.work_dir / "hayabusa.log"
+        out_csv.unlink(missing_ok=True)
+        timeout = max(_MIN_TIMEOUT_S, int(ctx.settings.step_timeout_s) - 60)
+        argv = build_argv(exe, evtx_dir, out_csv)  # relative ./rules resolves against cwd
+        try:
+            with log.open("w", encoding="utf-8", errors="replace") as lf:
+                proc = subprocess.run(argv, timeout=timeout, stdout=lf, stderr=lf,
+                                      stdin=subprocess.DEVNULL, cwd=str(exe.parent))
+        except subprocess.TimeoutExpired:
+            return StepOutput("failed", notes=[f"hayabusa timed out after {timeout}s"],
+                              tool="hayabusa", tool_version=version)
+        except OSError as e:
+            return StepOutput("failed", notes=[f"hayabusa could not start: {e}"],
+                              tool="hayabusa", tool_version=version)
+
+        have_csv = out_csv.is_file() and out_csv.stat().st_size > 0
+        if proc.returncode != 0 and not have_csv:
+            return StepOutput("failed", tool="hayabusa", tool_version=version,
+                              notes=[f"hayabusa exited {proc.returncode}: {_log_tail(log)}"])
+
+        rows_file = ctx.work_dir / "rows.jsonl"
+        n = 0
+        notes: list[str] = []
+        try:
+            with rows_file.open("w", encoding="utf-8", newline="\n") as out:
+                if have_csv:
+                    for row in csv_to_rows(out_csv, item.evidence_id):
+                        out.write(json.dumps(row, ensure_ascii=True) + "\n")
+                        n += 1
+        except (OSError, csv.Error, UnicodeDecodeError) as e:
+            return StepOutput("failed", tool="hayabusa", tool_version=version,
+                              notes=[f"could not read hayabusa CSV: {e}"])
+        status = "done"
+        if proc.returncode != 0:
+            status = "partial"
+            notes.append(f"hayabusa exited {proc.returncode}: {_log_tail(log)}")
+        if n == 0:
+            notes.append("no detections")
+        return StepOutput(status, rows_file, {"csv": str(out_csv), "log": str(log)}, notes,
+                          tool="hayabusa", tool_version=version)

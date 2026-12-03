@@ -1,0 +1,37 @@
+{
+  "prefetch": {
+    "ts": "2024-03-01T10:00:00+00:00",
+    "name": "EVIL.EXE",
+    "path": "C:\\Users\\bob\\AppData\\Local\\Temp\\evil.exe",
+    "run_count": 3,
+    "hostname": "WS01",
+    "domain": null,
+    "_source": "sysvol/windows/prefetch/EVIL.EXE-ABCD1234.pf",
+    "_classification": null,
+    "_version": 1
+  },
+  "evtx": {
+    "ts": "2024-03-01T10:05:00+02:00",
+    "Provider_Name": "Microsoft-Windows-Security-Auditing",
+    "EventID": 4624,
+    "RecordID": 777,
+    "record_id": 777,
+    "username": "WS01\\bob",
+    "source": "sysvol/windows/system32/winevt/logs/Security.evtx",
+    "pid": 4321,
+    "_source": "sysvol/windows/system32/winevt/logs/Security.evtx"
+  },
+  "runkeys": {
+    "ts": "2024-03-01T09:00:00+00:00",
+    "name": "Updater",
+    "path": "C:\\ProgramData\\upd.exe",
+    "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+    "hostname": "WS01"
+  },
+  "users": {
+    "name": "bob",
+    "sid": "S-1-5-21-1-2-3-1001",
+    "home": "C:\\Users\\bob",
+    "user_id": "S-1-5-21-1-2-3-1001"
+  }
+}

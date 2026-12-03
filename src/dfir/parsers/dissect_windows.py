@@ -1,0 +1,202 @@
+"""Windows evidence via dissect.target: plugin records -> event rows, plus EVTX extraction."""
+from __future__ import annotations
+
+import importlib.metadata
+import json
+import math
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+
+from dissect.target.target import Target
+
+from dfir.intake.manifest import EvidenceItem
+from dfir.pipeline.base import StepContext, StepOutput, register
+
+_TS_PRIORITY = ("ts",)
+_USER_KEYS = ("username", "user", "user_id")
+_PATH_KEYS = ("path", "target_path", "filename", "source")
+_MSG_SKIP = {"hostname", "domain"}
+_MAX_MSG_FIELDS = 8
+_EVTX_DIRS = ("sysvol/windows/system32/winevt/logs", "c:/windows/system32/winevt/logs")
+
+
+def _json_safe(v):
+    if v is None or isinstance(v, (bool, str)):
+        return v
+    if isinstance(v, int):
+        return int(v)
+    if isinstance(v, float):
+        return v if math.isfinite(v) else str(v)
+    if isinstance(v, datetime):
+        return v.isoformat()
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return bytes(v).hex()
+    if isinstance(v, dict):
+        return {str(k): _json_safe(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return [_json_safe(x) for x in v]
+    return str(v)
+
+
+def _utc(dt: datetime) -> tuple[str, str]:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat(), "UTC"
+    return dt.astimezone(timezone.utc).isoformat(), str(dt.tzinfo)
+
+
+def _first(rec: dict, keys):
+    for k in keys:
+        v = rec.get(k)
+        if v not in (None, ""):
+            return v
+    return None
+
+
+def _int_or_none(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def record_to_row(rec: dict, plugin: str, evidence_id: str, host: str) -> dict:
+    """Pure conversion of one dissect record (as a dict) to a store event row."""
+    ts = rec.get("ts")
+    if isinstance(ts, str):  # e.g. records round-tripped through JSON
+        try:
+            ts = datetime.fromisoformat(ts)
+        except ValueError:
+            ts = None
+    if not isinstance(ts, datetime):
+        ts = next((v for k, v in rec.items()
+                   if not k.startswith("_") and isinstance(v, datetime)), None)
+    ts_utc, tz = _utc(ts) if ts is not None else (None, None)
+
+    user = _first(rec, _USER_KEYS)
+    obj = _first(rec, _PATH_KEYS)
+    shown = [(k, v) for k, v in rec.items()
+             if not k.startswith("_") and v is not None and k not in _MSG_SKIP]
+    message = f"{plugin}: " + " ".join(
+        f"{k}={_json_safe(v)}" for k, v in shown[:_MAX_MSG_FIELDS])
+    extra = {k: _json_safe(v) for k, v in rec.items()
+             if not k.startswith("_") or k == "_source"}
+    src = rec.get("_source") or rec.get("path") or ""
+    ref = rec.get("record_id") or rec.get("offset") or ""
+    return {
+        "kind": "event",
+        "ts_utc": ts_utc,
+        "ts_source_tz": tz,
+        "host": host,
+        "artifact": plugin,
+        "event_type": plugin,
+        "user": None if user is None else str(user),
+        "process": rec.get("name") if plugin == "prefetch" and rec.get("name") else None,
+        "pid": _int_or_none(rec.get("pid")),
+        "parent_process": None,
+        "src_ip": None,
+        "dst_ip": None,
+        "object_path": None if obj is None else str(obj),
+        "action": None,
+        "message": message,
+        "extra": extra,
+        "raw_ref": f"{evidence_id}:{plugin}:{src}#{ref}",
+    }
+
+
+def _call_plugin(target, name: str):
+    p, func = target.get_function(name)
+    if isinstance(func, property):
+        return func.__get__(p)
+    return func()
+
+
+def _extract_evtx(target, dest: Path, notes: list[str]) -> int:
+    dest.mkdir(parents=True, exist_ok=True)
+    n = 0
+    for d in _EVTX_DIRS:
+        try:
+            logs = target.fs.path(d)
+            if not logs.is_dir():
+                continue
+            for f in logs.iterdir():
+                if f.suffix.lower() != ".evtx":
+                    continue
+                try:
+                    with f.open("rb") as src, (dest / f.name).open("wb") as out:
+                        shutil.copyfileobj(src, out)
+                    n += 1
+                except Exception as e:  # one unreadable log must not stop the rest
+                    notes.append(f"evtx {f.name} not copied: {e}")
+            break
+        except Exception as e:
+            notes.append(f"evtx dir {d} unreadable: {e}")
+    if n == 0:
+        notes.append("no evtx logs found under winevt/logs")
+    return n
+
+
+@register
+class DissectWindows:
+    name = "dissect_windows"
+
+    def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
+        try:
+            version = importlib.metadata.version("dissect.target")
+        except Exception:
+            version = ""
+        tool = "dissect.target"
+        try:
+            target = Target.open(item.path)
+        except Exception as e:
+            return StepOutput("failed", notes=[f"could not open image: {e}"],
+                              tool=tool, tool_version=version)
+        os_name = str(getattr(target, "os", "") or "")
+        if os_name != "windows":
+            return StepOutput("failed", notes=[f"OS detected: {os_name}; M1 supports windows only"],
+                              tool=tool, tool_version=version)
+        try:
+            host = str(target.hostname or "") or item.evidence_id
+        except Exception:
+            host = item.evidence_id
+
+        ctx.work_dir.mkdir(parents=True, exist_ok=True)
+        rows_file = ctx.work_dir / "rows.jsonl"
+        notes: list[str] = []
+        total = 0
+        skipped = False
+        with rows_file.open("w", encoding="utf-8", newline="\n") as out:
+            for plugin in ctx.settings.dissect_plugins_fast:
+                n = 0
+                try:
+                    it = iter(_call_plugin(target, plugin))
+                    while True:
+                        try:
+                            rec = next(it)
+                        except StopIteration:
+                            break
+                        row = record_to_row(rec._asdict() if hasattr(rec, "_asdict") else dict(rec),
+                                            plugin, item.evidence_id, host)
+                        out.write(json.dumps(row, ensure_ascii=True) + "\n")
+                        n += 1
+                except Exception as e:
+                    skipped = True
+                    if n:
+                        notes.append(f"plugin {plugin} stopped after {n} records: {e}")
+                    else:
+                        notes.append(f"plugin {plugin} skipped: {e}")
+                total += n
+
+        evtx_dir = ctx.work_dir / "evtx"
+        try:
+            _extract_evtx(target, evtx_dir, notes)
+        except Exception as e:
+            evtx_dir.mkdir(parents=True, exist_ok=True)
+            notes.append(f"evtx extraction failed: {e}")
+
+        if total == 0:
+            status = "failed"
+        else:
+            status = "partial" if skipped else "done"
+        return StepOutput(status, rows_file, {"evtx_dir": str(evtx_dir), "host": host},
+                          notes, tool=tool, tool_version=version)

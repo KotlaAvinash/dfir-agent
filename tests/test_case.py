@@ -25,3 +25,18 @@ def test_custody_is_append_only_jsonl(tmp_path):
     lines = [json.loads(l) for l in (tmp_path/"custody.log").read_text().splitlines()]
     assert [l["action"] for l in lines] == ["intake", "parse"]
     assert lines[0]["ts_utc"].endswith("Z")
+
+
+import pytest
+
+
+@pytest.mark.parametrize("bad", ["", ".", "..", "../x", "a/b", "a\\b", "C:\\x", "C:x", "/abs", "x\x00y", " .. "])
+def test_case_open_rejects_unsafe_ids(tmp_path, bad):
+    root = tmp_path / "cases"
+    with pytest.raises(ValueError, match="case"):
+        Case.open(root, bad)
+    assert not root.exists()
+
+
+def test_case_open_accepts_spaces(tmp_path):
+    assert Case.open(tmp_path, "t 1").dir == tmp_path / "t 1"

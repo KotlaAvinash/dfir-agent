@@ -144,6 +144,48 @@ def test_unsupported_evidence_skips_lead(env, monkeypatch):
     lims = _report(tmp_path).split("## Limitations", 1)[1]
     assert "unsupported" in lims and "Lead agent status: skipped: no data loaded" in lims
     assert not called
+    import hashlib
+    sha = hashlib.sha256(txt.read_bytes()).hexdigest()
+    md5 = hashlib.md5(txt.read_bytes()).hexdigest()
+    md = _report(tmp_path)
+    assert f"| {sha} | {md5} | unsupported |" in md and "pending" not in md.split("## Findings")[0]
+    recs = [json.loads(l) for l in
+            (tmp_path / "cases" / "t 1" / "custody.log").read_text(encoding="utf-8").splitlines()]
+    h = [r for r in recs if r["action"] == "hash"]
+    assert len(h) == 1 and h[0]["input_sha256"] == sha and h[0]["args"] == ["notes.txt"]
+
+
+def test_hash_failure_is_a_limitation(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    txt = tmp_path / "evidence dir" / "notes.txt"
+    txt.write_text("just some text\n", encoding="utf-8")
+
+    def nope(paths):
+        raise PermissionError("locked")
+    monkeypatch.setattr(cli, "hash_files", nope)
+    res = _run(cfg, "--case", "t 1", str(txt))
+    assert res.exit_code == 0, res.output
+    lims = _report(tmp_path).split("## Limitations", 1)[1]
+    assert "hash E001 (notes.txt) failed: PermissionError: locked" in lims
+
+
+def test_disk_item_not_hashed_at_intake(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    seen = []
+    real = cli.hash_files
+    monkeypatch.setattr(cli, "hash_files", lambda paths: seen.append(paths) or real(paths))
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    assert seen == []  # playbook items are hashed by the pipeline's hash step
+
+
+@pytest.mark.parametrize("bad", ["../x", "a/b", ".."])
+def test_unsafe_case_id_exit_2(env, bad):
+    tmp_path, ev, brief, cfg = env
+    res = _run(cfg, "--case", bad, str(ev))
+    assert res.exit_code == 2
+    assert "case" in res.stderr.lower()
+    assert not (tmp_path / "cases").exists() and not (tmp_path / "x").exists()
 
 
 def test_doctor_exit_codes(env, monkeypatch):

@@ -19,6 +19,7 @@ from dfir.case import Case
 from dfir.custody import Custody
 from dfir.deps import fix_missing
 from dfir.doctor import run_doctor
+from dfir.intake.hashing import hash_files
 from dfir.intake.manifest import Manifest, build_manifest
 from dfir.llm.router import Router
 from dfir.pipeline.runner import StepRecord, run_pipeline
@@ -49,6 +50,11 @@ def run(
     config: Path = typer.Option(Path("config"), "--config", help="Directory with settings.yaml and models.yaml."),
 ) -> None:
     """Run the whole investigation for EVIDENCE and write cases/<case>/report/report.md."""
+    try:
+        Case.validate_id(cases_dir, case)
+    except ValueError as e:
+        _say(f"error: {e}")
+        raise typer.Exit(2)
     missing = [p for p in evidence if not p.exists()]
     if missing:
         for p in missing:
@@ -114,6 +120,30 @@ def run(
         return manifest
 
     manifest: Manifest = stage("intake", intake, default=None) or Manifest([])
+
+    def hash_unplaybooked() -> None:
+        """Spec 5.2: every item is hashed at intake. Playbook items get the pipeline's parallel
+        hash step instead (no double-hashing of large images)."""
+        changed = False
+        for it in manifest.items:
+            if it.playbook is not None or it.sha256 is not None:
+                continue
+            try:
+                sha256, md5 = hash_files([it.path, *it.segments])
+            except Exception as e:  # noqa: BLE001
+                msg = f"hash {it.evidence_id} ({it.path.name}) failed: {type(e).__name__}: {e}"
+                _say(f"[hash] {msg}")
+                limitations.append(msg)
+                continue
+            it.sha256, it.md5 = sha256, md5
+            changed = True
+            custody.record("hash", tool="dfir-hash", tool_version="1", args=[it.path.name],
+                           input_sha256=sha256, outputs=[f"sha256:{sha256}", f"md5:{md5}"])
+            _say(f"[hash] {it.evidence_id} {it.path.name} sha256={sha256}")
+        if changed:
+            manifest.save(the_case.manifest_path)
+
+    stage("hash", hash_unplaybooked)
 
     def pipeline() -> list[StepRecord]:
         con = open_store(the_case.db_path)

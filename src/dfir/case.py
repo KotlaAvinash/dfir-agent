@@ -14,10 +14,36 @@ class Case:
 
     dir: Path
 
+    @staticmethod
+    def validate_id(root: Path, case_id: str) -> Path:
+        """Return the case directory for ``case_id`` or raise ValueError if the id is unsafe.
+
+        A case id is a single plain directory name that stays under ``root``.
+        """
+        def bad(why: str) -> ValueError:
+            return ValueError(f"invalid case id {case_id!r}: {why}")
+
+        if not isinstance(case_id, str) or not case_id.strip():
+            raise bad("must not be empty")
+        for ch in ("/", "\\", ":", "\x00"):
+            if ch in case_id:
+                raise bad(f"must not contain {ch!r}")
+        if case_id.strip() in (".", ".."):
+            raise bad("must not be '.' or '..'")
+        if case_id != case_id.rstrip(" .") or case_id != case_id.lstrip(" "):
+            raise bad("must not start with a space or end with a space or dot")
+        if Path(case_id).is_absolute() or Path(case_id).drive or len(Path(case_id).parts) != 1:
+            raise bad("must be a single directory name")
+        root_r = Path(root).resolve()
+        target = (root_r / case_id).resolve()
+        if target.parent != root_r:
+            raise bad(f"does not resolve directly under {root_r}")
+        return Path(root) / case_id
+
     @classmethod
     def open(cls, root: Path, case_id: str) -> "Case":
-        """Create the case layout if missing; idempotent."""
-        case = cls(Path(root) / case_id)
+        """Create the case layout if missing; idempotent. Raises ValueError for an unsafe case id."""
+        case = cls(cls.validate_id(root, case_id))
         for d in (case.dir, case.work_dir, case.state_dir, case.agents_dir, case.report_dir):
             d.mkdir(parents=True, exist_ok=True)
         return case

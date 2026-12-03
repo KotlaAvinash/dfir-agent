@@ -8,7 +8,7 @@ from dfir import deps
 from dfir.deps import ToolCheck, fix_missing
 from dfir.settings import Settings, load_settings
 
-__all__ = ["ToolCheck", "check_tools", "python_version_ok", "main"]
+__all__ = ["ToolCheck", "check_tools", "python_version_ok", "run_doctor", "main"]
 
 
 def python_version_ok(v: tuple[int, int]) -> bool:
@@ -25,13 +25,12 @@ def check_tools(settings: Settings) -> list[ToolCheck]:
     return out
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="dfir.doctor", description="Check (and optionally install) dependencies")
-    ap.add_argument("--fix", action="store_true", help="install anything missing, then re-check")
-    ap.add_argument("--config", type=Path, default=None, help="config directory containing settings.yaml")
-    args = ap.parse_args(argv)
+DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config"
 
-    config_dir = args.config or Path(__file__).resolve().parents[2] / "config"
+
+def run_doctor(config_dir: Path | None = None, fix: bool = False) -> int:
+    """Print one line per dependency; return 1 if a required check fails (or config is unusable)."""
+    config_dir = Path(config_dir) if config_dir is not None else DEFAULT_CONFIG
     settings_path = config_dir / "settings.yaml"
     if not settings_path.is_file():
         print(f"error: settings file not found: {settings_path}", file=sys.stderr)
@@ -42,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: cannot load {settings_path}: {e}", file=sys.stderr)
         return 1
 
-    checks = fix_missing(settings) if args.fix else check_tools(settings)
+    checks = fix_missing(settings) if fix else check_tools(settings)
     required = {d.name: d.required for d in deps.REGISTRY}
     failed_required = False
     for c in checks:
@@ -50,6 +49,14 @@ def main(argv: list[str] | None = None) -> int:
         if not c.ok and required.get(c.name, True):
             failed_required = True
     return 1 if failed_required else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="dfir.doctor", description="Check (and optionally install) dependencies")
+    ap.add_argument("--fix", action="store_true", help="install anything missing, then re-check")
+    ap.add_argument("--config", type=Path, default=None, help="config directory containing settings.yaml")
+    args = ap.parse_args(argv)
+    return run_doctor(args.config, args.fix)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,184 @@
+"""`dfir` command line: `dfir run` (intake -> pipeline -> lead -> verify -> report) and `dfir doctor`.
+
+Progress goes to stderr (one line per stage / step); stdout carries only the
+report path.  Evidence is only ever read.  After the case is opened, a failing
+stage is recorded (custody + report limitation) and the run continues, so a
+report is always attempted.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Callable, Optional
+
+import typer
+
+from dfir import deps
+from dfir.agents.lead import run_lead
+from dfir.agents.loop import AgentResult
+from dfir.case import Case
+from dfir.custody import Custody
+from dfir.deps import fix_missing
+from dfir.doctor import run_doctor
+from dfir.intake.manifest import Manifest, build_manifest
+from dfir.llm.router import Router
+from dfir.pipeline.runner import StepRecord, run_pipeline
+from dfir.report.markdown import write_report
+from dfir.settings import load_settings
+from dfir.store.schema import open_agent_store, open_store
+from dfir.verify.deterministic import verify_findings
+
+app = typer.Typer(add_completion=False, no_args_is_help=True,
+                  help="Autonomous DFIR agent: process evidence and write a cited report.")
+
+
+def make_router(config_dir: Path) -> Router:
+    """Model router for the run (tests monkeypatch this to inject fake models)."""
+    return Router(Path(config_dir) / "models.yaml")
+
+
+def _say(msg: str) -> None:
+    typer.echo(msg, err=True)
+
+
+@app.command()
+def run(
+    evidence: list[Path] = typer.Argument(..., help="Evidence files or directories (read-only)."),
+    case: str = typer.Option(..., "--case", help="Case name (directory under --cases-dir)."),
+    brief: Optional[Path] = typer.Option(None, "--brief", help="Markdown brief copied into the case."),
+    cases_dir: Path = typer.Option(Path("cases"), "--cases-dir", help="Root directory for cases."),
+    config: Path = typer.Option(Path("config"), "--config", help="Directory with settings.yaml and models.yaml."),
+) -> None:
+    """Run the whole investigation for EVIDENCE and write cases/<case>/report/report.md."""
+    missing = [p for p in evidence if not p.exists()]
+    if missing:
+        for p in missing:
+            _say(f"error: evidence path not found: {p}")
+        raise typer.Exit(2)
+    if brief is not None and not brief.is_file():
+        _say(f"error: brief file not found: {brief}")
+        raise typer.Exit(2)
+    try:
+        settings = load_settings(config / "settings.yaml")
+        brief_text = brief.read_text(encoding="utf-8") if brief is not None else None
+    except Exception as e:  # noqa: BLE001
+        _say(f"error: {type(e).__name__}: {e}")
+        raise typer.Exit(1)
+
+    the_case = Case.open(cases_dir, case)
+    custody = Custody(the_case.custody_path)
+    limitations: list[str] = []
+
+    def stage(name: str, fn: Callable[[], object], default=None):
+        _say(f"[{name}] start")
+        try:
+            out = fn()
+        except Exception as e:  # noqa: BLE001
+            msg = f"stage {name} failed: {type(e).__name__}: {e}"
+            _say(f"[{name}] FAILED: {type(e).__name__}: {e}")
+            limitations.append(msg)
+            try:
+                custody.record("stage_failed", args=[name, f"{type(e).__name__}: {e}"])
+            except Exception:  # noqa: BLE001
+                pass
+            return default
+        return out
+
+    def open_case() -> None:
+        if brief_text is not None:
+            the_case.set_brief(brief_text)
+        custody.record("case_opened", tool="dfir", args=[case, *(str(p) for p in evidence)],
+                       outputs=[str(the_case.brief_path)] if brief_text is not None else [])
+        _say(f"[case] {the_case.dir}")
+
+    stage("case", open_case)
+
+    def check_deps() -> None:
+        required = {d.name: d.required for d in deps.REGISTRY}
+        for c in fix_missing(settings):
+            if not c.ok:
+                _say(f"[deps] {c.name}: FAIL {c.detail}")
+                if required.get(c.name, True):
+                    limitations.append(f"missing dependency {c.name}: {c.detail}")
+
+    stage("deps", check_deps)
+
+    def intake() -> Manifest:
+        existing = Manifest.load(the_case.manifest_path) if the_case.manifest_path.exists() else None
+        manifest = build_manifest(list(evidence), existing=existing)
+        manifest.save(the_case.manifest_path)
+        custody.record("intake", tool="dfir", args=[str(p) for p in evidence],
+                       outputs=[str(the_case.manifest_path)])
+        for it in manifest.items:
+            _say(f"[intake] {it.evidence_id} {it.path.name} {it.kind} {it.status}"
+                 + (f" -> {it.playbook}" if it.playbook else ""))
+        return manifest
+
+    manifest: Manifest = stage("intake", intake, default=None) or Manifest([])
+
+    def pipeline() -> list[StepRecord]:
+        con = open_store(the_case.db_path)
+        try:
+            records = run_pipeline(the_case, manifest, settings, con)
+        finally:
+            con.close()
+        for r in records:
+            _say(f"[pipeline] {r.evidence_id} {r.step_id} {r.status}"
+                 + (f" ({'; '.join(r.notes)})" if r.notes and r.status != "done" else ""))
+        return records
+
+    records: list[StepRecord] = stage("pipeline", pipeline, default=None) or []
+
+    try:  # make sure the schema exists even if the pipeline stage failed early
+        open_store(the_case.db_path).close()
+        con = open_agent_store(the_case.db_path)
+    except Exception as e:  # noqa: BLE001
+        _say(f"error: cannot open case store: {type(e).__name__}: {e}")
+        raise typer.Exit(1)
+    try:
+        def lead() -> AgentResult:
+            n = con.execute("SELECT count(*) FROM events").fetchone()[0]
+            if not n:
+                return AgentResult("skipped", "", 0, "no data loaded")
+            res = run_lead(the_case, manifest, records, con, make_router(config), settings)
+            return res
+
+        lead_res: AgentResult = stage("lead", lead, default=None) or AgentResult(
+            "failed", "", 0, "lead stage raised (see limitations)")
+        _say(f"[lead] {lead_res.status} after {lead_res.steps} step(s)"
+             + (f": {lead_res.error}" if lead_res.error else ""))
+
+        summary = stage("verify", lambda: verify_findings(con))
+        if summary is not None:
+            _say(f"[verify] {summary.verified} verified, {summary.rejected} rejected")
+
+        _say("[report] start")
+        try:
+            paths = write_report(the_case, manifest, records, lead_res, con, extra_limitations=limitations)
+        except Exception as e:  # noqa: BLE001
+            _say(f"[report] FAILED: {type(e).__name__}: {e}")
+            raise typer.Exit(1)
+    finally:
+        con.close()
+
+    report_md = next((p for p in paths if p.suffix == ".md"), None)
+    if report_md is None:
+        _say("[report] FAILED: report.md could not be written")
+        raise typer.Exit(1)
+    try:
+        custody.record("report", tool="dfir", outputs=[str(p) for p in paths])
+    except Exception:  # noqa: BLE001
+        pass
+    typer.echo(str(report_md.resolve()))
+
+
+@app.command()
+def doctor(
+    config: Path = typer.Option(Path("config"), "--config", help="Directory with settings.yaml."),
+    fix: bool = typer.Option(False, "--fix", help="Install anything missing, then re-check."),
+) -> None:
+    """Check external dependencies; exit 1 if a required one fails."""
+    raise typer.Exit(run_doctor(config, fix))
+
+
+if __name__ == "__main__":
+    app()

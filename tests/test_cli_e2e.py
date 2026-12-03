@@ -1,0 +1,176 @@
+"""End-to-end tests for the `dfir` CLI (Typer app in dfir.cli)."""
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+sys.path.insert(0, str(Path(__file__).parent / "pipeline"))  # spawned workers inherit sys.path
+import fake_parsers  # noqa: E402,F401  (registers ok_parser / boom_parser)
+
+from dfir import cli  # noqa: E402
+from dfir.cli import app  # noqa: E402
+from dfir.deps import ToolCheck  # noqa: E402
+from dfir.llm.fake import FakeModel  # noqa: E402
+from dfir.llm.router import Router  # noqa: E402
+from dfir.llm.types import ModelError, ToolCall, Turn  # noqa: E402
+from dfir.pipeline import runner  # noqa: E402
+from dfir.pipeline.playbooks import Playbook, PlaybookStep  # noqa: E402
+
+ALL_OK = [ToolCheck("python", True, "3.12"), ToolCheck("hayabusa", True, "help exit 0")]
+
+
+def _config(d: Path, hayabusa: Path) -> Path:
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "settings.yaml").write_text(
+        f"workers: 1\ntools:\n  hayabusa: '{hayabusa.as_posix()}'\n"
+        "dissect_plugins_fast: []\nstep_timeout_s: 60\nagent_max_steps: 10\n", encoding="utf-8")
+    (d / "models.yaml").write_text("roles:\n  lead:\n    - {provider: fake, model: f1}\n"
+                                   "    - {provider: fake2, model: f2}\n", encoding="utf-8")
+    return d
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    ev = tmp_path / "evidence dir" / "disk.dd"
+    ev.parent.mkdir()
+    ev.write_bytes(b"\x00" * 510 + b"\x55\xaa" + b"\x00" * 512)  # MBR signature -> raw_disk
+    brief = tmp_path / "brief.md"
+    brief.write_text("Suspected intrusion on WS01", encoding="utf-8")
+    cfg = _config(tmp_path / "config", tmp_path / "tools" / "hayabusa.exe")
+    monkeypatch.setattr(runner, "load_playbook",
+                        lambda name: Playbook(name, [PlaybookStep("ok", "ok_parser")]))
+    monkeypatch.setattr(cli, "fix_missing", lambda settings: list(ALL_OK))
+    return tmp_path, ev, brief, cfg
+
+
+def _router(monkeypatch, factories):
+    monkeypatch.setattr(cli, "make_router",
+                        lambda config_dir: Router(Path(config_dir) / "models.yaml", factories=factories))
+
+
+def _good_model():
+    return FakeModel([
+        Turn("", [ToolCall("c1", "record_finding", {
+            "title": "Suspicious test event", "severity": "high", "confidence": "medium",
+            "narrative": "Event 1 shows it.", "event_ids": [1]})], stop="tool_use"),
+        Turn("Exec summary", stop="end"),
+    ])
+
+
+def _run(cfg, *args):
+    return CliRunner().invoke(app, ["run", "--config", str(cfg), *args])
+
+
+def _report(tmp_path, name="t 1") -> str:
+    return (tmp_path / "cases" / name / "report" / "report.md").read_text(encoding="utf-8")
+
+
+def test_e2e_with_fake_parsers_and_model(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    before = ev.read_bytes()
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case", "t 1", "--brief", str(brief), str(ev))
+    assert res.exit_code == 0, res.output
+    md = _report(tmp_path)
+    assert "Exec summary" in md and "## Findings" in md
+    assert "Suspicious test event" in md
+    case_dir = tmp_path / "cases" / "t 1"
+    assert (case_dir / "brief.md").read_text(encoding="utf-8") == "Suspected intrusion on WS01"
+    assert str(case_dir / "report" / "report.md") in res.stdout
+    assert "[pipeline] E001 ok done" in res.stderr
+    actions = [json.loads(l)["action"] for l in
+               (case_dir / "custody.log").read_text(encoding="utf-8").splitlines()]
+    assert actions[:2] == ["case_opened", "intake"] and "parse" in actions
+    assert ev.read_bytes() == before  # evidence untouched
+
+
+def test_model_error_still_writes_report(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+
+    def boom(c):
+        raise ModelError("provider down")
+    _router(monkeypatch, {"fake": boom, "fake2": boom})
+    res = _run(cfg, "--case", "t 1", str(ev))
+    assert res.exit_code == 0, res.output
+    md = _report(tmp_path)
+    lims = md.split("## Limitations", 1)[1]
+    assert "Lead agent status: model_error" in lims and "provider down" in lims
+
+
+def test_missing_evidence_exit_2(env):
+    tmp_path, ev, brief, cfg = env
+    res = _run(cfg, "--case", "t 1", str(tmp_path / "nope.E01"))
+    assert res.exit_code == 2
+    assert not (tmp_path / "cases" / "t 1").exists()
+
+
+def test_missing_dependency_becomes_limitation(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    monkeypatch.setattr(cli, "fix_missing", lambda s: ALL_OK + [ToolCheck("hayabusa", False, "not found")])
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case", "t 1", str(ev))
+    assert res.exit_code == 0, res.output
+    assert "missing dependency hayabusa: not found" in _report(tmp_path).split("## Limitations", 1)[1]
+
+
+def test_stage_exception_still_writes_report(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+
+    def explode(*a, **k):
+        raise RuntimeError("kaboom")
+    monkeypatch.setattr(cli, "run_pipeline", explode)
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case", "t 1", str(ev))
+    assert res.exit_code == 0, res.output
+    lims = _report(tmp_path).split("## Limitations", 1)[1]
+    assert "stage pipeline failed: RuntimeError: kaboom" in lims
+    assert "Lead agent status: skipped: no data loaded" in lims  # nothing loaded -> lead skipped
+    log = (tmp_path / "cases" / "t 1" / "custody.log").read_text(encoding="utf-8")
+    assert "stage_failed" in log and "kaboom" in log
+
+
+def test_unsupported_evidence_skips_lead(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    txt = tmp_path / "evidence dir" / "notes.txt"
+    txt.write_text("just some text\n", encoding="utf-8")
+    called = []
+    _router(monkeypatch, {"fake": lambda c: called.append(1) or _good_model()})
+    res = _run(cfg, "--case", "t 1", str(txt))
+    assert res.exit_code == 0, res.output
+    lims = _report(tmp_path).split("## Limitations", 1)[1]
+    assert "unsupported" in lims and "Lead agent status: skipped: no data loaded" in lims
+    assert not called
+
+
+def test_doctor_exit_codes(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    from dfir import doctor
+    monkeypatch.setattr(doctor, "check_tools", lambda s: list(ALL_OK))
+    res = CliRunner().invoke(app, ["doctor", "--config", str(cfg)])
+    assert res.exit_code == 0, res.output
+    assert "[OK] hayabusa" in res.stdout
+    monkeypatch.setattr(doctor, "check_tools", lambda s: ALL_OK + [ToolCheck("hayabusa", False, "not found")])
+    res = CliRunner().invoke(app, ["doctor", "--config", str(cfg)])
+    assert res.exit_code == 1
+    assert "[FAIL] hayabusa: not found" in res.stdout
+    monkeypatch.setattr(doctor, "fix_missing", lambda s: list(ALL_OK))
+    res = CliRunner().invoke(app, ["doctor", "--config", str(cfg), "--fix"])
+    assert res.exit_code == 0, res.output
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not (os.environ.get("DFIR_TEST_E01") and os.environ.get("ANTHROPIC_API_KEY")),
+                    reason="needs DFIR_TEST_E01 and ANTHROPIC_API_KEY")
+def test_real_e2e(tmp_path):
+    repo_config = Path(__file__).resolve().parents[1] / "config"
+    res = CliRunner().invoke(app, ["run", "--case", "real", "--cases-dir", str(tmp_path / "cases"),
+                                   "--config", str(repo_config), os.environ["DFIR_TEST_E01"]])
+    assert res.exit_code == 0, res.output
+    case_dir = tmp_path / "cases" / "real"
+    assert (case_dir / "report" / "report.md").exists()
+    findings = json.loads((case_dir / "report" / "findings.json").read_text(encoding="utf-8"))
+    assert len(findings) >= 1 and all(f["event_ids"] for f in findings)

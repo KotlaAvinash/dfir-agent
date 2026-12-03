@@ -86,7 +86,7 @@ def _identify(path: Path) -> Identification:
         return Identification("unknown", False, ["empty file"])
 
     with open(path, "rb") as f:
-        head = f.read(16)
+        head = f.read(32)
 
         # Specific container / file signatures first.
         if head[:8] in EWF_MAGICS:
@@ -95,7 +95,7 @@ def _identify(path: Path) -> Identification:
             return Identification("ewf")
         if head[:4] == b"KDMV":
             return Identification("vmdk")
-        if head[:20] == b"# Disk DescriptorFile":
+        if head[:21] == b"# Disk DescriptorFile":
             return Identification("vmdk", False, ["text descriptor"])
         if head[:8] == b"vhdxfile":
             return Identification("vhdx")

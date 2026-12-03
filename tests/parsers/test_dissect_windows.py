@@ -193,6 +193,30 @@ def test_run_non_windows_and_no_logs_dir(tmp_path, monkeypatch):
     assert any("evtx" in n.lower() for n in out.notes)
 
 
+def test_evtx_hostile_and_colliding_names(tmp_path, monkeypatch):
+    item, ctx = _setup(tmp_path, {"prefetch": _gen_ok}, monkeypatch)
+
+    class FS2(_FS):
+        def path(self, p):
+            if p.lower().endswith("winevt/logs"):
+                return _P("logs", children=[
+                    _P(r"..\..\x.evtx", b"EVIL", is_dir=False),
+                    _P("../y.evtx", b"EVIL2", is_dir=False),
+                    _P("..", b"", is_dir=False),
+                    _P("App.evtx", b"A", is_dir=False),
+                    _P("APP.evtx", b"B", is_dir=False)])
+            return _P("none", is_dir=False)
+
+    monkeypatch.setattr(_FakeTarget, "open", classmethod(
+        lambda cls, path: (lambda t: (setattr(t, "fs", FS2()), t)[1])(cls())))
+    out = DissectWindows().run(item, ctx)
+    d = Path(out.artifacts["evtx_dir"])
+    names = sorted(p.name for p in d.iterdir())
+    assert names == ["APP_1.evtx", "App.evtx", "x.evtx", "y.evtx"]
+    assert not (ctx.work_dir / "x.evtx").exists() and not (tmp_path / "x.evtx").exists()
+    assert (d / "App.evtx").read_bytes() == b"A" and (d / "APP_1.evtx").read_bytes() == b"B"
+
+
 @pytest.mark.slow
 def test_real_image(tmp_path):
     img = os.environ.get("DFIR_TEST_E01")

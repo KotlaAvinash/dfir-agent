@@ -6,14 +6,13 @@ import json
 import math
 import shutil
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from dissect.target.target import Target
 
 from dfir.intake.manifest import EvidenceItem
 from dfir.pipeline.base import StepContext, StepOutput, register
 
-_TS_PRIORITY = ("ts",)
 _USER_KEYS = ("username", "user", "user_id")
 _PATH_KEYS = ("path", "target_path", "filename", "source")
 _MSG_SKIP = {"hostname", "domain"}
@@ -111,9 +110,25 @@ def _call_plugin(target, name: str):
     return func()
 
 
+def _safe_name(raw: str, dest: Path, used: set[str]) -> str | None:
+    """Final path component only; None if unsafe. Case-insensitive collisions get a suffix."""
+    name = PureWindowsPath(str(raw).replace("/", "\\")).name
+    if name in ("", ".", "..") or "\x00" in name or ":" in name:
+        return None
+    cand, i = name, 1
+    while cand.lower() in used:
+        cand = f"{Path(name).stem}_{i}{Path(name).suffix}"
+        i += 1
+    if (dest / cand).resolve().parent != dest.resolve():
+        return None
+    used.add(cand.lower())
+    return cand
+
+
 def _extract_evtx(target, dest: Path, notes: list[str]) -> int:
     dest.mkdir(parents=True, exist_ok=True)
     n = 0
+    used: set[str] = set()
     for d in _EVTX_DIRS:
         try:
             logs = target.fs.path(d)
@@ -123,7 +138,11 @@ def _extract_evtx(target, dest: Path, notes: list[str]) -> int:
                 if f.suffix.lower() != ".evtx":
                     continue
                 try:
-                    with f.open("rb") as src, (dest / f.name).open("wb") as out:
+                    name = _safe_name(f.name, dest, used)
+                    if name is None:
+                        notes.append(f"evtx {f.name!r} skipped: unsafe file name")
+                        continue
+                    with f.open("rb") as src, (dest / name).open("wb") as out:
                         shutil.copyfileobj(src, out)
                     n += 1
                 except Exception as e:  # one unreadable log must not stop the rest
@@ -141,6 +160,19 @@ class DissectWindows:
     name = "dissect_windows"
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
+        holder: list = []
+        try:
+            return self._run(item, ctx, holder)
+        finally:
+            for t in holder:
+                close = getattr(t, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+
+    def _run(self, item: EvidenceItem, ctx: StepContext, holder: list) -> StepOutput:
         try:
             version = importlib.metadata.version("dissect.target")
         except Exception:
@@ -151,6 +183,7 @@ class DissectWindows:
         except Exception as e:
             return StepOutput("failed", notes=[f"could not open image: {e}"],
                               tool=tool, tool_version=version)
+        holder.append(target)
         os_name = str(getattr(target, "os", "") or "")
         if os_name != "windows":
             return StepOutput("failed", notes=[f"OS detected: {os_name}; M1 supports windows only"],

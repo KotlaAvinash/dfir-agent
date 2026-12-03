@@ -1,0 +1,133 @@
+import csv
+import json
+from pathlib import Path
+
+import pytest
+
+from dfir.agents.loop import AgentResult
+from dfir.case import Case
+from dfir.intake.manifest import EvidenceItem, Manifest
+from dfir.pipeline.runner import StepRecord
+from dfir.report.markdown import write_report
+from dfir.store.loader import load_rows
+from dfir.store.schema import open_agent_store, open_store
+from dfir.verify.deterministic import verify_findings
+
+
+def _rows(path: Path):
+    lines = []
+    for i, ts in enumerate(["2024-01-01T00:00:03Z", "2024-01-01T00:00:01Z", "2024-01-01T00:00:02Z"], 1):
+        lines.append(json.dumps({"kind": "event", "ts_utc": ts, "host": "H1", "artifact": "evtx",
+                                 "event_type": "logon", "user": "bob", "message": f"msg|{i}\nline2 <b>x</b>",
+                                 "raw_ref": f"r{i}"}))
+    lines.append(json.dumps({"kind": "detection", "rule_id": "R1", "rule_name": "Rule One",
+                             "severity": "high", "mitre": ["T1059"],
+                             "event": {"ts_utc": "2024-01-01T00:00:01Z", "message": "d"}}))
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _finding(con, title, ids, severity="high", status="draft", narrative="n"):
+    con.execute("INSERT INTO findings(agent,title,severity,confidence,mitre,narrative,event_ids,status) "
+                "VALUES ('lead',?,?,?,?,?,?,?)", [title, severity, "high", ["T1059"], narrative, ids, status])
+
+
+@pytest.fixture
+def case(tmp_path):
+    c = Case.open(tmp_path, "case-1")
+    store = open_store(c.db_path)
+    _rows(tmp_path / "rows.jsonl")
+    load_rows(store, tmp_path / "rows.jsonl", "E001", "evtx")
+    store.close()
+    return c
+
+
+@pytest.fixture
+def con(case):
+    c = open_agent_store(case.db_path)
+    yield c
+    c.close()
+
+
+MANIFEST = Manifest([
+    EvidenceItem("E001", Path("C:/secret/dir/a.evtx"), kind="evtx", sha256="abc", status="pending"),
+    EvidenceItem("E002", Path("C:/secret/dir/b.bin"), kind="unknown", status="unsupported", notes=["no parser"]),
+    EvidenceItem("E003", Path("C:/secret/dir/c.img"), kind="raw_disk", status="encrypted", notes=["bitlocker"]),
+])
+DONE = AgentResult("done", "All good", 3)
+
+
+def test_verifier_rejects_missing_ids(con):
+    _finding(con, "bad", [1, 999999])
+    _finding(con, "empty", [])
+    _finding(con, "good", [1, 2])
+    s = verify_findings(con)
+    assert (s.verified, s.rejected) == (1, 2)
+    notes = dict(con.execute("SELECT title, verify_note FROM findings").fetchall())
+    assert notes["bad"] == "rejected: missing event ids [999999]"
+    assert notes["empty"] == "rejected: no event ids"
+    assert notes["good"] == "ok: 2 events"
+
+
+def test_verifier_idempotent(con):
+    _finding(con, "good", [1])
+    _finding(con, "old-rej", [1], status="rejected")
+    assert verify_findings(con).verified == 1
+    s = verify_findings(con)
+    assert (s.verified, s.rejected) == (0, 0)
+    assert con.execute("SELECT status FROM findings WHERE title='old-rej'").fetchone()[0] == "rejected"
+
+
+def test_report_excludes_rejected_and_lists_limitations(case, con):
+    _finding(con, "Verified finding", [1, 2])
+    _finding(con, "Rejected finding title", [999999])
+    verify_findings(con)
+    paths = write_report(case, MANIFEST, [StepRecord("E001", "hayabusa", "failed", ["no EVTX to scan"])],
+                         AgentResult("model_error", "", 3, "429"), con, extra_limitations=["missing dep X"])
+    assert {p.name for p in paths} == {"report.md", "findings.json", "timeline.csv"}
+    md = (case.report_dir / "report.md").read_text(encoding="utf-8")
+    assert md.startswith("# DFIR Report")
+    assert "no EVTX to scan" in md and "model_error: 429" in md
+    assert "Rejected finding title" not in md
+    assert "missing dep X" in md and "no parser" in md and "bitlocker" in md
+    assert "a.evtx" in md and "secret" not in md
+    assert "pending" in md  # md5 None
+    assert "Rule One" in md
+    assert "rejected" in md.lower()
+    data = json.loads((case.report_dir / "findings.json").read_text(encoding="utf-8"))
+    assert len(data) == 1 and data[0]["events"]
+    assert data[0]["events"][0]["ts_utc"].startswith("2024-01-01")
+    rows = list(csv.DictReader((case.report_dir / "timeline.csv").open(encoding="utf-8", newline="")))
+    assert [r["ts_utc"] for r in rows] == sorted(r["ts_utc"] for r in rows)
+    assert rows[0]["finding_ids"]
+
+
+def test_ordering_by_severity_then_ts(case, con):
+    _finding(con, "Low one", [1], severity="low")
+    _finding(con, "Crit late", [1], severity="critical")
+    _finding(con, "Crit early", [2], severity="critical")
+    verify_findings(con)
+    write_report(case, MANIFEST, [], DONE, con)
+    md = (case.report_dir / "report.md").read_text(encoding="utf-8")
+    assert md.index("Crit early") < md.index("Crit late") < md.index("Low one")
+
+
+def test_html_is_escaped(case, con):
+    _finding(con, "T", [1], narrative="<script>alert(1)</script> | x")
+    verify_findings(con)
+    write_report(case, MANIFEST, [], AgentResult("done", "<iframe src=x>", 1), con)
+    md = (case.report_dir / "report.md").read_text(encoding="utf-8")
+    assert "<script" not in md and "<iframe" not in md and "<b>" not in md
+    assert "&lt;script&gt;" in md
+
+
+def test_no_findings(case, con):
+    write_report(case, MANIFEST, [], DONE, con)
+    md = (case.report_dir / "report.md").read_text(encoding="utf-8")
+    assert "No verified findings." in md
+    assert json.loads((case.report_dir / "findings.json").read_text(encoding="utf-8")) == []
+
+
+def test_lead_skipped_and_empty_text(case, con):
+    write_report(case, MANIFEST, [], AgentResult("skipped", "", 0, "no data loaded"), con)
+    md = (case.report_dir / "report.md").read_text(encoding="utf-8")
+    assert "skipped" in md and "no data loaded" in md

@@ -1,27 +1,14 @@
 from __future__ import annotations
 
-import importlib
-import subprocess
+import argparse
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 
+from dfir import deps
+from dfir.deps import ToolCheck, fix_missing
 from dfir.settings import Settings, load_settings
 
-
-@dataclass
-class ToolCheck:
-    name: str
-    ok: bool
-    detail: str
-
-
-def _check_import(module: str, name: str) -> ToolCheck:
-    try:
-        importlib.import_module(module)
-        return ToolCheck(name, True, "import ok")
-    except Exception as e:  # noqa: BLE001
-        return ToolCheck(name, False, f"import failed: {e}")
+__all__ = ["ToolCheck", "check_tools", "python_version_ok", "main"]
 
 
 def python_version_ok(v: tuple[int, int]) -> bool:
@@ -29,37 +16,40 @@ def python_version_ok(v: tuple[int, int]) -> bool:
 
 
 def check_tools(settings: Settings) -> list[ToolCheck]:
-    checks = []
-    v = sys.version_info
-    checks.append(ToolCheck("python", python_version_ok((v.major, v.minor)), f"{v.major}.{v.minor}.{v.micro}"))
-    checks.append(_check_import("dissect.target", "dissect"))
-    checks.append(_check_import("duckdb", "duckdb"))
-
-    exe = settings.tools.get("hayabusa")
-    if exe is None or not Path(exe).exists():
-        checks.append(ToolCheck("hayabusa", False, f"not found: {exe}"))
-        rules = Path(exe).parent / "rules" if exe else None
-    else:
-        exe = Path(exe)
+    out = []
+    for dep in list(deps.REGISTRY):
         try:
-            r = subprocess.run([str(exe), "help"], capture_output=True, text=True, timeout=60)
-            checks.append(ToolCheck("hayabusa", r.returncode == 0, f"help exit {r.returncode}"))
+            out.append(dep.check(settings))
         except Exception as e:  # noqa: BLE001
-            checks.append(ToolCheck("hayabusa", False, f"failed to run: {e}"))
-        rules = exe.parent / "rules"
-    if rules is not None and rules.is_dir() and any(rules.iterdir()):
-        checks.append(ToolCheck("hayabusa_rules", True, str(rules)))
-    else:
-        checks.append(ToolCheck("hayabusa_rules", False, f"rules dir missing or empty: {rules}"))
-    return checks
+            out.append(ToolCheck(dep.name, False, f"check failed: {e}"))
+    return out
 
 
-def main() -> int:
-    root = Path(__file__).resolve().parents[2]
-    checks = check_tools(load_settings(root / "config" / "settings.yaml"))
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="dfir.doctor", description="Check (and optionally install) dependencies")
+    ap.add_argument("--fix", action="store_true", help="install anything missing, then re-check")
+    ap.add_argument("--config", type=Path, default=None, help="config directory containing settings.yaml")
+    args = ap.parse_args(argv)
+
+    config_dir = args.config or Path(__file__).resolve().parents[2] / "config"
+    settings_path = config_dir / "settings.yaml"
+    if not settings_path.is_file():
+        print(f"error: settings file not found: {settings_path}", file=sys.stderr)
+        return 1
+    try:
+        settings = load_settings(settings_path)
+    except Exception as e:  # noqa: BLE001
+        print(f"error: cannot load {settings_path}: {e}", file=sys.stderr)
+        return 1
+
+    checks = fix_missing(settings) if args.fix else check_tools(settings)
+    required = {d.name: d.required for d in deps.REGISTRY}
+    failed_required = False
     for c in checks:
         print(f"[{'OK' if c.ok else 'FAIL'}] {c.name}: {c.detail}")
-    return 0 if all(c.ok for c in checks) else 1
+        if not c.ok and required.get(c.name, True):
+            failed_required = True
+    return 1 if failed_required else 0
 
 
 if __name__ == "__main__":

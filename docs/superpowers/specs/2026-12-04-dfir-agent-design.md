@@ -133,6 +133,11 @@ than a demo.
   `tools/`: Hayabusa, the Eric Zimmerman tools, YARA, the Sleuth Kit,
   bulk_extractor and the rule sets. A `dfir doctor` command checks that every
   tool is present and reports missing ones.
+- **Dependencies install themselves.** Every dependency (Python packages,
+  tools, rule sets, and later Java, Ghidra, .NET and the Zimmerman tools)
+  is an entry in one registry, and each entry has a check and an installer.
+  `dfir doctor --fix` installs anything missing, and `dfir run` does the same
+  before every case, so a fresh machine needs no manual setup beyond Python.
 - Tools that work badly on Windows (mainly Plaso) are optional. They run
   through WSL only if WSL is available, and are otherwise skipped with a note
   in the report.
@@ -202,6 +207,19 @@ than a demo.
     unusual regions, mass GetObject, and so on).
   - **Generic log adapter** (JSON lines, syslog, Apache/Nginx, CSV, with
     raw-text fallback).
+  - **Ghidra (free, Apache 2.0) through a headless MCP server**
+    (pyghidra-based, e.g. pyghidra-mcp or re-mcp-ghidra), used for binaries
+    the agents flag as suspicious: decompile, list imports, strings and
+    functions. This needs a Java JDK, installed through the dependency
+    registry.
+- **MCP client in the agent layer:** agents can use tools from any MCP
+  server listed in `config/mcp.yaml`, alongside the built-in tools. Ghidra is
+  the first one, and other free forensic MCP servers can be added the same way.
+- **Autopsy (free):** not part of the automated pipeline. Its official MCP
+  server (Autopsy 4.23+) is Windows-only and needs a case open in the
+  Autopsy GUI, which conflicts with running unattended, and its analysis
+  overlaps with Dissect and Sleuth Kit. It stays optional: the system can
+  export its results so a human can review them in Autopsy.
 
 ### 5.4 Normalised store — DuckDB `case.duckdb`
 - `events(id, ts_utc, ts_source_tz, evidence_id, host, artifact, parser,
@@ -304,7 +322,9 @@ context limits and makes them resumable.
    LLM verifier, model routing, resume after restart.
 3. Breadth: Linux images, loose artifacts, memory (Volatility), generic logs,
    encrypted evidence handling.
-4. Deep tier: Plaso, VSS, $UsnJrnl, carving, YARA, deep-dive requests.
+4. Deep tier: Plaso, VSS, $UsnJrnl, carving, YARA, deep-dive requests,
+   the MCP client layer, and a malware/binary specialist using Ghidra
+   headless MCP.
 5. AWS: log adapters, detection rules, collector.
 6. Polish: HTML report, status command, stretch live page, optional Docker
    image later.

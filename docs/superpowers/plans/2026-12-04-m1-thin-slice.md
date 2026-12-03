@@ -613,6 +613,61 @@ def test_missing_evidence_exit_2(...)
 
 ---
 
+### Task 14: Dependency registry with auto-install (runs right after Task 1)
+
+Added at the user's request: the system must check **all** dependencies and install anything missing by itself.
+
+**Files:**
+- Create: `src/dfir/deps.py`, `tests/test_deps.py`
+- Modify: `src/dfir/doctor.py` (checks come from the registry; `--fix`; exit code), `install.ps1` (only bootstraps the venv and `pip install -e .[dev]`, then runs `python -m dfir.doctor --fix`; the tool-download logic moves into Python)
+
+**Interfaces:**
+- Consumes: `Settings`, `ToolCheck`, `check_tools` (Task 0)
+- Produces:
+  - `Dependency(name: str, check: Callable[[Settings], ToolCheck], install: Callable[[Settings], None] | None = None, required: bool = True)`
+  - `REGISTRY: list[Dependency]`; `register_dependency(dep: Dependency) -> None`. Later milestones add entries (Java, Ghidra, .NET, Zimmerman tools, Volatility) without touching the doctor.
+  - `check_tools(settings) -> list[ToolCheck]` keeps its signature and iterates `REGISTRY`.
+  - `fix_missing(settings, deps: list[Dependency] | None = None) -> list[ToolCheck]`: for each failing check that has an `install`, runs it, then re-checks. It never raises. An installer exception gives `ToolCheck(name, False, "install failed: <msg>")`. It records nothing in custody (no case is open at this point).
+  - Built-in entries:
+    - `python` (no installer)
+    - one entry per runtime Python package in `pyproject.toml` (`dissect`, `duckdb`, `pyyaml`, `typer`, `anthropic`, `openai`). The installer runs `sys.executable -m pip install <name>`.
+    - `hayabusa`: the installer downloads the latest release asset for the current OS/arch (`win-x64` zip on Windows, `lin-x64-gnu` on Linux) from the GitHub releases API into `tools/hayabusa/`, renames the exe to `hayabusa.exe` (Windows) or `hayabusa` (Linux), and marks it executable on Linux.
+    - `hayabusa_rules`: the installer runs `hayabusa update-rules` non-interactively.
+  - Download helper `download_release_asset(repo: str, asset_pattern: str, dest: Path, opener=urllib.request.urlopen) -> Path`, with an injectable `opener` for tests.
+  - `python -m dfir.doctor [--fix] [--config DIR]` prints the table and exits 1 if any **required** check still fails, otherwise 0. A missing settings file gives a clear error and exit 1.
+- Task 13 addition: `dfir run` calls `fix_missing` before intake. Required deps that are still missing are listed in the report's Limitations, and the run continues with what works.
+
+- [ ] **Step 1: Write failing tests**
+
+```python
+def test_fix_missing_installs_and_rechecks(settings):
+    state = {"ok": False}
+    dep = Dependency("thing", check=lambda s: ToolCheck("thing", state["ok"], "x"),
+                     install=lambda s: state.update(ok=True))
+    assert fix_missing(settings, [dep])[0].ok is True
+
+def test_fix_missing_installer_error_reported(settings):
+    def boom(s): raise RuntimeError("no network")
+    dep = Dependency("t", check=lambda s: ToolCheck("t", False, ""), install=boom)
+    r = fix_missing(settings, [dep])[0]
+    assert r.ok is False and "install failed: no network" in r.detail
+
+def test_download_release_asset_renames_exe(tmp_path):
+    # opener stub serves releases JSON, then a zip with 'hayabusa-4.5.1-win-x64.exe'
+    p = install_hayabusa_into(tmp_path/"tools"/"hayabusa", opener=stub, os_name="windows")
+    assert p.name == "hayabusa.exe" and p.exists()
+
+def test_doctor_exit_code(monkeypatch): # required failing -> 1; optional failing only -> 0
+def test_registry_covers_pyproject_runtime_deps(): # names parsed from pyproject.toml ⊆ registry names
+```
+
+- [ ] **Step 2:** Run `pytest tests/test_deps.py tests/test_doctor.py -v` → FAIL.
+- [ ] **Step 3:** Implement. Also fix the Task 0 deferred minors that are in scope here: doctor `__main__` exits non-zero on failure, and a missing settings file gives a clear error.
+- [ ] **Step 4:** Run the full suite → PASS. Then run `python -m dfir.doctor --fix` for real on this machine and include its output in the report.
+- [ ] **Step 5:** Commit `feat: dependency registry with auto-install`.
+
+---
+
 ## Self-review notes
 
 - Spec coverage (M1 scope): intake (§5.2: identification, hashing, manifest, custody, encrypted flag) → Tasks 1–3, 5. Parsing (§5.3: playbooks, plugin contract, failure isolation, Dissect + Hayabusa, resume) → Tasks 5–7. Store (§5.4) → Task 4. Agents (§5.5: tools, loop, lead) → Tasks 9–11. Verifier and report (§5.5, §5.7: md, findings.json, timeline.csv) → Task 12. Model routing (§5.6: Anthropic + OpenAI-compatible, JSON fallback, provider fallback) → Task 8. Runtime (§5.1: install.ps1, doctor) → Task 0.

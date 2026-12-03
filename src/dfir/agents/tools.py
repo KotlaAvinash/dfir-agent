@@ -24,11 +24,15 @@ _CONFIDENCES = ("low", "medium", "high")
 _SEV_RANK_SQL = ("CASE lower(severity) WHEN 'critical' THEN 4 WHEN 'high' THEN 3 "
                  "WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END")
 
+# Defence in depth only.  The primary control is engine-level: the agent
+# connection is opened with enable_external_access=false (open_agent_store), so
+# DuckDB itself refuses file/network access however the query is disguised.
+# The text check therefore stays narrow (function names) and does NOT scan for
+# URLs or file names, which would reject legitimate evidence searches.
+_PAREN = r"(?:\s|--[^\n]*\n|/\*.*?\*/)*\("
 _DENY = re.compile(
-    r"\bread_\w*|\bglob\b|\w*_scan\b|\bsniff_csv\b|\bparquet_\w*|\bhttpfs\b|\bduckdb_secrets\b"
-    r"|\bhttps?://|\bs3://|\bgcs?://|\bgs://|\bazure://|\bhf://|\bfile:"
-    r"|\b(?:from|join)\s*'|\b(?:from|join)\s*\"[^\"]*[./\\]|,\s*'[^']*\.(?:csv|json|parquet|txt|tsv|db)'",
-    re.I)
+    r"\bread_\w*|\bsniff_csv\b|\bparquet_\w*|\w+_scan\b|\bhttpfs\b|\bduckdb_secrets\b"
+    r"|\b(?:glob|query|query_table)\b" + _PAREN, re.I | re.S)
 _FALLBACK_START = re.compile(r"^\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*(select|with)\b", re.I | re.S)
 _FORBIDDEN_WORDS = re.compile(r"\b(copy|attach|detach|install|load|pragma|set|export|import|call|"
                               r"insert|update|delete|drop|create|alter)\b", re.I)
@@ -120,6 +124,7 @@ class ToolBox:
         self.settings = settings
         self.agent_name = agent_name
         self.query_timeout_s = query_timeout_s
+        self._specs = self._build_specs()
         self._handlers = {
             "sql": self._sql, "search": self._search, "timeline": self._timeline,
             "detections": self._detections, "record_finding": self._record_finding,
@@ -127,6 +132,9 @@ class ToolBox:
 
     # ------------------------------------------------------------------ specs
     def specs(self) -> list[ToolSpec]:
+        return list(self._specs)
+
+    def _build_specs(self) -> list[ToolSpec]:
         cap = self.settings.sql_row_cap
         return [
             ToolSpec("sql",
@@ -191,7 +199,7 @@ class ToolBox:
                 return err("invalid arguments: expected a JSON object")
             if "_raw" in args:
                 return err(f"invalid arguments: not valid JSON: {str(args['_raw'])[:200]}")
-            spec = next(s for s in self.specs() if s.name == call.name)
+            spec = next(s for s in self._specs if s.name == call.name)
             props = spec.input_schema["properties"]
             extra = sorted(set(args) - set(props))
             if extra:
@@ -254,18 +262,38 @@ class ToolBox:
         timer.start()
         try:
             cols, rows = self._run(wrapped)
+            failure = None
         except duckdb.Error as e:
-            if timed_out.is_set():
-                raise _ArgError(f"query timed out after {self.query_timeout_s:g}s; "
-                                "narrow it or add filters/aggregation") from None
-            raise _ArgError(f"SQL error: {e}") from None
+            failure = (_ArgError(f"query timed out after {self.query_timeout_s:g}s; "
+                                 "narrow it or add filters/aggregation")
+                       if timed_out.is_set() else _ArgError(f"SQL error: {e}"))
         finally:
             timer.cancel()
-            try:
-                self.con.execute("ROLLBACK")
-            except duckdb.Error:
-                pass
+        if not self._rollback():
+            raise _ArgError("internal error: could not roll back the read-only transaction; "
+                            "the query result was discarded")
+        if failure is not None:
+            raise failure
         return _table(cols, rows)
+
+    def _rollback(self) -> bool:
+        """ROLLBACK; True only if it succeeded first time.
+
+        On failure, make a best effort to get the connection out of the
+        transaction (retry ROLLBACK) so later writes (record_finding) still
+        commit, but still report False so the caller returns an error.
+        """
+        try:
+            self.con.execute("ROLLBACK")
+            return True
+        except Exception:
+            for _ in range(2):
+                try:
+                    self.con.execute("ROLLBACK")
+                    break
+                except Exception:
+                    continue
+            return False
 
     def _search(self, text, artifact=None, limit=50):
         self._str("text", text)

@@ -57,3 +57,35 @@ def open_store(path: Path) -> duckdb.DuckDBPyConnection:
         con.execute(f"CREATE SEQUENCE IF NOT EXISTS {name}_seq START 1")
     con.execute(_DDL)
     return con
+
+
+def open_agent_store(path: Path) -> duckdb.DuckDBPyConnection:
+    """Open an existing case DB for the LLM agents with engine-level lockdown.
+
+    ``enable_external_access = false`` makes DuckDB itself refuse every
+    filesystem/network access (read_csv, read_text, COPY, ATTACH, httpfs,
+    ``query('...')`` tricks, extension install/load) and ``lock_configuration``
+    prevents the settings being switched back.  No schema is created or altered
+    (use ``open_store`` first); reads and ordinary INSERTs still work.
+
+    The TimeZone must be set *before* locking: with external access off the ICU
+    extension can no longer be autoloaded, and a locked config rejects SET.
+    (Passing TimeZone via ``config=`` fails for the same autoload reason, so the
+    lock is applied with SET statements after the TimeZone is initialised.)
+
+    The pipeline/loader connection must be closed first.  The settings are
+    applied with SET, so they are database-instance-wide (verified on DuckDB
+    2.0.1): another connection opened with the default config in the same
+    process shares the same locked instance (no error is raised), and a
+    still-open loader connection would suddenly lose file access (e.g. the bulk
+    ``read_json`` path).  Opening with ``config={"enable_external_access": False}``
+    instead raises ``ConnectionException: Can't open a connection to same
+    database file with a different configuration than existing connections``
+    while another connection is open, hence the SET approach.
+    """
+    con = duckdb.connect(str(path))
+    con.execute("SET TimeZone = 'UTC'")
+    con.execute("SELECT now()::VARCHAR")  # force ICU to load before external access is disabled
+    con.execute("SET enable_external_access = false")
+    con.execute("SET lock_configuration = true")
+    return con

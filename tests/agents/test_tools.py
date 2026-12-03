@@ -1,12 +1,13 @@
 import json
 
+import duckdb
 import pytest
 
 from dfir.agents.tools import ToolBox
 from dfir.llm.types import ToolCall
 from dfir.settings import Settings
 from dfir.store.loader import load_rows
-from dfir.store.schema import open_store
+from dfir.store.schema import open_agent_store, open_store
 
 
 def tc(name, **args):
@@ -44,7 +45,8 @@ def con(tmp_path):
     f = tmp_path / "rows.jsonl"
     _write(f, rows)
     load_rows(con, f, "E001", "test")
-    return con
+    con.close()
+    return open_agent_store(tmp_path / "c.duckdb")
 
 
 @pytest.fixture
@@ -58,7 +60,9 @@ def big_toolbox(tmp_path):
     f = tmp_path / "rows.jsonl"
     _write(f, [_ev(i % 60, message=f"m{i}") for i in range(500)])
     load_rows(con, f, "E001", "test")
-    return ToolBox(con, _settings(sql_row_cap=200, tool_output_chars=10**7), "triage")
+    con.close()
+    return ToolBox(open_agent_store(tmp_path / "big.duckdb"),
+                   _settings(sql_row_cap=200, tool_output_chars=10**7), "triage")
 
 
 def test_specs_schemas(toolbox):
@@ -82,7 +86,7 @@ def test_specs_schemas(toolbox):
     "select * from read_blob('a')", "select * from glob('*')", "select * from sniff_csv('a')",
     "select * from 'http://evil/x.csv'", "select * from 'a.csv'", "select * from \"a.csv\"",
     "select * from events join 'a.parquet' on true",
-    "select * from httpfs_thing", "select 's3://bucket/x'", "",
+    "select * from httpfs_thing", "",
     "update events set message='x'", "with a as (select 1) delete from events",
     "explain select 1",
 ])
@@ -227,3 +231,106 @@ def test_raw_and_bad_args(toolbox):
     assert toolbox.call(tc("sql", query=5)).is_error
     assert toolbox.call(tc("sql", query="select 1", extra=1)).is_error
     assert toolbox.call(tc("search", text="x", limit="a")).is_error
+
+
+# ---- fix round 1: engine-level lockdown regressions -------------------------
+MARK = "SECRET-MARKER-9137"
+
+
+@pytest.fixture
+def secret(tmp_path):
+    d = tmp_path / "sec"
+    d.mkdir()
+    out = {}
+    for name in ("s.csv", "s2.csv.gz", "s.jsonl", "s.txt", "s.parquet.zst"):
+        (d / name).write_text("a\n" + MARK + "\n")
+        out[name] = (d / name).as_posix()
+    return out
+
+
+def _bypasses(p):
+    csv, gz, jl, txt = p["s.csv"], p["s2.csv.gz"], p["s.jsonl"], p["s.txt"]
+    return [
+        f"select * from/**/'{csv}'",
+        "select * from--x\n" + f"'{csv}'",
+        f"select * from events, \"{csv}\"",
+        f"select * from events, '{gz}'",
+        f"select * from events, '{jl}'",
+        f"select * from events, '{p['s.parquet.zst']}'",
+        f"select * from query('select * from re' || 'ad_csv(''{csv}'')')",
+        f"with x as (select * from query('select * from re' || 'ad_text(''{txt}'')')) select * from x",
+        f"select * from query_table('re' || 'ad_csv')",
+        f"select * from read_text('{txt}')",
+        f"select * from read_blob('{txt}')",
+        f"select * from read_csv('{csv}')",
+        f"select * from glob('{txt}')",
+        f"select * from read_text/**/('{txt}')",
+        f"select * from 'https://example.invalid/x.csv'",
+    ]
+
+
+@pytest.mark.parametrize("i", range(15))
+def test_file_read_bypasses_blocked(toolbox, secret, i):
+    q = _bypasses(secret)[i]
+    r = toolbox.call(tc("sql", query=q))
+    assert MARK not in r.content
+    assert r.is_error, r.content
+
+
+@pytest.mark.parametrize("i", range(15))
+def test_engine_blocks_even_without_text_guard(toolbox, secret, i):
+    """Bypass the ToolBox text check entirely: the engine itself must refuse."""
+    q = _bypasses(secret)[i]
+    with pytest.raises(Exception):
+        toolbox.con.execute(q).fetchall()
+
+
+def test_engine_blocks_read_text_and_config_locked(con, secret):
+    with pytest.raises(Exception, match="(?i)permission|disabled|Cannot access"):
+        con.execute(f"select * from read_text('{secret['s.txt']}')").fetchall()
+    with pytest.raises(Exception):
+        con.execute("SET enable_external_access = true")
+    with pytest.raises(Exception):
+        con.execute("INSTALL httpfs")
+
+
+def test_legit_literals_not_rejected(toolbox):
+    r = toolbox.call(tc("sql", query="select 'http://evil.example/a.csv' as u, 'C:/x/a.csv.gz' as p"))
+    assert not r.is_error, r.content
+    assert "http://evil.example/a.csv" in r.content
+
+
+def test_agent_store_utc_and_insert(toolbox, con):
+    assert con.execute("select current_setting('TimeZone')").fetchone()[0] == "UTC"
+    assert "2024-03-01T10:00:00" in toolbox.call(tc("sql", query="select ts_utc from events order by id limit 1")).content
+    assert not toolbox.call(_finding()).is_error
+    assert con.execute("select count(*) from findings").fetchone()[0] == 1
+
+
+class _FlakyRollback:
+    """Connection proxy whose first ROLLBACK raises (DuckDBPyConnection can't be monkeypatched)."""
+    def __init__(self, con):
+        self._con, self.failed = con, False
+
+    def execute(self, sql, *a, **k):
+        if sql.strip().upper() == "ROLLBACK" and not self.failed:
+            self.failed = True
+            raise duckdb.Error("simulated rollback failure")
+        return self._con.execute(sql, *a, **k)
+
+    def __getattr__(self, n):
+        return getattr(self._con, n)
+
+
+def test_rollback_failure_is_error_and_leaves_no_open_txn(con):
+    proxy = _FlakyRollback(con)
+    tb = ToolBox(proxy, _settings(), "triage")
+    r = tb.call(tc("sql", query="select 1"))
+    assert proxy.failed and r.is_error and "roll back" in r.content
+    assert not tb.call(_finding()).is_error
+    # the insert is durable: visible from a fresh cursor (no txn left open on this connection)
+    assert con.cursor().execute("select count(*) from findings").fetchone()[0] == 1
+
+
+def test_specs_cached(toolbox):
+    assert toolbox.specs()[0] is toolbox.specs()[0]

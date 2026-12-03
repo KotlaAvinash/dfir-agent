@@ -40,17 +40,25 @@ def _json(v):
     return None if v is None else json.dumps(v, separators=(",", ":"))
 
 
-def _stage_small(con, rows_file: Path) -> int:
-    batch = []
-    for line in rows_file.read_text(encoding="utf-8", errors="replace").splitlines():
+def _iter_objs(fh):
+    for line in fh:
         if not line.strip():
             continue
         try:
             obj = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(obj, dict):
-            continue
+        if isinstance(obj, dict):
+            yield obj
+
+
+def _stage_small(con, rows_file: Path) -> int:
+    batch = []
+    # newline="\n": split on LF only (str.splitlines() would also split on
+    # U+2028/U+2029/U+0085 that may legitimately occur inside JSON strings).
+    with rows_file.open("r", encoding="utf-8", errors="replace", newline="\n") as fh:
+        lines = list(_iter_objs(fh))
+    for obj in lines:
         mitre = obj.get("mitre")
         batch.append((
             *(_scalar(obj.get(c)) for c in _TOP),
@@ -86,6 +94,14 @@ def _pick(c: str) -> str:
     if c == "extra":
         return "CASE WHEN kind='detection' THEN json_extract(event, '$.extra') ELSE extra END"
     return f"CASE WHEN kind='detection' THEN json_extract_string(event, '$.{c}') ELSE {c} END"
+
+
+def _insert_detections(con, evidence_id: str, parser: str) -> None:
+    con.execute("""
+        INSERT INTO detections(rule_id, rule_name, severity, mitre, event_ids, evidence_id, parser)
+        SELECT f.rule_id, f.rule_name, f.severity, f.mitre, [i.id], ?, ?
+        FROM _flat f JOIN _ids i USING (rn) WHERE f.kind = 'detection' ORDER BY i.id""",
+        [evidence_id, parser])
 
 
 def load_rows(con: duckdb.DuckDBPyConnection, rows_file: Path, evidence_id: str,
@@ -129,11 +145,7 @@ def load_rows(con: duckdb.DuckDBPyConnection, rows_file: Path, evidence_id: str,
                      ELSE f.extra END,
                 f.raw_ref
             FROM _flat f JOIN _ids i USING (rn) ORDER BY i.id""", [evidence_id, parser])
-        con.execute("""
-            INSERT INTO detections(rule_id, rule_name, severity, mitre, event_ids, evidence_id, parser)
-            SELECT f.rule_id, f.rule_name, f.severity, f.mitre, [i.id], ?, ?
-            FROM _flat f JOIN _ids i USING (rn) WHERE f.kind = 'detection' ORDER BY i.id""",
-            [evidence_id, parser])
+        _insert_detections(con, evidence_id, parser)
         con.execute("DROP TABLE IF EXISTS _stage; DROP TABLE IF EXISTS _num; "
                     "DROP TABLE IF EXISTS _ids; DROP TABLE IF EXISTS _flat")
         con.execute("COMMIT")

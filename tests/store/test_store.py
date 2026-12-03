@@ -133,3 +133,43 @@ def test_bulk_path_parity_and_malformed(tmp_path, monkeypatch):
     assert load_rows(con_small, big, "E1", "t") == 10_001
     assert _dump(con_bulk) == _dump(con_small)
     assert con_bulk.execute("select count(*) from detections").fetchone()[0] == 21
+
+
+def test_load_rolls_back_mid_transaction(tmp_path, monkeypatch):
+    import dfir.store.loader as ld
+    con = open_store(tmp_path / "c.duckdb")
+    rows = tmp_path / "rows.jsonl"
+    _write(rows, [{"kind": "event", "message": "x"},
+                  {"kind": "detection", "rule_id": "r", "mitre": [], "event": {"message": "y"}}])
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ld, "_insert_detections", boom)
+    try:
+        load_rows(con, rows, "E1", "t")
+        assert False, "expected failure"
+    except RuntimeError:
+        pass
+    assert con.execute("select count(*) from events").fetchone()[0] == 0
+    assert con.execute("select count(*) from detections").fetchone()[0] == 0
+    monkeypatch.undo()
+    assert load_rows(con, rows, "E1", "t") == 2
+    assert con.execute("select count(*) from detections").fetchone()[0] == 1
+
+
+def test_unicode_line_separators_kept_both_paths(tmp_path, monkeypatch):
+    import dfir.store.loader as ld
+    msgs = ["a\u2028b", "c\u0085d", "e\u2029f"]
+    f = tmp_path / "u.jsonl"
+    f.write_text("\n".join(json.dumps({"kind": "event", "message": m}, ensure_ascii=False)
+                           for m in msgs), encoding="utf-8", newline="\n")
+    got = []
+    for thr in (10**9, 0):
+        monkeypatch.setattr(ld, "BULK_THRESHOLD", thr)
+        con = open_store(tmp_path / f"u{thr}.duckdb")
+        stats = {}
+        assert load_rows(con, f, "E1", "t", stats=stats) == 3
+        assert stats["skipped"] == 0
+        got.append(sorted(r[0] for r in con.execute("select message from events").fetchall()))
+    assert got[0] == got[1] == sorted(msgs)

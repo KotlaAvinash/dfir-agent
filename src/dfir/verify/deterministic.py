@@ -13,14 +13,14 @@ class VerifySummary:
 def verify_findings(con) -> VerifySummary:
     """Mark each ``draft`` finding verified/rejected; already-decided findings are untouched."""
     drafts = con.execute("SELECT id, event_ids FROM findings WHERE status = 'draft' ORDER BY id").fetchall()
-    wanted = sorted({i for _, ids in drafts for i in (ids or [])})
+    wanted = sorted({i for _, ids in drafts for i in (ids or []) if i is not None})
     existing: set[int] = set()
     if wanted:  # one bulk query for every cited id
         existing = {r[0] for r in con.execute(
             "SELECT id FROM events WHERE id IN (SELECT unnest(?::BIGINT[]))", [wanted]).fetchall()}
     verified = rejected = 0
     for fid, ids in drafts:
-        ids = list(ids or [])
+        ids = [i for i in (ids or []) if i is not None]
         if not ids:
             status, note = "rejected", "rejected: no event ids"
         else:

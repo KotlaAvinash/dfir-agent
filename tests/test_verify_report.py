@@ -131,3 +131,47 @@ def test_lead_skipped_and_empty_text(case, con):
     write_report(case, MANIFEST, [], AgentResult("skipped", "", 0, "no data loaded"), con)
     md = (case.report_dir / "report.md").read_text(encoding="utf-8")
     assert "skipped" in md and "no data loaded" in md
+
+
+def test_csv_formula_injection_neutralised(case, con):
+    store_msgs = ["=cmd|' /C calc'!A0", "+1", "-1", "@x", "\tx"]
+    con.execute("UPDATE events SET message = '=cmd|'' /C calc''!A0', \"user\" = '@bob' WHERE id = 1")
+    _finding(con, "T", [1, 2])
+    verify_findings(con)
+    write_report(case, MANIFEST, [], DONE, con)
+    rows = list(csv.DictReader((case.report_dir / "timeline.csv").open(encoding="utf-8", newline="")))
+    msgs = {r["message"] for r in rows}
+    assert "'=cmd|' /C calc'!A0" in msgs and "=cmd|' /C calc'!A0" not in msgs
+    assert any(r["user"] == "'@bob" for r in rows)
+    data = json.loads((case.report_dir / "findings.json").read_text(encoding="utf-8"))
+    assert any(e["message"].startswith("=cmd") for e in data[0]["events"])  # fidelity kept
+    assert store_msgs
+
+
+def test_locked_target_falls_back(case, con, monkeypatch):
+    import os as _os
+    _finding(con, "T", [1])
+    verify_findings(con)
+    real = _os.replace
+
+    def fake(src, dst, *a, **k):
+        if str(dst).endswith("timeline.csv"):
+            raise PermissionError("locked")
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr("dfir.report.markdown.os.replace", fake)
+    monkeypatch.setattr("dfir.report.markdown.time.sleep", lambda s: None)
+    paths = write_report(case, MANIFEST, [], DONE, con)
+    names = sorted(p.name for p in paths)
+    assert len(paths) == 3 and "report.md" in names and "findings.json" in names
+    assert any(n.startswith("timeline-") and n.endswith(".csv") for n in names)
+    assert not list(case.report_dir.glob("*.tmp"))
+
+
+def test_markdown_cannot_be_forged(case, con):
+    _finding(con, "Title\n## Forged", [1], narrative="line1\n## Fake heading\n| a | b |")
+    verify_findings(con)
+    write_report(case, MANIFEST, [], AgentResult("done", "sum\n## Evil", 1), con)
+    md = (case.report_dir / "report.md").read_text(encoding="utf-8")
+    assert "\n## Fake heading" not in md and "\n## Evil" not in md and "\n## Forged" not in md
+    assert "> ## Fake heading" in md

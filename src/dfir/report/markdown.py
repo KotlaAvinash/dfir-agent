@@ -9,6 +9,8 @@ import csv
 import io
 import json
 import os
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 _SEV = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -27,18 +29,66 @@ def _iso(ts) -> str:
     return "" if ts is None else ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
 
 
-def _atomic(path: Path, data: str, newline=None) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8", newline=newline) as fh:
-        fh.write(data)
-    os.replace(tmp, path)
+def _line(v) -> str:
+    """Single-line escaped text (titles, bullet fields)."""
+    return " ".join(_esc(v).split())
+
+
+def _quote(v) -> str:
+    """Escaped text as a blockquote so it cannot forge headings or tables."""
+    text = _esc(v).strip().replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join("> " + ln if ln else ">" for ln in text.split("\n"))
+
+
+def _csv_safe(v):
+    if isinstance(v, str) and v and v[0] in "=+-@\t\r":
+        return "'" + v
+    return v
+
+
+def _write_all(files: list[tuple[Path, str, str | None]]) -> list[Path]:
+    """Write every temp file first, then replace; never raise on a locked target."""
+    tmps = []
+    written: list[Path] = []
+    try:
+        for path, data, newline in files:
+            tmp = path.with_name(path.name + ".tmp")
+            with open(tmp, "w", encoding="utf-8", newline=newline) as fh:
+                fh.write(data)
+            tmps.append((path, tmp))
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        for path, tmp in tmps:
+            target = path
+            for attempt in range(4):
+                try:
+                    os.replace(tmp, target)
+                    break
+                except PermissionError:
+                    if attempt < 3:
+                        time.sleep(0.1)
+                        continue
+                    target = path.with_name(f"{path.stem}-{stamp}{path.suffix}")
+                    try:
+                        os.replace(tmp, target)
+                    except OSError:
+                        target = None
+                    break
+            if target is not None:
+                written.append(target)
+    finally:
+        for _, tmp in tmps:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return written
 
 
 def _load_findings(con):
     rows = con.execute(
         "SELECT id, agent, title, severity, confidence, mitre, narrative, event_ids "
         "FROM findings WHERE status = 'verified' ORDER BY id").fetchall()
-    ids = sorted({i for r in rows for i in (r[7] or [])})
+    ids = sorted({i for r in rows for i in (r[7] or []) if i is not None})
     events = {}
     if ids:
         cols = ", ".join(_EVENT_COLS)
@@ -49,7 +99,7 @@ def _load_findings(con):
             events[d["id"]] = d
     findings = []
     for fid, agent, title, sev, conf, mitre, narr, eids in rows:
-        eids = list(dict.fromkeys(eids or []))
+        eids = list(dict.fromkeys(i for i in (eids or []) if i is not None))
         evs = sorted((events[i] for i in eids if i in events),
                      key=lambda e: (e["_ts"] is None, e["ts_utc"], e["id"]))
         findings.append({"id": fid, "title": title, "severity": sev, "confidence": conf,
@@ -86,8 +136,8 @@ def write_report(case, manifest, step_records, lead, con, extra_limitations: lis
         "SELECT rule_name, severity, count(*) AS n FROM detections "
         "GROUP BY rule_id, rule_name, severity ORDER BY n DESC, rule_name LIMIT 20").fetchall()
 
-    md = [f"# DFIR Report — {_esc(case.dir.name)}", "", "## Executive summary", "",
-          _esc(lead.final_text).strip() or "_No summary was produced by the lead agent._", "",
+    md = [f"# DFIR Report — {_line(case.dir.name)}", "", "## Executive summary", "",
+          _quote(lead.final_text) if (lead.final_text or "").strip() else "_No summary was produced by the lead agent._", "",
           "## Evidence", "", "| ID | File | Kind | SHA-256 | MD5 | Status |", "|---|---|---|---|---|---|"]
     for it in manifest.items:
         md.append(f"| {_cell(it.evidence_id)} | {_cell(it.path.name)} | {_cell(it.kind)} | "
@@ -96,10 +146,10 @@ def write_report(case, manifest, step_records, lead, con, extra_limitations: lis
     if not findings:
         md.append("No verified findings.")
     for n, f in enumerate(findings, 1):
-        md += [f"### {n}. {_esc(f['title'])}", "",
-               f"- Severity: {_esc(f['severity'])}", f"- Confidence: {_esc(f['confidence'])}",
-               f"- MITRE: {_esc(', '.join(f['mitre'])) or 'n/a'}", "",
-               _esc(f["narrative"]).strip(), "",
+        md += [f"### {n}. {_line(f['title'])}", "",
+               f"- Severity: {_line(f['severity'])}", f"- Confidence: {_line(f['confidence'])}",
+               f"- MITRE: {_line(', '.join(f['mitre'])) or 'n/a'}", "",
+               _quote(f["narrative"]), "",
                "| Event ID | ts_utc | Artifact | Message | Raw ref |", "|---|---|---|---|---|"]
         md += [f"| {e['id']} | {_cell(e['ts_utc'])} | {_cell(e['artifact'])} | {_cell(e['message'])} | "
                f"{_cell(e['raw_ref'])} |" for e in f["events"]]
@@ -128,12 +178,11 @@ def write_report(case, manifest, step_records, lead, con, extra_limitations: lis
     w = csv.writer(buf, lineterminator="\r\n")
     w.writerow(["ts_utc", "host", "artifact", "event_type", "user", "message", "raw_ref", "finding_ids"])
     for e in sorted(timeline.values(), key=lambda e: (e["_ts"] is None, e["ts_utc"], e["id"])):
-        w.writerow([e["ts_utc"], e["host"], e["artifact"], e["event_type"], e["user"], e["message"],
-                    e["raw_ref"], ";".join(map(str, e["finding_ids"]))])
+        w.writerow([_csv_safe(x) for x in (e["ts_utc"], e["host"], e["artifact"], e["event_type"], e["user"],
+                                           e["message"], e["raw_ref"], ";".join(map(str, e["finding_ids"])))])
 
     case.report_dir.mkdir(parents=True, exist_ok=True)
     out = [case.report_dir / "report.md", case.report_dir / "findings.json", case.report_dir / "timeline.csv"]
-    _atomic(out[0], "\n".join(md))
-    _atomic(out[1], json.dumps(ev_json, indent=2, ensure_ascii=False, default=str))
-    _atomic(out[2], buf.getvalue(), newline="")
-    return out
+    return _write_all([(out[0], chr(10).join(md), None),
+                       (out[1], json.dumps(ev_json, indent=2, ensure_ascii=False, default=str), None),
+                       (out[2], buf.getvalue(), "")])

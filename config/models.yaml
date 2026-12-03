@@ -1,0 +1,4 @@
+roles:
+  lead:
+    - {provider: anthropic, model: claude-opus-5-5, effort: high}
+    - {provider: openai_compat, model: "${DFIR_ALT_MODEL}", base_url_env: DFIR_ALT_BASE_URL, api_key_env: DFIR_ALT_API_KEY, tool_mode: native}

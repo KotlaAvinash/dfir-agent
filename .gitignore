@@ -1,0 +1,10 @@
+.venv/
+cases/
+tools/
+__pycache__/
+*.duckdb
+*.duckdb.wal
+.superpowers/
+.claude/settings.local.json
+.pytest_cache/
+*.egg-info/

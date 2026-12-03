@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,6 +45,7 @@ def run_agent(model: ChatModel, system: str, task: str, toolbox: ToolBox, max_st
             out.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
             out.flush()
 
+        log(0, "run_start", ts=datetime.now(timezone.utc).isoformat(), model=model.name)
         steps = 0
         try:
             conv = model.start(system, toolbox.specs())
@@ -68,8 +70,14 @@ def run_agent(model: ChatModel, system: str, task: str, toolbox: ToolBox, max_st
                     if continued:
                         return AgentResult("max_steps" if wrapping else "done", turn.text, steps)
                     continued = True
-                    turn = step(user_text=CONTINUE_TEXT)
+                    results = [_run_tool(toolbox, c) for c in turn.tool_calls]
+                    if results:
+                        log(steps, "tool", tool_results=results)
+                        turn = step(tool_results=results, user_text=CONTINUE_TEXT)
+                    else:
+                        turn = step(user_text=CONTINUE_TEXT)
                     continue
+                continued = False
                 if turn.stop != "tool_use" or not turn.tool_calls:
                     return AgentResult("max_steps" if wrapping else "done", turn.text, steps)
                 if wrapping and steps >= max_steps + WRAPUP_EXTRA_STEPS:

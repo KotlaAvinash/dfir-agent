@@ -112,7 +112,7 @@ def test_transcript_written(tb, tmp_path):
     p = tmp_path / "sub" / "t.jsonl"
     fake = FakeModel([use(sql(), text="looking", usage={"in": 1}), Turn("fin ü")])
     run_agent(fake, "s", "t", tb, 10, p)
-    lines = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()]
+    lines = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()][1:]
     assert [(x["step"], x["direction"]) for x in lines] == [(1, "assistant"), (1, "tool"), (2, "assistant")]
     assert lines[0]["text"] == "looking" and lines[0]["usage"] == {"in": 1}
     assert lines[0]["tool_calls"][0] == {"id": "c1", "name": "sql",
@@ -126,7 +126,7 @@ def test_transcript_written(tb, tmp_path):
 def test_transcript_survives_model_error(tb, tmp_path):
     p = tmp_path / "t.jsonl"
     run_agent(FakeModel([use(sql()), ModelError("x")]), "s", "t", tb, 10, p)
-    assert len(p.read_text(encoding="utf-8").splitlines()) == 2
+    assert len(p.read_text(encoding="utf-8").splitlines()) == 3
 
 
 def test_tool_exception_becomes_error_result(tb, tmp_path):
@@ -138,3 +138,29 @@ def test_tool_exception_becomes_error_result(tb, tmp_path):
     assert r.status == "done"
     res = fake.calls[1]["tool_results"][0]
     assert res.is_error and "kaput" in res.content
+
+
+def test_max_tokens_with_tool_calls_answers_them(tb, tmp_path):
+    fake = FakeModel([Turn("cut", [sql("x")], stop="max_tokens"), Turn("done")])
+    r = run_agent(fake, "s", "t", tb, 5, tmp_path / "t.jsonl")
+    assert r.status == "done" and r.steps == 2
+    c = fake.calls[1]
+    assert c["user_text"] == "Continue." and [x.call_id for x in c["tool_results"]] == ["x"]
+
+
+def test_continue_allowance_resets(tb, tmp_path):
+    fake = FakeModel([Turn("a", stop="max_tokens"), use(sql()), Turn("b", stop="max_tokens"),
+                      Turn("c")])
+    r = run_agent(fake, "s", "t", tb, 10, tmp_path / "t.jsonl")
+    assert r.status == "done" and r.final_text == "c" and r.steps == 4
+    assert fake.calls[3]["user_text"] == "Continue."
+
+
+def test_run_start_record(tb, tmp_path):
+    p = tmp_path / "t.jsonl"
+    for _ in range(2):
+        run_agent(FakeModel([Turn("x")]), "s", "t", tb, 5, p)
+    lines = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()]
+    starts = [x for x in lines if x["direction"] == "run_start"]
+    assert len(starts) == 2 and starts[0]["model"] == "fake" and starts[0]["ts"]
+    assert lines[0]["direction"] == "run_start"

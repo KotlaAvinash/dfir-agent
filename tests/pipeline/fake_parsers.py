@@ -1,0 +1,46 @@
+"""Test-only parsers; importable by spawned pool workers (tests/pipeline is on sys.path)."""
+from __future__ import annotations
+
+import json
+import time
+
+from dfir.pipeline.base import StepContext, StepOutput, register
+
+
+@register
+class OkParser:
+    name = "ok_parser"
+
+    def run(self, item, ctx: StepContext) -> StepOutput:
+        ctx.work_dir.mkdir(parents=True, exist_ok=True)
+        rows = ctx.work_dir / "rows.jsonl"
+        with rows.open("w", encoding="utf-8") as f:
+            for i in range(3):
+                f.write(json.dumps({"kind": "event", "ts_utc": f"2024-01-01T00:00:0{i}Z",
+                                    "artifact": "test", "message": f"m{i}"}) + "\n")
+        return StepOutput("done", rows, {"n": 3}, ["ok"], tool="fake", tool_version="1.0")
+
+
+@register
+class BoomParser:
+    name = "boom_parser"
+
+    def run(self, item, ctx):
+        raise RuntimeError("boom")
+
+
+@register
+class AfterParser:
+    name = "after_parser"
+
+    def run(self, item, ctx):
+        return StepOutput("done", None, {"dep": ctx.dep_artifacts}, [])
+
+
+@register
+class SleepParser:
+    name = "sleep_parser"
+
+    def run(self, item, ctx):
+        time.sleep(4)
+        return StepOutput("done", None, {}, [])

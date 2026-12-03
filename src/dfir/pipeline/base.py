@@ -1,0 +1,53 @@
+"""Parser framework: step context/output types, parser protocol, registry."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Protocol
+
+from dfir.intake.manifest import EvidenceItem
+from dfir.settings import Settings
+
+
+@dataclass
+class StepContext:
+    case_dir: Path
+    work_dir: Path  # case/work/<evidence_id>/<step_id>
+    settings: Settings
+    dep_artifacts: dict[str, dict] = field(default_factory=dict)  # dep step id -> artifacts
+
+
+@dataclass
+class StepOutput:
+    status: str  # "done" | "partial" | "failed"
+    rows_file: Path | None = None
+    artifacts: dict = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+    tool: str = ""
+    tool_version: str = ""
+
+
+class Parser(Protocol):
+    """Must be picklable, importable at module top level, and side-effect free
+    outside ``ctx.work_dir``."""
+
+    name: str
+
+    def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput: ...
+
+
+_REGISTRY: dict[str, type] = {}
+
+
+def register(parser_cls):
+    """Class decorator: register a parser class under its ``name``."""
+    _REGISTRY[parser_cls.name] = parser_cls
+    return parser_cls
+
+
+def get_parser(name: str) -> Parser:
+    """Instantiate the registered parser; raises KeyError for an unknown name."""
+    try:
+        return _REGISTRY[name]()
+    except KeyError:
+        raise KeyError(f"unknown parser {name}") from None

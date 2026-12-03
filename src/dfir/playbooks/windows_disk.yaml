@@ -1,0 +1,14 @@
+name: windows_disk
+steps:
+  - id: hash
+    parser: hash
+    needs: []
+    tier: fast
+  - id: dissect_windows
+    parser: dissect_windows
+    needs: []
+    tier: fast
+  - id: hayabusa
+    parser: hayabusa
+    needs: [dissect_windows]
+    tier: fast

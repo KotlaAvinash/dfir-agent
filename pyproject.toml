@@ -21,3 +21,6 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["slow: slow tests (real tools / large inputs)"]
+
+[tool.setuptools.package-data]
+dfir = ["playbooks/*.yaml"]

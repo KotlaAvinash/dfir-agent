@@ -112,3 +112,58 @@ def test_default_playbook_loads():
     assert pb.steps[2].needs == ["dissect_windows"]
     import dfir.parsers  # noqa: F401
     assert get_parser("hash").name == "hash"
+
+
+def _add_item(manifest, tmp_path, eid="E002"):
+    ev = tmp_path / f"{eid}.dd"
+    ev.write_bytes(b"x" + eid.encode())
+    manifest.items.append(EvidenceItem(eid, ev, playbook="t", size=ev.stat().st_size))
+
+
+def test_queued_steps_do_not_time_out_while_waiting(env):
+    import time
+    case, manifest, settings, con, pbdir, _ = env
+    settings.workers, settings.step_timeout_s = 1, 3
+    _write_pb(pbdir, "t", [(f"s{i}", "sleep2_parser", []) for i in range(3)])
+    t0 = time.monotonic()
+    recs = run_pipeline(case, manifest, settings, con)
+    assert [r.status for r in recs] == ["done"] * 3
+    assert time.monotonic() - t0 >= 6
+
+
+def test_hung_step_killed_promptly(env):
+    import multiprocessing as mp
+    import time
+    case, manifest, settings, con, pbdir, _ = env
+    settings.step_timeout_s = 1
+    _write_pb(pbdir, "t", [("hang", "hang_parser", []), ("ok", "ok_parser", [])])
+    t0 = time.monotonic()
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert time.monotonic() - t0 < 15
+    assert recs["hang"].status == "failed" and recs["hang"].notes == ["timeout after 1s"]
+    assert recs["ok"].status == "done"
+    assert mp.active_children() == []
+
+
+def test_worker_crash_isolated(env, tmp_path):
+    case, manifest, settings, con, pbdir, _ = env
+    _add_item(manifest, tmp_path)
+    _write_pb(pbdir, "t", [("crash", "crash_parser", []), ("ok", "ok_parser", []),
+                           ("dep", "after_parser", ["crash"])])
+    recs = {(r.evidence_id, r.step_id): r for r in run_pipeline(case, manifest, settings, con)}
+    for eid in ("E001", "E002"):
+        assert recs[(eid, "crash")].status == "failed"
+        assert recs[(eid, "crash")].notes == ["worker crashed (exitcode 3)"]
+        assert recs[(eid, "ok")].status == "done"
+        assert recs[(eid, "dep")].status == "skipped"
+    assert _count(con) == 6
+
+
+def test_two_items_same_playbook(env, tmp_path):
+    case, manifest, settings, con, pbdir, _ = env
+    _add_item(manifest, tmp_path)
+    _write_pb(pbdir, "t", [("ok", "ok_parser", []), ("after", "after_parser", ["ok"])])
+    recs = run_pipeline(case, manifest, settings, con)
+    assert len(recs) == 4 and all(r.status == "done" for r in recs)
+    assert con.execute("select count(distinct evidence_id) from events").fetchone()[0] == 2
+    assert _count(con) == 6

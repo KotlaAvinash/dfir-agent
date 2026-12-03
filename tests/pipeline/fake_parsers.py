@@ -44,3 +44,31 @@ class SleepParser:
     def run(self, item, ctx):
         time.sleep(4)
         return StepOutput("done", None, {}, [])
+
+
+@register
+class Sleep2Parser:
+    name = "sleep2_parser"
+
+    def run(self, item, ctx):
+        time.sleep(2)
+        return StepOutput("done", None, {}, [])
+
+
+@register
+class HangParser:
+    name = "hang_parser"
+
+    def run(self, item, ctx):
+        time.sleep(120)
+        return StepOutput("done", None, {}, [])
+
+
+@register
+class CrashParser:
+    name = "crash_parser"
+
+    def run(self, item, ctx):
+        import os
+
+        os._exit(3)

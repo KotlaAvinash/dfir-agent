@@ -1,15 +1,15 @@
-"""Pipeline runner: dependency-ordered steps over a process pool, with resume.
+"""Pipeline runner: dependency-ordered steps, one spawned process per step, with resume.
 
-Timeouts: a stuck worker cannot be killed through ``concurrent.futures``. On
-timeout the step is marked ``failed`` and the run continues; the worker process
-may linger (and occupy a pool slot) until it finishes. If anything timed out the
-pool is shut down with ``wait=False, cancel_futures=True`` so it never blocks.
+At most ``settings.workers`` step processes are alive at once. The timeout clock
+starts when a step's process starts; on timeout the process is terminated (then
+killed) so nothing lingers. A child that dies without a result (crash) fails only
+its own step.
 """
 from __future__ import annotations
 
 import importlib
+import multiprocessing as mp
 import time
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,7 +23,7 @@ from dfir.settings import Settings
 from dfir.store.loader import delete_rows, load_rows
 
 _OK = ("done", "partial")
-_POLL_S = 0.05
+_POLL_S = 0.02
 
 
 @dataclass
@@ -34,13 +34,27 @@ class StepRecord:
     notes: list[str] = field(default_factory=list)
 
 
-def _worker(parser_name: str, module: str, item: EvidenceItem, ctx: StepContext) -> StepOutput:
-    """Runs in the pool process: make sure the parser's module is imported first."""
-    import dfir.parsers  # noqa: F401  (registers built-in parsers)
+def _child(conn, parser_name: str, module: str, item: EvidenceItem, ctx: StepContext) -> None:
+    """Runs in the step process: import the parser's module, run, send the result."""
+    try:
+        import dfir.parsers  # noqa: F401  (registers built-in parsers)
 
-    if module:
-        importlib.import_module(module)
-    return get_parser(parser_name).run(item, ctx)
+        if module:
+            importlib.import_module(module)
+        out = get_parser(parser_name).run(item, ctx)
+        conn.send(("ok", out))
+    except BaseException as e:  # noqa: BLE001
+        conn.send(("err", f"{type(e).__name__}: {e}"))
+    finally:
+        conn.close()
+
+
+def _stop(proc) -> None:
+    proc.terminate()
+    proc.join(2)
+    if proc.is_alive():
+        proc.kill()
+        proc.join(5)
 
 
 def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> list[StepRecord]:
@@ -113,12 +127,12 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
         custody.record("parse", args=[st.id, st.parser], input_sha256=item.sha256 or "")
         finish(key, "failed", [note])
 
-    pool = ProcessPoolExecutor(max_workers=max(1, settings.workers))
-    timed_out = False
-    running: dict = {}  # future -> [key, item, st, started_at | None]
+    mpctx = mp.get_context("spawn")
+    workers = max(1, settings.workers)
+    ready: list = []  # (key, item, st, ctx, module)
+    running: list = []  # [key, item, st, proc, conn, started_at]
     try:
-        while todo or running:
-            # settle skips / launch ready steps
+        while todo or ready or running:
             progressed = True
             while progressed:
                 progressed = False
@@ -145,36 +159,62 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
                     work.mkdir(parents=True, exist_ok=True)
                     ctx = StepContext(case.dir, work, settings,
                                       {n: arts.get((key[0], n), {}) for n in st.needs})
-                    fut = pool.submit(_worker, st.parser, type(parser).__module__, item, ctx)
-                    running[fut] = [key, item, st, None]
-            if not running:
-                for key in list(todo):  # unsatisfiable (cycle) -> nothing can run
-                    item, st = todo.pop(key)
-                    finish(key, "skipped", ["unresolvable dependencies"])
-                break
-            done, _ = wait(list(running), timeout=_POLL_S, return_when=FIRST_COMPLETED)
-            now = time.monotonic()
-            for fut in done:
-                key, item, st, _t = running.pop(fut)
+                    ready.append((key, item, st, ctx, type(parser).__module__))
+            while ready and len(running) < workers:
+                key, item, st, ctx, module = ready.pop(0)
                 try:
-                    out = fut.result()
+                    parent_conn, child_conn = mpctx.Pipe(duplex=False)
+                    proc = mpctx.Process(target=_child, daemon=True,
+                                         args=(child_conn, st.parser, module, item, ctx))
+                    proc.start()
+                    child_conn.close()
                 except Exception as e:  # noqa: BLE001
-                    fail_unrun(key, item, st, f"{type(e).__name__}: {e}")
-                else:
-                    complete(key, item, st, out)
-            for fut, meta in list(running.items()):
-                if meta[3] is None:
-                    if fut.running():
-                        meta[3] = now
-                elif now - meta[3] > settings.step_timeout_s:
-                    key, item, st, _t = meta
-                    del running[fut]
-                    fut.cancel()
-                    timed_out = True
+                    fail_unrun(key, item, st, f"could not start worker: {type(e).__name__}: {e}")
+                    continue
+                running.append([key, item, st, proc, parent_conn, time.monotonic()])
+            if not running:
+                if not ready:
+                    for key in list(todo):  # unsatisfiable (cycle)
+                        item, st = todo.pop(key)
+                        finish(key, "skipped", ["unresolvable dependencies"])
+                continue
+            time.sleep(_POLL_S)
+            for r in list(running):
+                key, item, st, proc, conn, started = r
+                msg = None
+                try:
+                    if conn.poll():
+                        msg = conn.recv()
+                except (EOFError, OSError):
+                    msg = None
+                if msg is None and not proc.is_alive():
+                    try:  # result may have landed just before exit
+                        if conn.poll():
+                            msg = conn.recv()
+                    except (EOFError, OSError):
+                        msg = None
+                    if msg is None:
+                        proc.join(5)
+                        running.remove(r)
+                        conn.close()
+                        fail_unrun(key, item, st, f"worker crashed (exitcode {proc.exitcode})")
+                        continue
+                if msg is not None:
+                    running.remove(r)
+                    conn.close()
+                    proc.join(5)
+                    if proc.is_alive():
+                        _stop(proc)
+                    if msg[0] == "ok":
+                        complete(key, item, st, msg[1])
+                    else:
+                        fail_unrun(key, item, st, msg[1])
+                elif time.monotonic() - started > settings.step_timeout_s:
+                    running.remove(r)
+                    _stop(proc)
+                    conn.close()
                     fail_unrun(key, item, st, f"timeout after {settings.step_timeout_s}s")
     finally:
-        if timed_out:
-            pool.shutdown(wait=False, cancel_futures=True)
-        else:
-            pool.shutdown(wait=True)
+        for r in running:  # abnormal exit: never leave children behind
+            _stop(r[3])
     return [records[k] for k in order]

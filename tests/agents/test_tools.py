@@ -1,0 +1,229 @@
+import json
+
+import pytest
+
+from dfir.agents.tools import ToolBox
+from dfir.llm.types import ToolCall
+from dfir.settings import Settings
+from dfir.store.loader import load_rows
+from dfir.store.schema import open_store
+
+
+def tc(name, **args):
+    return ToolCall(id="c1", name=name, arguments=args)
+
+
+def _settings(**kw):
+    return Settings(workers=1, tools={}, **kw)
+
+
+def _write(path, rows):
+    path.write_text("\n".join(json.dumps(r) for r in rows))
+
+
+def _ev(i, **kw):
+    base = {"kind": "event", "ts_utc": f"2024-03-01T10:{i:02d}:00Z", "artifact": "evtx",
+            "host": "WS01", "user": "alice", "message": f"event number {i}",
+            "object_path": f"C:\\Users\\alice\\f{i}.txt"}
+    base.update(kw)
+    return base
+
+
+def _det(name, sev, i):
+    return {"kind": "detection", "rule_id": name, "rule_name": name, "severity": sev,
+            "mitre": ["T1003"], "event": _ev(i, artifact="hayabusa", message=f"det {name} {i}")}
+
+
+@pytest.fixture
+def con(tmp_path):
+    con = open_store(tmp_path / "c.duckdb")
+    rows = [_ev(i) for i in range(8)]
+    rows.append(_ev(8, message="O'Brien logged on", host="WS02", artifact="security"))
+    rows += [_det("Mimikatz", "high", 10), _det("Mimikatz", "high", 11),
+             _det("Odd Login", "medium", 12), _det("Noise", "low", 13)]
+    f = tmp_path / "rows.jsonl"
+    _write(f, rows)
+    load_rows(con, f, "E001", "test")
+    return con
+
+
+@pytest.fixture
+def toolbox(con):
+    return ToolBox(con, _settings(), "triage")
+
+
+@pytest.fixture
+def big_toolbox(tmp_path):
+    con = open_store(tmp_path / "big.duckdb")
+    f = tmp_path / "rows.jsonl"
+    _write(f, [_ev(i % 60, message=f"m{i}") for i in range(500)])
+    load_rows(con, f, "E001", "test")
+    return ToolBox(con, _settings(sql_row_cap=200, tool_output_chars=10**7), "triage")
+
+
+def test_specs_schemas(toolbox):
+    specs = {s.name: s for s in toolbox.specs()}
+    assert set(specs) == {"sql", "search", "timeline", "detections", "record_finding"}
+    for s in specs.values():
+        assert s.input_schema["additionalProperties"] is False
+        assert "required" in s.input_schema
+    assert "user" in specs["sql"].description and "ts_utc" in specs["sql"].description
+
+
+@pytest.mark.parametrize("q", [
+    "DROP TABLE events", "select 1; delete from events",
+    "insert into events default values", "select 1; select 2",
+    "copy events to 'x.csv'", "attach 'x.db'", "install httpfs", "load httpfs",
+    "pragma database_list", "set TimeZone='UTC'", "export database 'd'", "call pragma_version()",
+    "select * from read_csv('a.csv')", "select * from read_csv_auto('a.csv')",
+    "SELECT * FROM READ_JSON('a.json')", "select * from read_ndjson('a')",
+    "select * from read_parquet('a.parquet')", "select * from parquet_scan('a')",
+    "select * from parquet_metadata('a')", "select * from read_text('a')",
+    "select * from read_blob('a')", "select * from glob('*')", "select * from sniff_csv('a')",
+    "select * from 'http://evil/x.csv'", "select * from 'a.csv'", "select * from \"a.csv\"",
+    "select * from events join 'a.parquet' on true",
+    "select * from httpfs_thing", "select 's3://bucket/x'", "",
+    "update events set message='x'", "with a as (select 1) delete from events",
+    "explain select 1",
+])
+def test_sql_rejects(toolbox, con, q):
+    r = toolbox.call(tc("sql", query=q))
+    assert r.is_error
+    assert con.execute("select count(*) from events").fetchone()[0] == 13
+
+
+def test_sql_ok_and_formatting(toolbox):
+    r = toolbox.call(tc("sql", query="-- c\nselect id, ts_utc, user, message from events order by id limit 2"))
+    assert not r.is_error, r.content
+    lines = r.content.splitlines()
+    assert lines[0] == "| id | ts_utc | user | message |"
+    assert "2024-03-01T10:00:00" in lines[2]
+    assert lines[-1] == "(2 rows)"
+
+
+def test_sql_with_and_trailing_semicolon_and_comment(toolbox):
+    r = toolbox.call(tc("sql", query="with a as (select 1 as x) select x from a; -- end"))
+    assert not r.is_error, r.content
+    assert "(1 rows)" in r.content
+
+
+def test_sql_newlines_in_cells(toolbox):
+    r = toolbox.call(tc("sql", query="select 'a\nb' as c"))
+    assert "| a b |" in r.content
+
+
+def test_sql_applies_row_cap(big_toolbox):
+    r = big_toolbox.call(tc("sql", query="select * from events"))
+    assert "(200 rows)" in r.content
+    r = big_toolbox.call(tc("sql", query="select * from events limit 100000"))
+    assert "(200 rows)" in r.content
+    r = big_toolbox.call(tc("sql", query="select * from events limit 5"))
+    assert "(5 rows)" in r.content
+
+
+def test_sql_error_is_result(toolbox):
+    assert toolbox.call(tc("sql", query="select * from nope")).is_error
+
+
+def test_sql_timeout(con):
+    tb = ToolBox(con, _settings(), "triage", query_timeout_s=0.3)
+    r = tb.call(tc("sql", query="select count(*) from range(100000000000) a, range(1000000) b"))
+    assert r.is_error and "timed out" in r.content
+    assert not tb.call(tc("sql", query="select 1")).is_error
+
+
+def test_output_truncated(con):
+    tb = ToolBox(con, _settings(tool_output_chars=100), "triage")
+    r = tb.call(tc("sql", query="select * from events"))
+    assert "\n[truncated: " in r.content and r.content.endswith(" more chars]")
+    assert len(r.content) < 100 + 40
+
+
+def test_search_binds_quote(toolbox):
+    r = toolbox.call(tc("search", text="O'Brien"))
+    assert not r.is_error, r.content
+    assert "O'Brien logged on" in r.content and "(1 rows)" in r.content
+
+
+def test_search_artifact_and_path(toolbox):
+    r = toolbox.call(tc("search", text="F3.TXT", artifact="evtx"))
+    assert "(1 rows)" in r.content
+    assert "(0 rows)" in toolbox.call(tc("search", text="F3.TXT", artifact="security")).content
+
+
+def test_search_wildcards_literal(toolbox):
+    assert "(0 rows)" in toolbox.call(tc("search", text="%")).content
+
+
+def test_timeline(toolbox):
+    r = toolbox.call(tc("timeline", around="2024-03-01T10:03:00Z", minutes=1))
+    assert not r.is_error, r.content
+    assert "(3 rows)" in r.content
+    r = toolbox.call(tc("timeline", around="2024-03-01T10:03:00Z", minutes=30, host="WS02"))
+    assert "(1 rows)" in r.content
+    r = toolbox.call(tc("timeline", around="2024-03-01T10:03:00Z", host="x' OR '1'='1"))
+    assert "(0 rows)" in r.content
+
+
+def test_timeline_bad_ts(toolbox):
+    assert toolbox.call(tc("timeline", around="not a time")).is_error
+
+
+def test_detections_grouped_and_ordered(toolbox):
+    r = toolbox.call(tc("detections", min_severity="medium"))
+    assert not r.is_error, r.content
+    rows = [l for l in r.content.splitlines() if l.startswith("|")][2:]
+    assert "Mimikatz" in rows[0] and "high" in rows[0] and "| 2 |" in rows[0]
+    assert "Odd Login" in rows[1]
+    assert "(2 rows)" in r.content and "Noise" not in r.content
+    assert "(3 rows)" in toolbox.call(tc("detections", min_severity="low")).content
+
+
+def test_detections_bad_severity(toolbox):
+    assert toolbox.call(tc("detections", min_severity="bogus")).is_error
+
+
+def _finding(**kw):
+    a = dict(title="t", severity="high", confidence="medium", narrative="n", event_ids=[1, 2],
+             mitre=["T1003"])
+    a.update(kw)
+    return tc("record_finding", **a)
+
+
+def test_record_finding_requires_citation(toolbox):
+    r = toolbox.call(_finding(event_ids=[]))
+    assert r.is_error and "at least one event id" in r.content
+
+
+def test_record_finding_inserts_draft(toolbox, con):
+    r = toolbox.call(_finding(title="It's bad"))
+    assert not r.is_error and r.content.startswith("recorded finding F")
+    row = con.execute("select id, agent, title, severity, confidence, mitre, event_ids, status, round "
+                      "from findings").fetchall()
+    assert len(row) == 1
+    assert row[0][1:] == ("triage", "It's bad", "high", "medium", ["T1003"], [1, 2], "draft", 1)
+    assert r.content == f"recorded finding F{row[0][0]}"
+
+
+@pytest.mark.parametrize("kw", [
+    {"severity": "urgent"}, {"confidence": "certain"}, {"event_ids": [1, "x"]},
+    {"event_ids": "1,2"}, {"event_ids": [True]}, {"mitre": "T1003"}, {"title": ""},
+    {"narrative": 5},
+])
+def test_record_finding_bad_input(toolbox, con, kw):
+    assert toolbox.call(_finding(**kw)).is_error
+    assert con.execute("select count(*) from findings").fetchone()[0] == 0
+
+
+def test_unknown_tool_is_error_not_exception(toolbox):
+    r = toolbox.call(tc("rm_rf"))
+    assert r.is_error and "unknown tool" in r.content
+
+
+def test_raw_and_bad_args(toolbox):
+    r = toolbox.call(ToolCall("c", "sql", {"_raw": "{bad json"}))
+    assert r.is_error and r.content.startswith("invalid arguments")
+    assert toolbox.call(tc("sql")).is_error
+    assert toolbox.call(tc("sql", query=5)).is_error
+    assert toolbox.call(tc("sql", query="select 1", extra=1)).is_error
+    assert toolbox.call(tc("search", text="x", limit="a")).is_error

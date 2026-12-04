@@ -131,3 +131,74 @@ def test_verify_note_capped_to_ten(con):
     verify_findings(con)
     note = con.execute("SELECT verify_note FROM findings").fetchone()[0]
     assert note.count("198.51.100.") == 10
+
+
+# --- fix round 1: false rejections ---------------------------------------------------------
+
+def _ev(con, **cols):
+    keys = ", ".join(f'"{k}"' for k in cols)
+    con.execute(f"INSERT INTO events({keys}) VALUES ({', '.join('?' * len(cols))})", list(cols.values()))
+    return con.execute("SELECT max(id) FROM events").fetchone()[0]
+
+
+def test_ip_with_port_prefix_and_mapped(con):
+    eid = _ev(con, message="conn from 10.0.0.5:443 then src:10.0.0.7 and ::ffff:10.0.0.8 ok")
+    r = check_finding(con, _f("hosts 10.0.0.5, 10.0.0.7, 10.0.0.8", ids=[eid]))
+    assert r.unsupported == [] and r.checkable == 3
+
+
+def test_ip_prefix_still_not_matched(con):
+    eid = _ev(con, message="from 10.0.0.15:80")
+    assert check_finding(con, _f("10.0.0.1", ids=[eid])).unsupported == ["10.0.0.1"]
+
+
+def test_ipv6_compressed_claim_vs_expanded_event(con):
+    eid = _ev(con, message="peer 2001:0db8:0000:0000:0000:0000:0000:0001 connected")
+    assert check_finding(con, _f("peer 2001:db8::1", ids=[eid])).unsupported == []
+    eid2 = _ev(con, message="peer src:2001:db8::2 up")
+    assert check_finding(con, _f("peer 2001:db8::2", ids=[eid2])).unsupported == []
+    assert check_finding(con, _f("peer 2001:db8::3", ids=[eid2])).unsupported == ["2001:db8::3"]
+
+
+def test_registry_and_relative_paths_are_not_users():
+    c = extract_claims(r"Key HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run and System32\drivers and Temp\x "
+                       r"HKEY_CURRENT_USER\Software\Foo")
+    assert c.users == []
+    assert "hklm/software/microsoft/windows/currentversion/run" in c.paths
+    assert "hkcu/software/foo" in c.paths
+
+
+def test_registry_key_supported_across_hive_spelling(con):
+    eid = _ev(con, object_path=r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\evil")
+    r = check_finding(con, _f(r"persisted via HKLM\Software\Microsoft\Windows\CurrentVersion\Run", ids=[eid]))
+    assert r.unsupported == [] and r.checkable == 1
+
+
+def test_domain_user_still_extracted_single_component():
+    assert "corp/bob" in extract_claims(r"CORP\bob did it").users
+
+
+def test_dotted_names_and_files_not_domains():
+    c = extract_claims("System.Management.Automation, Microsoft.NET, main.cc, readme.me, x.sh, a.co and b.in")
+    assert c.domains == []
+    assert extract_claims("beacon to evil.com").domains == ["evil.com"]
+
+
+def test_version_strings_not_ips():
+    c = extract_claims("version 1.2.3.4, v1.2.3.4, build 10.0.19041.1, ver: 5.6.7.8 but host 8.8.4.4")
+    assert c.ips == ["8.8.4.4"]
+
+
+def test_hash_is_boundary_aware(con):
+    sha256 = "0123456789abcdef" * 4
+    eid = _ev(con, message=f"sha256={sha256}")
+    r = check_finding(con, _f(f"md5 {sha256[:32]}", ids=[eid]))
+    assert r.unsupported == [sha256[:32]]
+    assert check_finding(con, _f(f"sha {sha256}", ids=[eid])).unsupported == []
+
+
+def test_ok_note_with_supported_claims(con):
+    _ins(con, "good", "Beacon to 203.0.113.7", [1])
+    verify_findings(con)
+    note = con.execute("SELECT verify_note FROM findings").fetchone()[0]
+    assert note == "ok: 1 events, 1 claims supported"

@@ -17,22 +17,31 @@ TS_WINDOW = timedelta(seconds=60)
 
 _KNOWN_TLDS = {
     "com", "net", "org", "io", "edu", "gov", "mil", "info", "biz", "ru", "cn", "de", "uk", "us",
-    "xyz", "top", "cc", "tk", "ml", "ga", "cf", "gq", "onion", "local", "lan", "corp", "fr", "nl",
-    "br", "in", "jp", "kr", "ir", "co", "me", "su", "pw", "club", "site", "online",
+    "xyz", "top", "tk", "ml", "ga", "cf", "gq", "onion", "local", "lan", "corp", "fr", "nl",
+    "br", "jp", "kr", "ir", "su", "pw", "club", "site", "online",
 }
 _FILE_EXTS = {
     "exe", "dll", "sys", "bat", "cmd", "ps1", "vbs", "js", "jse", "lnk", "txt", "log", "evtx", "dat",
     "tmp", "zip", "rar", "7z", "doc", "docx", "xls", "xlsx", "pdf", "ini", "cfg", "conf", "json",
     "xml", "csv", "db", "sqlite", "py", "sh", "pf", "hve", "reg", "msi", "scr", "jar", "bin", "img",
-    "iso", "vhd", "vhdx", "e01", "raw", "pcap", "html", "htm", "php", "asp", "aspx", "tar", "gz",
+    "iso", "cc", "sh", "me", "co", "in", "c", "h", "cpp", "cs", "go", "rb", "pl", "vhd", "vhdx", "e01", "raw", "pcap", "html", "htm", "php", "asp", "aspx", "tar", "gz",
 }
 
+_VERSION_BEFORE = re.compile(r"(?:version|ver|build|release|rev)[\s:=]*$", re.I)
 _TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?")
 _WIN_PATH_RE = re.compile(r"(?<![\w\\])[A-Za-z]:[\\/][^\s\"'<>|*?]+")
 _UNC_RE = re.compile(r"(?<![\w\\])\\\\[\w.$-]+\\[^\s\"'<>|*?]+")
 _UNIX_PATH_RE = re.compile(r"(?<![\w/:.\\-])/(?:[\w.~$@%+-]+/)+[\w.~$@%+-]+")
 _EMAIL_RE = re.compile(r"\b[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
-_DOMUSER_RE = re.compile(r"(?<![\w\\])([A-Za-z0-9][\w.-]*)\\([\w.$-]+)")
+_DOMUSER_RE = re.compile(r"(?<![\w\\])([A-Za-z0-9][\w.-]*)\\([\w.$-]+)(?![\w\\])")
+_HIVE = r"(?:HKLM|HKCU|HKU|HKCR|HKCC|HKEY_[A-Z_]+)"
+_REG_RE = re.compile(r"(?<![\w\\])(?i:" + _HIVE + r")(?:\\[^\s\"'<>|*?\\]+)+")
+_HIVE_ALIAS = {"hkey_local_machine": "hklm", "hkey_current_user": "hkcu", "hkey_users": "hku",
+               "hkey_classes_root": "hkcr", "hkey_current_config": "hkcc"}
+# left-hand names marking a relative path (System32\drivers), not a DOMAIN\user
+_PATH_DIRS = {"system32", "syswow64", "windows", "temp", "tmp", "users", "programdata", "appdata", "drivers",
+              "microsoft", "software", "system", "winsxs", "inetpub", "roaming", "local", "locallow",
+              "startup", "tasks", "downloads", "desktop", "documents", "etc", "logs", "config"}
 _IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w]|\.\d)")
 _IPV6_RE = re.compile(r"(?<![\w:])[0-9A-Fa-f:]{2,45}(?![\w:])")
 _HASH_RE = re.compile(r"(?<![0-9A-Za-z])(?:[0-9A-Fa-f]{64}|[0-9A-Fa-f]{40}|[0-9A-Fa-f]{32})(?![0-9A-Za-z])")
@@ -58,9 +67,15 @@ class ClaimCheck:
     checkable: int
 
 
+def _aliases(s: str) -> str:
+    for long, short in _HIVE_ALIAS.items():
+        s = s.replace(long + "/", short + "/")
+    return s
+
+
 def norm_path(p: str) -> str:
     p = p.strip().rstrip(".,;:)]}'\"").lower().replace("\\", "/")
-    return re.sub(r"/+", "/", p)
+    return _aliases(re.sub(r"/+", "/", p))
 
 
 def _blank(text: str, rx: re.Pattern, found: list[str] | None = None, group: int = 0) -> str:
@@ -86,7 +101,7 @@ def extract_claims(text: str) -> Claims:
     c.timestamps = _uniq(stamps)
 
     raw_paths: list[str] = []
-    for rx in (_UNC_RE, _WIN_PATH_RE, _UNIX_PATH_RE):
+    for rx in (_UNC_RE, _WIN_PATH_RE, _REG_RE, _UNIX_PATH_RE):
         work = _blank(work, rx, raw_paths)
     c.paths = _uniq(norm_path(p) for p in raw_paths if norm_path(p))
 
@@ -96,7 +111,15 @@ def extract_claims(text: str) -> Claims:
         full = e.lower()
         c.user_groups.append((full, full.split("@", 1)[0]))
     doms: list[tuple[str, str]] = []
-    work = _DOMUSER_RE.sub(lambda m: (doms.append((m.group(1), m.group(2))), " " * len(m.group(0)))[1], work)
+    rel: list[str] = []
+
+    def domuser(m):
+        if m.group(1).lower() in _PATH_DIRS:  # System32\drivers: a relative path, not a user
+            rel.append(m.group(0))
+        else:
+            doms.append((m.group(1), m.group(2)))
+        return " " * len(m.group(0))
+    work = _DOMUSER_RE.sub(domuser, work)
     for d, u in doms:
         c.user_groups.append((f"{d}/{u}".lower(), u.lower()))
     seen: set = set()
@@ -110,6 +133,8 @@ def extract_claims(text: str) -> Claims:
 
     ips: list[str] = []
     for m in _IPV4_RE.finditer(work):
+        if _VERSION_BEFORE.search(work[:m.start()]):
+            continue  # "version 1.2.3.4" / "build 10.0.19041.1"
         try:
             ips.append(str(ipaddress.IPv4Address(m.group(0))))
         except ValueError:
@@ -126,12 +151,15 @@ def extract_claims(text: str) -> Claims:
 
     domains = []
     for m in _DOMAIN_RE.finditer(work):
-        d = m.group(0).lower()
+        raw = m.group(0)
+        if re.fullmatch(r"[A-Z][a-z0-9]+\.NET", raw):
+            continue  # ".NET" product name, not a TLD
+        d = raw.lower()
         labels = d.split(".")
         tld = labels[-1]
         if tld in _FILE_EXTS:
             continue  # a file name, not a host
-        if tld in _KNOWN_TLDS or (len(labels) >= 3 and tld.isalpha()):
+        if tld in _KNOWN_TLDS:
             domains.append(d)
     c.domains = _uniq(domains)
     return c
@@ -140,7 +168,35 @@ def extract_claims(text: str) -> Claims:
 # --- checking -----------------------------------------------------------------------------
 
 def _norm_hay(s: str) -> str:
-    return re.sub(r"/+", "/", s.lower().replace("\\", "/"))
+    return _aliases(re.sub(r"/+", "/", s.lower().replace("\\", "/")))
+
+
+_HAY_V4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w]|\.\d)")
+_HAY_RUN = re.compile(r"[0-9a-f:]{3,}")
+
+
+def _hay_ips(hay: str) -> set[str]:
+    """Canonical IPs present in event text (handles ip:port, src:ip, ::ffff:ip, expanded IPv6)."""
+    out: set[str] = set()
+    for m in _HAY_V4.finditer(hay):
+        try:
+            out.add(str(ipaddress.IPv4Address(m.group(0))))
+        except ValueError:
+            pass
+    for m in _HAY_RUN.finditer(hay):
+        run = m.group(0)
+        if run.count(":") < 2:
+            continue
+        for i in range(min(len(run), 6)):  # a label such as "src:" can glue hex letters onto the address
+            for j in range(len(run), i + 2, -1):
+                tok = run[i:j]
+                if tok.count(":") >= 2 and "::" in tok or tok.count(":") == 7:
+                    try:
+                        out.add(str(ipaddress.IPv6Address(tok)))
+                        break  # longest valid candidate for this start
+                    except ValueError:
+                        pass
+    return out
 
 
 def _haystack(con, ids) -> tuple[str, list[datetime]]:
@@ -180,6 +236,7 @@ def check_finding(con, finding) -> ClaimCheck:
     get = finding.get if hasattr(finding, "get") else lambda k, d=None: getattr(finding, k, d)
     claims = extract_claims(f"{get('title', '') or ''}\n{get('narrative', '') or ''}")
     hay, stamps = _haystack(con, get("event_ids", []) or [])
+    hay_ips = _hay_ips(hay)
     supported: list[str] = []
     unsupported: list[str] = []
 
@@ -187,9 +244,9 @@ def check_finding(con, finding) -> ClaimCheck:
         (supported if ok else unsupported).append(label)
 
     for ip in claims.ips:
-        record(ip, _has(hay, ip, r"(?<![\w.:])", r"(?![\w:]|\.\d)"))
+        record(ip, ip in hay_ips)
     for h in claims.hashes:
-        record(h, h in hay)
+        record(h, _has(hay, h, r"(?<![0-9a-z])", r"(?![0-9a-z])"))
     for p in claims.paths:
         record(p, _norm_hay(p) in hay)
     for g in claims.user_groups:

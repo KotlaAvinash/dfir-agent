@@ -303,3 +303,29 @@ def test_parsed_index_rewritten_when_empty(tmp_path):
     write_parsed_index(case, [])
     lines = (case.parsed_dir / "_index.csv").read_text(encoding="utf-8-sig").splitlines()
     assert lines == ["evidence_id,label,category,artifact,path,rows,sha256,tool"]
+
+
+def test_timeline_many_hosts_never_holds_many_handles(env, monkeypatch):
+    case, con, man = env
+    for i in range(30):
+        _ins(con, ts=f"2024-03-01T10:{i:02d}:00Z", message=f"m{i}", host=f"H{i % 10:02d}")
+    open_now, peak = set(), [0]
+    real_init, real_close = parsed._AtomicCsv.__init__, parsed._AtomicCsv.close
+
+    def init(self, *a, **k):
+        real_init(self, *a, **k)
+        open_now.add(id(self))
+        peak[0] = max(peak[0], len(open_now))
+
+    def close(self):
+        open_now.discard(id(self))
+        real_close(self)
+
+    monkeypatch.setattr(parsed._AtomicCsv, "__init__", init)
+    monkeypatch.setattr(parsed._AtomicCsv, "close", close)
+    out = export_timeline(con, case, man)
+    assert peak[0] <= 2  # the super-timeline is closed before the by-host pass; one host at a time
+    hosts = {Path(o.path).name: o.rows for o in out if Path(o.path).parent.name == "by-host"}
+    assert hosts == {f"H{i:02d}.csv": 3 for i in range(10)}
+    rows = _read(case.timeline_dir / "by-host" / "H03.csv")
+    assert [r[0] for r in rows[1:]] == sorted(r[0] for r in rows[1:])

@@ -89,6 +89,10 @@ class _AtomicCsv:
         self._w.writerow([_csv_safe(c) for c in cells])
         self.rows += 1
 
+    def close(self) -> None:
+        """Stop writing (frees the handle); ``commit``/``abort`` still work afterwards."""
+        self._fh.close()
+
     def commit(self) -> OutputFile:
         self._fh.close()
         os.replace(self.tmp, self.path)
@@ -283,25 +287,34 @@ def export_timeline(con, case: Case, manifest: Manifest,
     try:
         main = _AtomicCsv(case.timeline_dir / "super-timeline.csv", _TL_HEADER)
         outs.append(main)
-        per_host: dict[str, _AtomicCsv] = {}
         taken: set[str] = set()
-        cur = con.execute(
-            f"""SELECT {_TS.format(c='e.ts_utc')}, coalesce(l.label, e.evidence_id), e.host,
+        sel = f"""SELECT {_TS.format(c='e.ts_utc')}, coalesce(l.label, e.evidence_id), e.host,
                        coalesce(e.category, 'other'), e.artifact, e.event_type, e.user, e.process,
                        e.message, e.raw_ref, e.source_file
                 FROM events e LEFT JOIN _lbl l ON l.evidence_id = e.evidence_id
-                WHERE e.ts_utc IS NOT NULL ORDER BY e.ts_utc, e.id""")
+                WHERE e.ts_utc IS NOT NULL ORDER BY """
+        cur = con.execute(sel + "e.ts_utc, e.id")
         while batch := cur.fetchmany(_BATCH):
             for r in batch:
-                cells = [_cell(v) for v in r]
-                main.write(cells)
+                main.write([_cell(v) for v in r])
+        main.close()
+        # by-host files in a second pass ordered by host: only one handle is ever open
+        cur = con.execute(sel + "coalesce(e.host, ''), e.ts_utc, e.id")
+        cur_host: str | None = None
+        w: _AtomicCsv | None = None
+        while batch := cur.fetchmany(_BATCH):
+            for r in batch:
                 host = r[2] or ""
-                w = per_host.get(host)
-                if w is None:
+                if w is None or host != cur_host:
+                    if w is not None:
+                        w.close()
                     name = _unique(taken, _safe(host))
-                    w = per_host[host] = _AtomicCsv(case.timeline_dir / "by-host" / name, _TL_HEADER)
+                    w = _AtomicCsv(case.timeline_dir / "by-host" / name, _TL_HEADER)
                     outs.append(w)
-                w.write(cells)
+                    cur_host = host
+                w.write([_cell(v) for v in r])
+        if w is not None:
+            w.close()
         for o in outs:
             of = o.commit()
             results.append(of)

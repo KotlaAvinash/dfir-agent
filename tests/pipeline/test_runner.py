@@ -329,3 +329,90 @@ def test_no_activity_keeps_custody_unchanged(env):
     run_pipeline(case, manifest, settings, con)
     assert not (case.dir / "activity.jsonl").exists()
     assert all("activity_seq" not in l for l in _custody(case))
+
+
+# --- final review fixes ------------------------------------------------------------------
+
+def _open_starts(recs):
+    ends = {r["action_id"] for r in recs if r["action_id"] != r["seq"]}
+    return [r for r in recs if r["status"] == "started" and r["seq"] not in ends]
+
+
+def test_stage_exception_finishes_inflight_steps(env, monkeypatch):
+    """I2: an exception escaping the pipeline (custody write fails) leaves no step 'started'."""
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("ok", "sleep2_parser", []), ("slow", "sleep_parser", [])])
+    act = ActivityLog(case.dir, "r1")
+    orig = runner.Custody.record
+
+    def rec(self, action, **kw):
+        if kw.get("step") == "ok":
+            raise OSError("custody disk full")
+        return orig(self, action, **kw)
+    monkeypatch.setattr(runner.Custody, "record", rec)
+    with pytest.raises(OSError):
+        run_pipeline(case, manifest, settings, con, activity=act)
+    recs = load_activity(case.dir)
+    assert not _open_starts(recs)
+    slow = _fin(recs, "slow")
+    assert len(slow) == 1 and slow[0]["status"] == "interrupted"
+    assert "OSError: custody disk full" in slow[0]["error"]
+    assert _fin(recs, "ok")[0]["status"] == "done"
+
+
+def test_keyboard_interrupt_finishes_inflight_steps(env, monkeypatch):
+    """I2: Ctrl-C while a step runs finishes it as interrupted (no rerun needed)."""
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("slow", "sleep_parser", [])])
+    act = ActivityLog(case.dir, "r1")
+    real_sleep = runner.time.sleep
+
+    def sl(x):
+        if act.last_seq >= 1:  # the step has started
+            raise KeyboardInterrupt
+        real_sleep(x)
+    monkeypatch.setattr(runner.time, "sleep", sl)
+    with pytest.raises(KeyboardInterrupt):
+        run_pipeline(case, manifest, settings, con, activity=act)
+    recs = load_activity(case.dir)
+    assert not _open_starts(recs)
+    fin = _fin(recs, "slow")
+    assert len(fin) == 1 and fin[0]["status"] == "interrupted" and "KeyboardInterrupt" in fin[0]["error"]
+
+
+def test_hash_step_records_hashes_and_segments(env, tmp_path):
+    """I3: pipeline hash steps log bytes/sha256/md5/segments and list every segment as input;
+    I1: the manifest re-save is logged with the hash of the saved file."""
+    case, manifest, settings, con, pbdir, ev = env
+    seg = ev.with_suffix(".002")
+    seg.write_bytes(b"second segment")
+    item = manifest.items[0]
+    item.segments = [seg]
+    item.size = ev.stat().st_size + seg.stat().st_size
+    _write_pb(pbdir, "t", [("hash", "hash", [])])
+    act = ActivityLog(case.dir, "r1")
+    run_pipeline(case, manifest, settings, con, activity=act)
+    recs = load_activity(case.dir)
+    fin = _fin(recs, "hash")[0]
+    data = ev.read_bytes() + seg.read_bytes()
+    assert fin["details"] == {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                              "md5": hashlib.md5(data).hexdigest(), "segments": 2}
+    assert fin["inputs"] == [{"path": str(ev), "evidence_id": "E001"},
+                             {"path": str(seg), "evidence_id": "E001"}]
+    plog = (case.dir / "logs/2-preservation/phase.log").read_text(encoding="utf-8")
+    assert hashlib.md5(data).hexdigest() in plog and hashlib.sha256(data).hexdigest() in plog
+    man = [r for r in recs if r["kind"] == "artifact_written" and r["action"] == "manifest"]
+    assert len(man) == 1 and man[0]["phase"] == "preservation" and man[0]["seq"] > fin["seq"]
+    assert man[0]["outputs"][0]["sha256"] == hashlib.sha256(case.manifest_path.read_bytes()).hexdigest()
+
+
+def test_hash_outputs_converts_undeclared_entries(tmp_path):
+    """I4a: a parser returning Path/str outputs gets them described, not passed through raw."""
+    from dfir.activity import OutputFile
+    from dfir.pipeline.base import StepOutput
+    f = tmp_path / "o.txt"
+    f.write_bytes(b"x")
+    out = StepOutput("done", None, {}, [], outputs=[f, str(f), {"path": "d"}])
+    runner._hash_outputs(out)
+    assert [type(o) for o in out.outputs] == [OutputFile, OutputFile, dict]
+    assert out.outputs[0].format == "unknown" and out.outputs[0].sha256 == hashlib.sha256(b"x").hexdigest()

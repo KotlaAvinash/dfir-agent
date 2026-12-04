@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import multiprocessing as mp
+import os
 import shutil
 import time
 from datetime import datetime, timezone
@@ -61,10 +62,15 @@ def _child(conn, parser_name: str, module: str, item: EvidenceItem, ctx: StepCon
 def _hash_outputs(out: StepOutput) -> None:
     """Fill size/sha256 of declared outputs here, in the step process (never in the parent).
     The rows file is JSONL by the StepOutput contract, so it is declared even if the parser didn't."""
-    filled: list[OutputFile] = []
+    filled: list = []
     for o in getattr(out, "outputs", None) or []:
-        if isinstance(o, OutputFile) and not o.sha256:
-            o = describe_file(Path(o.path), o.format, o.rows)
+        try:
+            if isinstance(o, OutputFile) and not o.sha256:
+                o = describe_file(Path(o.path), o.format, o.rows)
+            elif isinstance(o, (str, os.PathLike)):  # undeclared format: still describe it
+                o = describe_file(Path(o), "unknown")
+        except Exception:  # noqa: BLE001 - the activity log converts what is left
+            pass
         filled.append(o)
     rows_file = getattr(out, "rows_file", None)
     if rows_file and Path(rows_file).is_file():
@@ -165,9 +171,14 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         if activity is None:
             return None
         if key not in actions:
+            if st.parser == "hash":  # the hash covers the image and every segment
+                inputs = [{"path": str(f), "evidence_id": item.evidence_id}
+                          for f in (item.path, *item.segments)]
+            else:
+                inputs = [{"path": str(item.path), "evidence_id": item.evidence_id, "sha256": item.sha256}]
             actions[key] = activity.start(
                 phase_of(st), "step_started", f"tool:{st.parser}", st.id, evidence_id=item.evidence_id,
-                inputs=[{"path": str(item.path), "evidence_id": item.evidence_id, "sha256": item.sha256}])
+                inputs=inputs)
         return actions[key]
 
     def seq_kw(seq: int | None) -> dict:
@@ -210,15 +221,25 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         act = act_start(key, item, st)
         if act is not None:
             extra, tail = copy_tool_log(key, out)
+            if status in _OK and st.parser == "hash":  # same shape as the CLI's intake hash record
+                details = {"bytes": item.size, "sha256": out.artifacts.get("sha256"),
+                           "md5": out.artifacts.get("md5"), "segments": 1 + len(item.segments)}
+            else:
+                details = {"rows_loaded": rows_loaded, "notes": notes, "timeout_s": step_timeout(st)}
             seq = act.finish(
                 status, outputs=list(getattr(out, "outputs", None) or []) + extra,
                 error=None if status in _OK else "; ".join(notes) or "failed",
-                details={"rows_loaded": rows_loaded, "notes": notes, "timeout_s": step_timeout(st)},
-                tail_text=tail, tool=out.tool, tool_version=out.tool_version, command=list(out.command))
+                details=details, tail_text=tail, tool=out.tool, tool_version=out.tool_version,
+                command=list(out.command))
         if status in _OK and st.parser == "hash":
             item.sha256 = out.artifacts.get("sha256", item.sha256)
             item.md5 = out.artifacts.get("md5", item.md5)
             manifest.save(case.manifest_path)
+            if activity is not None:  # the manifest now holds the new hashes: log the saved file
+                activity.event("preservation", "artifact_written", "system:pipeline", "manifest",
+                               evidence_id=item.evidence_id,
+                               outputs=[describe_file(case.manifest_path, "json")],
+                               message=f"manifest updated with {item.evidence_id} hashes")
             custody.record(
                 "hash", tool=out.tool, tool_version=out.tool_version,
                 args=[item.path.name, *(s.name for s in item.segments)],
@@ -260,6 +281,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
     workers = max(1, settings.workers)
     ready: list = []  # (key, item, st, ctx, module)
     running: list = []  # [key, item, st, proc, conn, spawned_at, run_started_at | None]
+    interrupted = "pipeline stopped before the step finished"
     try:
         while todo or ready or running:
             progressed = True
@@ -357,7 +379,18 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                     conn.close()
                     fail_unrun(key, item, st,
                                f"worker failed to start within {_STARTUP_GUARD_S}s", started_utc)
+    except BaseException as e:
+        interrupted = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+        raise
     finally:
         for r in running:  # abnormal exit: never leave children behind
-            _stop(r[3])
+            try:
+                _stop(r[3])
+            except Exception:  # noqa: BLE001
+                pass
+        for act in actions.values():  # every start gets a finish (no-op if already finished)
+            try:
+                act.finish("interrupted", error=interrupted)
+            except Exception:  # noqa: BLE001 - logging must never abort a run
+                pass
     return [records[k] for k in order]

@@ -138,21 +138,34 @@ class Hayabusa:
         timeout = max(_MIN_TIMEOUT_S, int(ctx.settings.step_timeout_s) - 60)
         argv = build_argv(exe, evtx_dir, out_csv)  # relative ./rules resolves against cwd
         cmd = {"command": list(argv), "log_file": log}
+
+        def written(rows_file: Path | None = None, rows: int | None = None) -> list:
+            """Declare every file this run left behind (also on failure: partial files count)."""
+            outs = []
+            if rows_file is not None and rows_file.is_file():
+                outs.append(declare_file(rows_file, "jsonl", rows=rows))
+            if out_csv.is_file():
+                outs.append(declare_file(out_csv, "csv", rows=rows))
+            if log.is_file():
+                outs.append(declare_file(log, "text"))
+            return outs
+
         try:
             with log.open("w", encoding="utf-8", errors="replace") as lf:
                 proc = subprocess.run(argv, timeout=timeout, stdout=lf, stderr=lf,
                                       stdin=subprocess.DEVNULL, cwd=str(exe.parent))
         except subprocess.TimeoutExpired:
             return StepOutput("failed", notes=[f"hayabusa timed out after {timeout}s"],
-                              tool="hayabusa", tool_version=version, **cmd)
+                              tool="hayabusa", tool_version=version, outputs=written(), **cmd)
         except OSError as e:
             return StepOutput("failed", notes=[f"hayabusa could not start: {e}"],
-                              tool="hayabusa", tool_version=version, **cmd)
+                              tool="hayabusa", tool_version=version, outputs=written(), **cmd)
 
         have_csv = out_csv.is_file() and out_csv.stat().st_size > 0
         if proc.returncode != 0 and not have_csv:
             return StepOutput("failed", tool="hayabusa", tool_version=version, **cmd,
-                              notes=[f"hayabusa exited {proc.returncode}: {_log_tail(log)}"])
+                              notes=[f"hayabusa exited {proc.returncode}: {_log_tail(log)}"],
+                              outputs=written())
 
         rows_file = work / "rows.jsonl"
         n = 0
@@ -165,16 +178,13 @@ class Hayabusa:
                         n += 1
         except (OSError, csv.Error, UnicodeDecodeError) as e:
             return StepOutput("failed", tool="hayabusa", tool_version=version, **cmd,
-                              notes=[f"could not read hayabusa CSV: {e}"])
+                              notes=[f"could not read hayabusa CSV: {e}"],
+                              outputs=written(rows_file, n))
         status = "done"
         if proc.returncode != 0:
             status = "partial"
             notes.append(f"hayabusa exited {proc.returncode}: {_log_tail(log)}")
         if n == 0:
             notes.append("no detections")
-        outputs = [declare_file(rows_file, "jsonl", rows=n)]
-        if have_csv:
-            outputs.append(declare_file(out_csv, "csv", rows=n))
-        outputs.append(declare_file(log, "text"))
         return StepOutput(status, rows_file, {"csv": str(out_csv), "log": str(log)}, notes,
-                          tool="hayabusa", tool_version=version, outputs=outputs, **cmd)
+                          tool="hayabusa", tool_version=version, outputs=written(rows_file, n), **cmd)

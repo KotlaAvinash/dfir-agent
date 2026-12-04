@@ -1,3 +1,4 @@
+import csv
 import json
 import shutil
 import subprocess
@@ -231,3 +232,36 @@ def test_hayabusa_declares_csv_log_rows(tmp_path, evtx, monkeypatch):
 def test_hayabusa_failed_run_still_points_at_log(tmp_path, evtx, monkeypatch):
     out, ctx = _run(tmp_path, evtx, monkeypatch, _Fake(3, None, log_text="boom\n"))
     assert out.status == "failed" and out.log_file == ctx.work_dir.resolve() / "hayabusa.log"
+
+
+# --- final review fixes (M2): every return path after the run declares what it wrote ------
+
+def _files(out):
+    return {o.file: o.format for o in out.outputs}
+
+
+def test_failure_returns_declare_log(tmp_path, evtx, monkeypatch):
+    out, _ = _run(tmp_path, evtx, monkeypatch, _Fake(3, None, log_text="boom\n"))
+    assert out.status == "failed" and _files(out) == {"hayabusa.log": "text"}
+    out, _ = _run(tmp_path, evtx, monkeypatch, _Fake(raise_timeout=True, log_text="slow\n"), timeout=200)
+    assert out.status == "failed" and _files(out) == {"hayabusa.log": "text"}
+
+
+def test_timeout_with_partial_csv_declares_csv(tmp_path, evtx, monkeypatch):
+    class F(_Fake):
+        def __call__(self, argv, **kw):
+            if argv[1] != "help":
+                Path(argv[argv.index("-o") + 1]).write_text("partial", encoding="utf-8")
+            return super().__call__(argv, **kw)
+    out, _ = _run(tmp_path, evtx, monkeypatch, F(raise_timeout=True), timeout=200)
+    assert out.status == "failed" and _files(out) == {"hayabusa.log": "text", "hayabusa.csv": "csv"}
+
+
+def test_csv_read_failure_declares_log_csv_and_partial_rows(tmp_path, evtx, monkeypatch):
+    def bad_rows(path, eid):
+        yield {"kind": "detection"}
+        raise csv.Error("broken csv")
+    monkeypatch.setattr(hb, "csv_to_rows", bad_rows)
+    out, _ = _run(tmp_path, evtx, monkeypatch, _Fake(0, FIXTURE.read_text(encoding="utf-8")))
+    assert out.status == "failed" and "broken csv" in out.notes[0]
+    assert _files(out) == {"hayabusa.log": "text", "hayabusa.csv": "csv", "rows.jsonl": "jsonl"}

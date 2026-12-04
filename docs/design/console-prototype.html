@@ -204,6 +204,10 @@ setInterval(()=>{feed.unshift([caseTime(),...lines[li++%lines.length]]);
  agents.forEach(a=>{if(a.st=='run')a.s=Math.min(60,a.s+1)});
  updatePhases();if(['overview','p3','p4','p5','agents'].includes(cur)&&!document.querySelector('main:hover'))render()},2500);
 renderPhases();renderTabs();render();
+// deep links for docs screenshots: #p3, #p3:tool:2, #p4:agent:win, #findings:finding:F4
+(function(){const h=decodeURIComponent(location.hash.slice(1));if(!h)return;const [tab,kind,arg]=h.split(':');
+ if(TITLES[tab])openTab(tab);
+ if(kind==='tool')showTool(+arg);else if(kind==='agent')showAgent(arg);else if(kind==='finding')showFinding(arg)})();
 </script>
 </body>
 </html>

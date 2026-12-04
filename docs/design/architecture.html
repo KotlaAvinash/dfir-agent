@@ -1,0 +1,56 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>DFIR Agent architecture</title><style>body{margin:0;background:#0b0f14;padding:24px}</style></head><body>
+<svg viewBox="0 0 980 470" style="width:100%;height:auto;font-family:Segoe UI,system-ui,sans-serif;font-size:13px">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#7f93a6"/></marker></defs>
+  <!-- analyst -->
+  <rect x="20" y="20" width="200" height="70" rx="10" fill="#16202b" stroke="#3aa0ff"/>
+  <text x="120" y="48" text-anchor="middle" fill="#d7e1ea" font-weight="700">Main analyst</text>
+  <text x="120" y="68" text-anchor="middle" fill="#7f93a6">app window or browser</text>
+  <!-- console -->
+  <rect x="300" y="15" width="360" height="85" rx="10" fill="#16202b" stroke="#a879ff"/>
+  <text x="480" y="42" text-anchor="middle" fill="#d7e1ea" font-weight="700">Console  (dfir gui)</text>
+  <text x="480" y="62" text-anchor="middle" fill="#7f93a6">React UI · FastAPI server · live via SSE</text>
+  <text x="480" y="82" text-anchor="middle" fill="#7f93a6">observes only · New case · Stop · Re-run</text>
+  <line x1="220" y1="55" x2="298" y2="55" stroke="#7f93a6" marker-end="url(#a)"/>
+  <!-- runs -->
+  <rect x="20" y="170" width="620" height="190" rx="12" fill="none" stroke="#223041" stroke-dasharray="5 4"/>
+  <text x="34" y="190" fill="#7f93a6">One process per case run (dfir run) — keeps running if the console closes</text>
+  <g>
+    <rect x="40" y="205" width="105" height="58" rx="8" fill="#16202b" stroke="#2ecc8a"/><text x="92" y="230" text-anchor="middle" fill="#d7e1ea">① Identify</text><text x="92" y="248" text-anchor="middle" fill="#7f93a6" font-size="11">intake</text>
+    <rect x="160" y="205" width="105" height="58" rx="8" fill="#16202b" stroke="#2ecc8a"/><text x="212" y="230" text-anchor="middle" fill="#d7e1ea">② Preserve</text><text x="212" y="248" text-anchor="middle" fill="#7f93a6" font-size="11">hashing</text>
+    <rect x="280" y="205" width="105" height="58" rx="8" fill="#16202b" stroke="#3aa0ff"/><text x="332" y="230" text-anchor="middle" fill="#d7e1ea">③ Examine</text><text x="332" y="248" text-anchor="middle" fill="#7f93a6" font-size="11">tools</text>
+    <rect x="400" y="205" width="105" height="58" rx="8" fill="#16202b" stroke="#3aa0ff"/><text x="452" y="230" text-anchor="middle" fill="#d7e1ea">④ Analyse</text><text x="452" y="248" text-anchor="middle" fill="#7f93a6" font-size="11">agents</text>
+    <rect x="520" y="205" width="105" height="58" rx="8" fill="#16202b" stroke="#7f93a6"/><text x="572" y="230" text-anchor="middle" fill="#d7e1ea">⑤ Report</text><text x="572" y="248" text-anchor="middle" fill="#7f93a6" font-size="11">verify + write</text>
+  </g>
+  <rect x="40" y="285" width="280" height="58" rx="8" fill="#0f2c47" stroke="#3aa0ff"/>
+  <text x="180" y="308" text-anchor="middle" fill="#d7e1ea" font-weight="700">Case data service</text>
+  <text x="180" y="327" text-anchor="middle" fill="#7f93a6" font-size="11">read-only queries on the live database</text>
+  <rect x="345" y="285" width="280" height="58" rx="8" fill="#16202b" stroke="#223041"/>
+  <text x="485" y="308" text-anchor="middle" fill="#d7e1ea">case.duckdb · run.lock</text>
+  <text x="485" y="327" text-anchor="middle" fill="#7f93a6" font-size="11">timeline, findings · one run per case</text>
+  <!-- activity log -->
+  <rect x="700" y="170" width="260" height="190" rx="12" fill="#16202b" stroke="#f2b43c"/>
+  <text x="830" y="196" text-anchor="middle" fill="#f2b43c" font-weight="700">activity.jsonl</text>
+  <text x="830" y="216" text-anchor="middle" fill="#7f93a6" font-size="11">one line per action, every run</text>
+  <text x="716" y="244" fill="#d7e1ea" font-size="11.5">• start / end time (UTC), phase</text>
+  <text x="716" y="264" fill="#d7e1ea" font-size="11.5">• tool or agent, version, command</text>
+  <text x="716" y="284" fill="#d7e1ea" font-size="11.5">• inputs: path, evidence, hash</text>
+  <text x="716" y="304" fill="#d7e1ea" font-size="11.5">• outputs: path, folder, file,</text>
+  <text x="716" y="322" fill="#d7e1ea" font-size="11.5">   format, size, SHA-256, rows</text>
+  <text x="716" y="342" fill="#d7e1ea" font-size="11.5">• status, error, details</text>
+  <line x1="640" y1="235" x2="698" y2="235" stroke="#f2b43c" marker-end="url(#a)"/>
+  <text x="669" y="228" text-anchor="middle" fill="#f2b43c" font-size="11">writes</text>
+  <!-- console reads -->
+  <path d="M660 70 C 830 70, 830 120, 830 168" fill="none" stroke="#7f93a6" marker-end="url(#a)"/>
+  <text x="780" y="112" fill="#7f93a6" font-size="11">tails live</text>
+  <path d="M400 100 C 400 140, 180 140, 180 283" fill="none" stroke="#7f93a6" marker-end="url(#a)"/>
+  <text x="250" y="140" fill="#7f93a6" font-size="11">timeline / findings queries</text>
+  <!-- exports -->
+  <rect x="700" y="390" width="260" height="60" rx="10" fill="#16202b" stroke="#223041"/>
+  <text x="830" y="415" text-anchor="middle" fill="#d7e1ea">report/activity_log.csv · .md</text>
+  <text x="830" y="434" text-anchor="middle" fill="#7f93a6" font-size="11">exported at the end of every run</text>
+  <line x1="830" y1="360" x2="830" y2="388" stroke="#7f93a6" marker-end="url(#a)"/>
+  <rect x="20" y="390" width="620" height="60" rx="10" fill="#16202b" stroke="#223041"/>
+  <text x="330" y="415" text-anchor="middle" fill="#d7e1ea">custody.log (short integrity record) — each line links to its activity record</text>
+  <text x="330" y="434" text-anchor="middle" fill="#7f93a6" font-size="11">report.md · findings.json · timeline.csv · tool outputs</text>
+</svg>
+</body></html>

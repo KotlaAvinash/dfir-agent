@@ -17,7 +17,8 @@ interface Props {
 export function Shell({ cases, onSwitchCase }: Props) {
   const { caseId, detail, loadError, reload, activeTab, closeTab } = useCase();
 
-  // Ctrl+W closes the active tab (the permanent Live overview is left alone)
+  // Ctrl+W closes the active tab (the permanent Live overview is left alone).
+  // Browsers reserve Ctrl+W for closing their own tab, so this only works in the desktop window.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "w" && isClosable(activeTab)) {

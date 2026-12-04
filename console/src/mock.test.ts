@@ -54,6 +54,11 @@ describe("fixture case", () => {
       expect(fin?.duration_s).toBe(step.elapsed_s);
       expect(step.error ?? "").not.toMatch(/timeout/i);
     }
+    for (const step of c.steps) {
+      const tail = step.log_tail ?? "";
+      if (/timeout/i.test(tail)) expect(step.error ?? "").toMatch(/timeout/i);
+      if (step.status === "failed") expect(tail).toMatch(/exit(ed)?.*code 1/i);
+    }
     const reportingLogged = c.activity.some((r) => r.phase === "reporting" && r.kind === "finding_verified");
     const reporting = c.detail.phases.find((p) => p.phase === "reporting")!;
     expect(reportingLogged).toBe(true);

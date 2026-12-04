@@ -228,3 +228,39 @@ def test_report_failure_is_public_and_reports_once(tmp_path):
     log = ActivityLog(tmp_path, "r", on_error=errs.append)
     log.report_failure(OSError("copy failed"))
     assert log.failed and errs == ["activity log write failed: copy failed"]
+
+
+# --- final review fixes ------------------------------------------------------------------
+
+def test_finish_and_event_never_raise_on_odd_outputs(tmp_path):
+    """I4a: outputs that are not OutputFile (dict, Path, str, junk) are converted, never raise."""
+    f = tmp_path / "a file.bin"
+    f.write_bytes(b"abc")
+    log = ActivityLog(tmp_path, "r")
+    odd = [describe_file(f, "bin"), {"path": "x", "format": "y"}, f, str(f), 42]
+    a = log.start("examination", "step_started", "tool:x", "run")
+    a.finish("done", outputs=odd)
+    log.event("examination", "artifact_written", "tool:x", "w", outputs=odd)
+    recs = _master(tmp_path)
+    assert [r["kind"] for r in recs] == ["step_started", "step_finished", "artifact_written"]
+    sha = hashlib.sha256(b"abc").hexdigest()
+    for r in recs[1:]:
+        outs = r["outputs"]
+        assert len(outs) == 5
+        assert outs[0]["format"] == "bin" and outs[1] == {"path": "x", "format": "y"}
+        assert outs[2]["format"] == "unknown" and outs[2]["sha256"] == sha
+        assert outs[3]["format"] == "unknown" and outs[3]["sha256"] == sha
+        assert outs[4]["path"] == "42" and outs[4]["format"] == "unknown"
+    assert not log.failed
+
+
+def test_recover_ignores_unhashable_action_id(tmp_path):
+    """I4b: a corrupt end record with a list/dict action_id must not crash the constructor."""
+    lines = [{"seq": 1, "action_id": 1, "status": "started", "phase": "system"},
+             {"seq": 5, "action_id": [1], "status": "done"},
+             {"seq": 6, "action_id": {"a": 1}, "status": "done"}]
+    (tmp_path / "activity.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
+    log = ActivityLog(tmp_path, "r")  # must not raise
+    recs = _master(tmp_path)
+    assert log.last_seq == 7
+    assert recs[-1]["kind"] == "interrupted" and recs[-1]["action_id"] == 1

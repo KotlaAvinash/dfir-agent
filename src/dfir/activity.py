@@ -43,11 +43,15 @@ class OutputFile:
     sha256: str | None
     rows: int | None = None
     undeclared: bool = False  # inventory fallback only: format guessed from the extension
+    # the file keeps changing after this record (e.g. a log that is still being appended to),
+    # so its size/sha256 describe it only as of this record
+    point_in_time: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
-        if d.pop("undeclared"):
-            d["undeclared"] = True
+        for flag in ("undeclared", "point_in_time"):
+            if d.pop(flag):
+                d[flag] = True
         return d
 
 
@@ -68,6 +72,30 @@ def describe_file(path: Path, format: str, rows: int | None = None) -> OutputFil
     except OSError:
         size = digest = None
     return OutputFile(str(p), str(p.parent), p.name, format, size, digest, rows)
+
+
+def output_dict(o: Any) -> dict[str, Any]:
+    """Record form of one declared output. OutputFile and dict pass through; a Path/str is
+    described (hashed) with format "unknown"; anything else becomes a bare path entry.
+    Never raises (logging must not abort a run)."""
+    try:
+        if isinstance(o, OutputFile):
+            return o.to_dict()
+        if isinstance(o, dict):
+            return dict(o)
+        if isinstance(o, (str, os.PathLike)):
+            return describe_file(Path(o), "unknown").to_dict()
+    except Exception:  # noqa: BLE001
+        pass
+    return {"path": str(o), "folder": None, "file": None, "format": "unknown", "size_bytes": None,
+            "sha256": None, "rows": None}
+
+
+def _outputs(outputs: Any) -> list[dict[str, Any]]:
+    try:
+        return [output_dict(o) for o in outputs] if outputs else []
+    except Exception:  # noqa: BLE001 - e.g. a non-iterable outputs argument
+        return [output_dict(outputs)]
 
 
 def declare_file(path: Path, format: str, rows: int | None = None) -> OutputFile:
@@ -198,7 +226,7 @@ class Action:
             "tool_version": s["tool_version"] if tool_version is None else tool_version,
             "command": s["command"] if command is None else command,
             "inputs": s["inputs"],
-            "outputs": [o.to_dict() for o in outputs] if outputs else [],
+            "outputs": _outputs(outputs),
             "status": status,
             "message": s["message"] if message is None else message,
             "error": error,
@@ -334,8 +362,10 @@ class ActivityLog:
                         if not isinstance(r, dict) or not isinstance(r.get("seq"), int):
                             continue
                         self.last_seq = max(self.last_seq, r["seq"])
-                        if r.get("action_id") != r["seq"]:
-                            open_starts.pop(r.get("action_id"), None)
+                        aid = r.get("action_id")
+                        if aid != r["seq"]:
+                            if isinstance(aid, int):  # a corrupt (list/dict) id must not raise
+                                open_starts.pop(aid, None)
                         elif r.get("status") == "started":
                             open_starts[r["seq"]] = r
         except OSError as exc:
@@ -381,7 +411,7 @@ class ActivityLog:
         rec = {
             "ts_start": ts, "ts_end": ts, "duration_s": 0, "phase": phase, "kind": kind, "actor": actor,
             "action": action, "evidence_id": evidence_id, "tool": tool, "tool_version": tool_version,
-            "command": command, "inputs": inputs, "outputs": [o.to_dict() for o in outputs] if outputs else [],
+            "command": command, "inputs": inputs, "outputs": _outputs(outputs),
             "status": status, "message": message, "error": error, "details": details,
         }
         return self._write(rec, tail_text, seq_is_action=True)

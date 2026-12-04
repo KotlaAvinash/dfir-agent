@@ -319,3 +319,24 @@ def test_rerun_after_failed_lead_runs_lead_again(env, monkeypatch):
     _router(monkeypatch, {"fake": lambda c: calls.append(1) or _good_model()})
     assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
     assert calls == [1]
+
+
+def test_default_config_is_repo_config_not_cwd(env, monkeypatch, tmp_path_factory):
+    # Regression (I7): `dfir run` defaulted --config to cwd-relative `config`.
+    tmp_path, ev, brief, cfg = env
+    from dfir import doctor
+    monkeypatch.setattr(doctor, "DEFAULT_CONFIG", cfg)
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    monkeypatch.chdir(elsewhere)  # no ./config here
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = CliRunner().invoke(app, ["run", "--case", "c", str(ev)])
+    assert res.exit_code == 0, res.output
+    assert (elsewhere / "cases" / "c" / "report" / "report.md").exists()
+
+
+def test_default_config_dir_resolution(tmp_path, monkeypatch):
+    from dfir import doctor
+    assert doctor.default_config_dir() == doctor.DEFAULT_CONFIG  # repo config exists
+    monkeypatch.setattr(doctor, "DEFAULT_CONFIG", tmp_path / "missing")
+    monkeypatch.chdir(tmp_path)
+    assert doctor.default_config_dir() == tmp_path / "config"

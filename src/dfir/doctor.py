@@ -28,9 +28,16 @@ def check_tools(settings: Settings) -> list[ToolCheck]:
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config"
 
 
+def default_config_dir() -> Path:
+    """The repo's config dir (editable install), else ./config in the current directory."""
+    if (DEFAULT_CONFIG / "settings.yaml").is_file():
+        return DEFAULT_CONFIG
+    return Path.cwd() / "config"
+
+
 def run_doctor(config_dir: Path | None = None, fix: bool = False) -> int:
     """Print one line per dependency; return 1 if a required check fails (or config is unusable)."""
-    config_dir = Path(config_dir) if config_dir is not None else DEFAULT_CONFIG
+    config_dir = Path(config_dir) if config_dir is not None else default_config_dir()
     settings_path = config_dir / "settings.yaml"
     if not settings_path.is_file():
         print(f"error: settings file not found: {settings_path}", file=sys.stderr)

@@ -64,9 +64,13 @@ def run(
     case: str = typer.Option(..., "--case", help="Case name (directory under --cases-dir)."),
     brief: Optional[Path] = typer.Option(None, "--brief", help="Markdown brief copied into the case."),
     cases_dir: Path = typer.Option(Path("cases"), "--cases-dir", help="Root directory for cases."),
-    config: Path = typer.Option(Path("config"), "--config", help="Directory with settings.yaml and models.yaml."),
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Directory with settings.yaml and models.yaml "
+                               "(default: the repo's config/, else ./config)."),
 ) -> None:
     """Run the whole investigation for EVIDENCE and write cases/<case>/report/report.md."""
+    from dfir import doctor as _doctor
+    config = Path(config) if config is not None else _doctor.default_config_dir()
     try:
         Case.validate_id(cases_dir, case)
     except ValueError as e:
@@ -244,7 +248,8 @@ def run(
 
 @app.command()
 def doctor(
-    config: Path = typer.Option(Path("config"), "--config", help="Directory with settings.yaml."),
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Directory with settings.yaml (default: the repo's config/, else ./config)."),
     fix: bool = typer.Option(False, "--fix", help="Install anything missing, then re-check."),
 ) -> None:
     """Check external dependencies; exit 1 if a required one fails."""

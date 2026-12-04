@@ -175,7 +175,7 @@ const STEP_DEFS: StepDef[] = [
   { step_id: "E001-amcache", tool: "dissect.target", tool_version: "3.20", action: "amcache", evidence_id: "E001", status: "running", rows: 0, elapsed_s: 81, timeout_s: 3600, command: ["dissect.target", "Target.open", "WS01-disk.E01", "plugins=amcache"], log_path: "logs/3-examination/tools/E001-amcache-20261204T100000Z.log", error: null, worker_slot: 7, files: [] },
   { step_id: "E001-browser", tool: "dissect.target", tool_version: "3.20", action: "browser_history", evidence_id: "E001", status: "done", rows: 2750, elapsed_s: 19, timeout_s: 3600, command: ["dissect.target", "Target.open", "WS01-disk.E01", "plugins=browser"], log_path: "logs/3-examination/tools/E001-browser-20261204T100000Z.log", error: null, worker_slot: 1, files: [{ file: "browser.jsonl", format: "jsonl", rows: 2750 }] },
   { step_id: "E002-log-parse", tool: "log_parse", tool_version: null, action: "log_parse", evidence_id: "E002", status: "done", rows: 5300, elapsed_s: 8, timeout_s: 1800, command: ["log_parse", "crowdstrike_fdr", "crowdstrike-fdr-ws01.csv"], log_path: "logs/3-examination/tools/E002-log-parse-20261204T100000Z.log", error: null, worker_slot: 2, files: [{ file: "crowdstrike.jsonl", format: "jsonl", rows: 5300 }] },
-  { step_id: "E001-evtxecmd", tool: "EvtxECmd", tool_version: "1.5.0", action: "parse_evtx", evidence_id: "E001", status: "failed", rows: 0, elapsed_s: 7200, timeout_s: 7200, command: ["EvtxECmd.exe", "-d", `${CASE_DIR}/02_extracted/E001/evtx`, "--csv", `${CASE_DIR}/03_parsed/E001/evtxecmd`], log_path: "logs/3-examination/tools/E001-evtxecmd-20261204T100000Z.log", error: "step exceeded 7200s timeout; process tree killed", worker_slot: 3, files: [], log_tail: "[ERROR] step exceeded 7200s timeout\nkilled process tree" },
+  { step_id: "E001-evtxecmd", tool: "EvtxECmd", tool_version: "1.5.0", action: "parse_evtx", evidence_id: "E001", status: "failed", rows: 0, elapsed_s: 5, timeout_s: 7200, command: ["EvtxECmd.exe", "-d", `${CASE_DIR}/02_extracted/E001/evtx`, "--csv", `${CASE_DIR}/03_parsed/E001/evtxecmd`], log_path: "logs/3-examination/tools/E001-evtxecmd-20261204T100000Z.log", error: "EvtxECmd exited with code 1: unsupported log format", worker_slot: 3, files: [], log_tail: "[ERROR] step exceeded 7200s timeout\nkilled process tree" },
   { step_id: "E001-plaso", tool: "log2timeline", tool_version: "20240308", action: "plaso", evidence_id: "E001", status: "queued", rows: null, elapsed_s: null, timeout_s: 14400, command: ["log2timeline.py", "--storage-file", `${CASE_DIR}/_system/work/E001.plaso`, "WS01-disk.E01"], log_path: null, error: null, worker_slot: null, files: [] },
 ];
 
@@ -291,8 +291,8 @@ function buildActivity(idByKey: Map<string, number>): ActivityRecord[] {
           finish(s, d.elapsed_s ?? 1, { status: "done", outputs, message: `${d.rows ?? 0} rows loaded` });
         }
       } else if (d.status === "failed") {
-        finish(s, 5, { status: "failed", error: d.error, message: `${d.tool} failed` });
-        push({ phase: "examination", kind: "stage_failed", actor: "system:runner", action: "step_failed", evidence_id: d.evidence_id, status: "failed", error: d.error, message: `${d.step_id} failed: timeout` });
+        finish(s, d.elapsed_s ?? 5, { status: "failed", error: d.error, message: `${d.tool} failed` });
+        push({ phase: "examination", kind: "stage_failed", actor: "system:runner", action: "step_failed", evidence_id: d.evidence_id, status: "failed", error: d.error, message: `${d.step_id} failed: exit code 1` });
       }
     }
   }
@@ -390,6 +390,17 @@ function custodyRecords(activity: ActivityRecord[], evidence: EvidenceItem[]): C
   ];
 }
 
+function reportingState(findings: Finding[]): PhaseState {
+  const count = (st: Finding["status"]) => findings.filter((f) => f.status === st).length;
+  const checked = count("verified") + count("rejected");
+  return {
+    phase: "reporting",
+    status: "running",
+    progress: findings.length ? Math.round((checked / findings.length) * 100) : 0,
+    info: `${count("verified")} verified, ${count("rejected")} rejected, ${count("draft")} draft`,
+  };
+}
+
 function phasesFor(steps: Step[], agents: Agent[], findings: Finding[]): PhaseState[] {
   const done = steps.filter((s) => s.status === "done").length;
   const failed = steps.filter((s) => s.status === "failed").length;
@@ -399,7 +410,7 @@ function phasesFor(steps: Step[], agents: Agent[], findings: Finding[]): PhaseSt
     { phase: "preservation", status: "done", progress: 100, info: "2/2 hashed, custody ok" },
     { phase: "examination", status: "running", progress: Math.round(((done + failed) / steps.length) * 100), info: `${done}/${steps.length} steps, ${running} tools` },
     { phase: "analysis", status: "running", progress: 35, info: `round 1, ${agents.filter((a) => a.status === "running").length} agents` },
-    { phase: "reporting", status: "not_started", progress: 0, info: `waiting, ${findings.filter((f) => f.status === "draft").length} draft` },
+    reportingState(findings),
   ];
 }
 

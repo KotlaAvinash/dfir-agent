@@ -47,6 +47,20 @@ describe("fixture case", () => {
     expect(withOutputs.outputs[0].sha256).toMatch(/^[0-9a-f]{64}$/);
   });
 
+  it("is self-consistent: step timings and reporting phase match the log", () => {
+    const c = cases[FIXTURE_CASE_ID];
+    for (const step of c.steps.filter((x) => x.status === "failed")) {
+      const fin = c.activity.find((r) => r.action_id === step.action_id && r.kind === "step_finished");
+      expect(fin?.duration_s).toBe(step.elapsed_s);
+      expect(step.error ?? "").not.toMatch(/timeout/i);
+    }
+    const reportingLogged = c.activity.some((r) => r.phase === "reporting" && r.kind === "finding_verified");
+    const reporting = c.detail.phases.find((p) => p.phase === "reporting")!;
+    expect(reportingLogged).toBe(true);
+    expect(reporting.status).toBe("running");
+    expect(reporting.progress).toBeGreaterThan(0);
+  });
+
   it("is synthetic: no real-looking host paths outside the case", () => {
     const text = JSON.stringify(cases[FIXTURE_CASE_ID].activity);
     expect(text).not.toMatch(/F:\\\\dfir/i);

@@ -55,7 +55,7 @@ def test_phases_and_identification_logged(run_cli_fake):
     assert step and step[0]["status"] == "done" and step[0]["tool"] == "fake"
     assert step[0]["details"]["rows_loaded"] == 3
     assert any(r["kind"] == "run_started" for r in recs)
-    man = [r for r in recs if r["kind"] == "artifact_written" and r["phase"] == "identification"]
+    man = [r for r in recs if r["kind"] == "artifact_written" and r["phase"] == "identification" and r["action"] == "manifest"]
     assert man and man[0]["outputs"][0]["format"] == "json"
     idf = [r for r in recs if r["phase"] == "identification" and r["kind"] == "phase_finished"][0]
     assert idf["details"] == {"items": 1, "routed": 1, "unsupported": 0, "encrypted": 0}

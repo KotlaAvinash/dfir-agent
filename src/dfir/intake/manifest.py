@@ -28,6 +28,10 @@ class EvidenceItem:
     playbook: str | None = None
     status: str = "pending"  # pending | unsupported | encrypted
     notes: list[str] = field(default_factory=list)
+    label: str | None = None
+    host: str | None = None
+    os: str | None = None
+    filesystems: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = asdict(self)

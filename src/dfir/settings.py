@@ -16,6 +16,7 @@ class Settings:
     agent_max_steps: int = 60
     step_timeout_s: int = 7200
     cases_root: Path | None = None
+    probe_timeout_s: int = 120
 
 
 def load_settings(path: Path) -> Settings:

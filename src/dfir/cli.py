@@ -28,7 +28,10 @@ from dfir.custody import Custody
 from dfir.deps import fix_missing
 from dfir.doctor import run_doctor
 from dfir.intake.hashing import hash_files
-from dfir.intake.manifest import Manifest, build_manifest
+from dfir.intake.labels import assign_labels
+from dfir.intake.manifest import DISK_KINDS, Manifest, build_manifest
+from dfir.intake.probe import probe_disk
+from dfir.intake.register import write_register
 from dfir.llm.router import Router
 from dfir.pipeline.runner import StepRecord, forget_evidence, run_pipeline
 from dfir.report.markdown import write_report
@@ -313,7 +316,22 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
     def intake() -> Manifest:
         existing = Manifest.load(the_case.manifest_path) if the_case.manifest_path.exists() else None
         manifest = build_manifest(list(evidence), existing=existing)
+        for it in manifest.items:
+            if (it.kind in DISK_KINDS and it.status not in ("unsupported", "encrypted")
+                    and not it.encrypted and it.host is None):
+                res = probe_disk(it, settings.probe_timeout_s)
+                if res.error is None:
+                    it.host, it.os, it.filesystems = res.host, res.os, res.filesystems
+                activity.event("identification", "step_finished", "tool:dissect.target", "probe",
+                               evidence_id=it.evidence_id, tool="dissect.target",
+                               status="failed" if res.error else "done", error=res.error,
+                               inputs=[{"path": str(it.path), "evidence_id": it.evidence_id}],
+                               details={"host": res.host, "os": res.os, "error": res.error,
+                                        "filesystems": res.filesystems},
+                               message=f"probe {it.path.name}: " + (res.error or f"{res.host} / {res.os}"))
+        assign_labels(manifest)
         manifest.save(the_case.manifest_path)
+        _write_register(the_case, manifest, activity, "identification")
         man_seq = activity.event("identification", "artifact_written", "system:intake", "manifest",
                                  outputs=[describe_file(the_case.manifest_path, "json")],
                                  message="evidence manifest saved")
@@ -403,6 +421,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             activity.event("preservation", "artifact_written", "system:intake", "manifest",
                            outputs=[describe_file(the_case.manifest_path, "json")],
                            message="manifest updated with intake hashes")
+            _write_register(the_case, manifest, activity, "preservation")
 
     begin("preservation")  # stays open: the pipeline's hash steps log under it too
     stage("hash", hash_unplaybooked)
@@ -486,10 +505,21 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
                        activity_seq=report_seqs.get(report_md))
     except Exception:  # noqa: BLE001
         pass
+    _write_register(the_case, manifest, activity, "reporting")  # final hashes/status
     _write_activity_exports(the_case, activity)
     end("reporting")
     _log_inventory(the_case, activity)
     typer.echo(str(report_md.resolve()))
+
+
+def _write_register(the_case: Case, manifest: Manifest, activity: ActivityLog, phase: str) -> None:
+    """Rewrite 01_evidence/evidence_register.csv and declare it. Never raises."""
+    try:
+        out = write_register(the_case, manifest)
+        activity.event(phase, "artifact_written", "system:intake", "evidence_register",
+                       outputs=[out], message="evidence register written")
+    except Exception as e:  # noqa: BLE001
+        _say(f"[register] not written: {type(e).__name__}: {e}")
 
 
 def _log_db(the_case: Case, activity: ActivityLog, phases: dict) -> None:

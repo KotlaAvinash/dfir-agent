@@ -13,6 +13,7 @@ import fake_parsers  # noqa: E402,F401  (registers ok_parser / boom_parser)
 from dfir import cli  # noqa: E402
 from dfir.cli import app  # noqa: E402
 from dfir.deps import ToolCheck  # noqa: E402
+from dfir.intake.probe import ProbeResult  # noqa: E402
 from dfir.llm.fake import FakeModel  # noqa: E402
 from dfir.llm.router import Router  # noqa: E402
 from dfir.llm.types import ModelError, ToolCall, Turn  # noqa: E402
@@ -44,6 +45,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "load_playbook",
                         lambda name: Playbook(name, [PlaybookStep("ok", "ok_parser")]))
     monkeypatch.setattr(cli, "fix_missing", lambda settings: list(ALL_OK))
+    monkeypatch.setattr(cli, "probe_disk", lambda item, timeout_s: ProbeResult("WS01", "windows", ["NtfsFilesystem"], None))
     return tmp_path, ev, brief, cfg
 
 
@@ -470,3 +472,23 @@ def test_non_interactive_space_warning_continues(env, monkeypatch):
     res = _run(cfg, "--case-dir", str(tmp_path / "lowspace"), str(ev))
     assert res.exit_code == 0, res.output
     assert "warning:" in res.stderr and "free space" in res.stderr
+
+
+def test_register_and_labels_after_run(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    target = tmp_path / "reg case"
+    res = _run(cfg, "--case-dir", str(target), str(ev))
+    assert res.exit_code == 0, res.output
+    man = json.loads((target / "_system" / "manifest.json").read_text(encoding="utf-8"))
+    item = man["items"][0]
+    assert item["label"] == "E001_WS01" and item["host"] == "WS01" and item["os"] == "windows"
+    import csv
+    reg = target / "01_evidence" / "evidence_register.csv"
+    rows = list(csv.DictReader(reg.read_text(encoding="utf-8-sig").splitlines()))
+    assert rows[0]["label"] == "E001_WS01"
+    assert not list((target / "01_evidence").glob("*.tmp"))
+    from dfir.activity_export import read_activity
+    acts = read_activity(target)
+    assert any(r.get("action") == "probe" and r["details"]["host"] == "WS01" for r in acts)
+    assert any(r.get("action") == "evidence_register" for r in acts)

@@ -17,6 +17,29 @@ Findings, Agents and Custody views work like a forensic tool, and everything is 
 > **illustrative data**. The pipeline, agents and report behind them are implemented; the console
 > itself is being built.
 
+### Analyst console (UI preview)
+
+The console front end (React + TypeScript + Vite) lives in `console/`. It is complete as a
+preview and runs against a built-in mock API that replays the illustrative case, including live
+updates over SSE:
+
+```
+cd console
+npm install
+npm run dev        # mock server on http://localhost:5173
+npm test           # unit and safety tests
+npm run lint
+npm run e2e        # Playwright smoke test (uses the installed Microsoft Edge)
+```
+
+The real console server, which serves the case data and the activity stream and hosts the
+desktop window, arrives in Plan B. Until then nothing in `console/` talks to a real case.
+
+The production bundle is committed in `src/dfir/console/static/` so that the analyst VM needs no
+Node.js. It is rebuilt with `npm run build` (from `console/`) and is shipped as package data.
+Everything from evidence, logs, agents or reports is rendered as plain text; ESLint rejects
+`dangerouslySetInnerHTML`.
+
 ### Demo (48 seconds, sped up)
 
 How a case is started from the terminal, then followed phase by phase in the console.

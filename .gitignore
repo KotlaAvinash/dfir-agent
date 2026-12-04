@@ -30,3 +30,5 @@ docs/superpowers/
 # console front end
 console/node_modules/
 console/dist/
+console/test-results/
+console/playwright-report/

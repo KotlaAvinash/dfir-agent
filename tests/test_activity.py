@@ -158,3 +158,44 @@ def test_new_run_id_suffix():
     assert new_run_id({base, base + "-2"}, now=now) == base + "-3"
     live = new_run_id(set())
     assert len(live) == 16 and live.endswith("Z") and live[8] == "T"
+
+
+def test_truncated_tail_does_not_corrupt_next_record(tmp_path):
+    a = ActivityLog(tmp_path, "r1")
+    a.start("examination", "step_started", "tool:x", "run")  # seq 1, open
+    ph = tmp_path / "logs/3-examination/phase.jsonl"
+    with open(tmp_path / "activity.jsonl", "ab") as fh:
+        fh.write(b'{"seq": 2, "action_id": 2, "ru')  # crash mid-write
+    with open(ph, "ab") as fh:
+        fh.write(b'{"seq": 2, "act')
+    b = ActivityLog(tmp_path, "r2")
+    lines = (tmp_path / "activity.jsonl").read_text(encoding="utf-8").splitlines()
+    assert lines[-2].startswith('{"seq": 2, "action_id": 2, "ru')  # fragment kept on its own line
+    recs = [json.loads(l) for l in lines[:1] + lines[2:]]  # the fragment is the only unparseable line
+    assert recs[-1]["kind"] == "interrupted" and recs[-1]["action_id"] == 1 and recs[-1]["seq"] == 2
+    assert b.event("system", "run_started", "system:dfir", "run") == 3
+    good = [l for l in ph.read_text().splitlines() if l.endswith("}")]
+    assert json.loads(good[-1])["kind"] == "interrupted"
+
+
+def test_path_in_command_and_bad_details_never_raise(tmp_path):
+    log = ActivityLog(tmp_path, "r")
+    circ: dict = {}
+    circ["self"] = circ
+    a = log.start("examination", "step_started", "tool:x", "run",
+                  command=[Path("C:/Program Files/x.exe"), "a b"], details=circ, inputs=[Path("in.evtx")])
+    a.finish("done", details={"o": object()})
+    log.event("analysis", "agent_step", "agent:lead", "t", details=circ)
+    recs = _master(tmp_path)
+    assert len(recs) == 3 and log.failed is True
+    text = (tmp_path / "logs/3-examination/phase.log").read_text(encoding="utf-8")
+    assert "x.exe\" \"a b\"" in text
+    assert "Program Files" in text
+
+
+def test_finish_twice_is_noop(tmp_path):
+    log = ActivityLog(tmp_path, "r")
+    a = log.start("analysis", "agent_started", "agent:lead", "go")
+    s1 = a.finish("done")
+    assert a.finish("failed") == s1
+    assert len(_master(tmp_path)) == 2

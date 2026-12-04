@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import threading
 from dataclasses import asdict, dataclass
@@ -127,7 +128,7 @@ def _block(rec: dict[str, Any], tail_text: str | None) -> str:
     parts = [head]
     if rec.get("command"):
         cmd = rec["command"]
-        parts.append(_field("command", " ".join(cmd) if isinstance(cmd, list) else str(cmd)))
+        parts.append(_field("command", subprocess.list2cmdline([str(c) for c in cmd]) if isinstance(cmd, (list, tuple)) else str(cmd)))
     if rec.get("inputs"):
         parts.append(_field("inputs", "\n".join(str(i) for i in rec["inputs"])))
     if rec.get("outputs"):
@@ -149,6 +150,7 @@ class Action:
     def __init__(self, log: "ActivityLog", start: dict[str, Any], t0: datetime) -> None:
         self._log = log
         self._start = start
+        self._end_seq: int | None = None
         self._t0 = t0
         self.action_id: int = start["seq"]
         self.seq: int = start["seq"]
@@ -177,7 +179,11 @@ class Action:
             "error": error,
             "details": s["details"] if details is None else details,
         }
-        return self._log._write(rec, tail_text)
+        with self._log._lock:
+            if self._end_seq is not None:  # second finish is a no-op
+                return self._end_seq
+            self._end_seq = self._log._write(rec, tail_text)
+            return self._end_seq
 
 
 class ActivityLog:
@@ -229,25 +235,59 @@ class ActivityLog:
         except Exception as exc:  # noqa: BLE001
             self._fail(exc)
 
+    def _ensure_newline(self, path: Path) -> None:
+        """Terminate a truncated last line (crash mid-write) so the next record starts fresh."""
+        try:
+            if not path.exists() or path.stat().st_size == 0:
+                return
+            with open(path, "rb") as fh:
+                fh.seek(-1, os.SEEK_END)
+                last = fh.read(1)
+            if last != b"\n":
+                self._append(path, "\n")
+        except Exception as exc:  # noqa: BLE001
+            self._fail(exc)
+
     def _write(self, fields: dict[str, Any], tail_text: str | None = None, seq_is_action: bool = False) -> int:
         with self._lock:
             self.last_seq += 1
             seq = self.last_seq
-            rec = {"seq": seq, "action_id": fields.pop("action_id", seq) if not seq_is_action else seq}
-            rec["run_id"] = self.run_id
-            rec.update(fields)
-            rec = {k: rec.get(k) for k in FIELDS}
-            line = json.dumps(rec, ensure_ascii=True, default=str) + "\n"
+            try:
+                fields = dict(fields)
+                rec = {"seq": seq, "action_id": fields.pop("action_id", seq) if not seq_is_action else seq}
+                rec["run_id"] = self.run_id
+                rec.update(fields)
+                rec = {k: rec.get(k) for k in FIELDS}
+            except Exception as exc:  # noqa: BLE001
+                self._fail(exc)
+                rec = {k: None for k in FIELDS}
+                rec.update(seq=seq, action_id=seq, run_id=self.run_id, phase="system", kind="interrupted",
+                           status="failed", error=f"activity record unusable: {exc}")
+            try:
+                line = json.dumps(rec, ensure_ascii=True, default=str) + "\n"
+            except Exception as exc:  # noqa: BLE001 - e.g. circular details
+                self._fail(exc)
+                rec["details"] = None
+                rec["error"] = f"{rec.get('error') or ''} [details not serialisable: {exc}]".strip()
+                line = json.dumps(rec, ensure_ascii=True, default=str) + "\n"
+            try:
+                block = _block(rec, tail_text)
+            except Exception as exc:  # noqa: BLE001
+                self._fail(exc)
+                block = (f"[{rec['ts_start']} → {rec['ts_end'] or '…'} | …] {rec['phase']} · "
+                         f"{_one_line(rec['actor'])} · {_one_line(rec['action'])} · - · {rec['status']}\n"
+                         f"    error: block unrenderable: {_one_line(exc)}\n")
             self._try(self.master_path, line)
             phase = rec["phase"]
             if phase in PHASE_DIRS:
                 pdir = self.case_dir / "logs" / PHASE_DIRS[phase]
                 self._try(pdir / "phase.jsonl", line)
-                self._try(pdir / "phase.log", _block(rec, tail_text))
+                self._try(pdir / "phase.log", block)
             return seq
 
     def _recover(self) -> None:
-        records: list[dict[str, Any]] = []
+        # Single streaming pass: only max seq and the still-open start records are kept.
+        open_starts: dict[int, dict[str, Any]] = {}
         try:
             if self.master_path.exists():
                 with open(self.master_path, encoding="utf-8", errors="replace") as fh:
@@ -256,19 +296,28 @@ class ActivityLog:
                             r = json.loads(ln)
                         except ValueError:
                             continue
-                        if isinstance(r, dict):
-                            records.append(r)
+                        if not isinstance(r, dict) or not isinstance(r.get("seq"), int):
+                            continue
+                        self.last_seq = max(self.last_seq, r["seq"])
+                        if r.get("action_id") != r["seq"]:
+                            open_starts.pop(r.get("action_id"), None)
+                        elif r.get("status") == "started":
+                            open_starts[r["seq"]] = r
         except OSError as exc:
             self._fail(exc)
-        for r in records:
-            if isinstance(r.get("seq"), int):
-                self.last_seq = max(self.last_seq, r["seq"])
-        resolved = {r.get("action_id") for r in records
-                    if r.get("action_id") != r.get("seq")}
-        open_starts = [r for r in records
-                       if r.get("status") == "started" and r.get("action_id") == r.get("seq")
-                       and r.get("seq") not in resolved]
-        for s in open_starts:
+        # Terminate any truncated last line before the first write of this run.
+        self._ensure_newline(self.master_path)
+        for d in PHASE_DIRS.values():
+            for name in ("phase.jsonl", "phase.log"):
+                self._ensure_newline(self.case_dir / "logs" / d / name)
+        # Run header first, so interrupted blocks recovered below sit under this run's section
+        # (their records keep the original run_id).
+        header = f"===== run {self.run_id} started {_ts(_now())} =====\n"
+        for d in PHASE_DIRS.values():
+            p = self.case_dir / "logs" / d / "phase.log"
+            if p.exists():
+                self._try(p, header)
+        for s in open_starts.values():
             t1 = _now()
             t0 = _parse_ts(s.get("ts_start") or "")
             rec = {k: s.get(k) for k in FIELDS if k != "seq"}
@@ -276,12 +325,6 @@ class ActivityLog:
                        duration_s=round((t1 - t0).total_seconds(), 3) if t0 else None,
                        error=_INTERRUPTED_ERROR, outputs=[])
             self._write(rec)
-        header = f"===== run {self.run_id} started {_ts(_now())} =====\n"
-        for d in PHASE_DIRS.values():
-            p = self.case_dir / "logs" / d / "phase.log"
-            if p.exists():
-                self._try(p, header)
-
     # -- public API --------------------------------------------------------
     def start(self, phase: str, kind: str, actor: str, action: str, *, evidence_id: str | None = None,
               tool: str = "", tool_version: str = "", command: list[str] | None = None,

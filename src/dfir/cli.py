@@ -589,8 +589,10 @@ def _write_register(the_case: Case, manifest: Manifest, activity: ActivityLog, p
     """Rewrite 01_evidence/evidence_register.csv and declare it. Never raises."""
     try:
         out = write_register(the_case, manifest)
+        out.point_in_time = True  # rewritten up to three times per run
         activity.event(phase, "artifact_written", "system:intake", "evidence_register",
-                       outputs=[out], message="evidence register written")
+                       outputs=[out], message="evidence register written",
+                       details={"point_in_time": True, "note": "rewritten as intake/hash results arrive"})
     except Exception as e:  # noqa: BLE001
         msg = f"evidence register not written: {type(e).__name__}: {e}"
         _say(f"[register] {msg}")

@@ -480,3 +480,15 @@ def test_forget_evidence_clears_parsed_and_detections_and_renames_locked(env, mo
     assert len(notes) == 1 and "renamed to E001_HOST1.stale-" in notes[0]
     assert not (case.extracted_dir / "E001_HOST1").exists()
     assert any(p.name.startswith("E001_HOST1.stale-") for p in case.extracted_dir.iterdir())
+
+
+def test_extracted_index_declared_point_in_time(env):
+    from dfir.activity import ActivityLog
+    case, manifest, settings, con, pbdir, _ = env
+    manifest.items[0].label = "E001_HOST1"
+    _write_pb(pbdir, "t", [("ex_a", "index_parser", []), ("ex_b", "index_parser", [])])
+    act = ActivityLog(case.dir, "r1")
+    run_pipeline(case, manifest, settings, con, activity=act)
+    recs = [json.loads(l) for l in case.activity_path.read_text(encoding="utf-8").splitlines()]
+    idx = [o for r in recs if r.get("action") == "extracted_index" for o in r["outputs"]]
+    assert len(idx) == 2 and all(o.get("point_in_time") for o in idx)

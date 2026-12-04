@@ -249,8 +249,11 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             merge_index_part(index, part, st.id)
             load_artifact_index(con, index, item.evidence_id)
             if activity is not None:
+                idx_out = describe_file(index, "csv")
+                idx_out.point_in_time = True  # rewritten by each later extraction step
                 activity.event("examination", "artifact_written", "system:pipeline", "extracted_index",
-                               evidence_id=item.evidence_id, outputs=[describe_file(index, "csv")],
+                               evidence_id=item.evidence_id, outputs=[idx_out],
+                               details={"point_in_time": True},
                                message=f"extraction index updated by {st.id}")
         except Exception as e:  # noqa: BLE001 - never lose the step over its index
             notes.append(f"extraction index not merged: {type(e).__name__}: {e}")

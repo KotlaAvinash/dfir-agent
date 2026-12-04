@@ -247,6 +247,7 @@ def _open_starts(recs):
 # Files whose content legitimately continues after the record that declares them (M1). They
 # are flagged ``point_in_time`` in that record; every other logged file must still match.
 POINT_IN_TIME = {"CASE_README.md", "logs/5-reporting/phase.log", "logs/5-reporting/phase.jsonl", "01_evidence/custody.log",
+                 "01_evidence/evidence_register.csv",
                  "07_reports/final/activity_log.csv", "07_reports/final/activity_log.md", "07_reports/final/phase_logs.zip"}
 
 

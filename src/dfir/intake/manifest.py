@@ -22,6 +22,7 @@ class EvidenceItem:
     kind: str = "unknown"
     encrypted: bool = False
     size: int = 0
+    mtime_ns: int = 0  # newest mtime over the file and its segments (0 = unknown)
     sha256: str | None = None
     md5: str | None = None
     playbook: str | None = None
@@ -39,12 +40,15 @@ class EvidenceItem:
         d = dict(d)
         d["path"] = Path(d["path"])
         d["segments"] = [Path(s) for s in d.get("segments", [])]
-        return cls(**d)
+        known = set(cls.__dataclass_fields__)
+        return cls(**{k: v for k, v in d.items() if k in known})
 
 
 class Manifest:
     def __init__(self, items: list[EvidenceItem] | None = None):
         self.items: list[EvidenceItem] = items if items is not None else []
+        # evidence ids whose file changed (size/mtime) since the previous intake; not persisted
+        self.changed: list[str] = []
 
     def get(self, evidence_id: str) -> EvidenceItem:
         for i in self.items:
@@ -109,12 +113,13 @@ def _safe_identify(p: Path) -> Identification:
         return Identification("unknown", False, [f"identification failed: {type(e).__name__}: {e}"])
 
 
-def _size(p: Path, notes: list[str]) -> int:
+def _stat(p: Path, notes: list[str]) -> tuple[int, int]:
     try:
-        return p.stat().st_size
+        st = p.stat()
+        return st.st_size, st.st_mtime_ns
     except OSError as e:
         notes.append(f"stat failed: {e}")
-        return 0
+        return 0, 0
 
 
 def build_manifest(inputs: list[Path], existing: Manifest | None = None) -> Manifest:
@@ -130,6 +135,7 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None) -> Mani
     )
 
     items: list[EvidenceItem] = []
+    changed: list[str] = []
 
     def make(p: Path, segments: list[Path]) -> EvidenceItem:
         nonlocal next_n
@@ -152,15 +158,25 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None) -> Mani
             if idn.kind == "ewf_segment":
                 notes.append("orphan EWF segment")
             notes.append(f"no M1 playbook for {idn.kind}")
+        stats = [_stat(x, notes) for x in (p, *segments)]
+        size = sum(x[0] for x in stats)
+        mtime_ns = max(x[1] for x in stats)
+        sha256, md5 = (prev.sha256, prev.md5) if prev else (None, None)
+        if prev and (prev.size != size or (prev.mtime_ns and prev.mtime_ns != mtime_ns)):
+            sha256 = md5 = None
+            changed.append(eid)
+            notes.append(f"evidence changed since last intake (size {prev.size} -> {size}, "
+                         f"mtime_ns {prev.mtime_ns} -> {mtime_ns}): re-hashed and re-parsed")
         item = EvidenceItem(
             evidence_id=eid,
             path=p,
             segments=segments,
             kind=idn.kind,
             encrypted=idn.encrypted,
-            size=_size(p, notes) + sum(_size(s, notes) for s in segments),
-            sha256=prev.sha256 if prev else None,
-            md5=prev.md5 if prev else None,
+            size=size,
+            mtime_ns=mtime_ns,
+            sha256=sha256,
+            md5=md5,
             playbook=playbook,
             status=status,
             notes=notes,
@@ -192,4 +208,6 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None) -> Mani
     discovered = {i.path for i in items}
     if existing:
         items += [i for i in existing.items if i.path.resolve() not in discovered]
-    return Manifest(items)
+    out = Manifest(items)
+    out.changed = changed
+    return out

@@ -123,3 +123,46 @@ def test_identify_crash_becomes_unknown_item(tmp_path, monkeypatch):
     assert a.kind == "unknown" and a.status == "unsupported"
     assert any("identification failed" in n and "MemoryError" in n for n in a.notes)
     assert next(i for i in m.items if i.path.name == "b.txt").kind == "text_log"
+
+
+def test_changed_evidence_clears_hashes(tmp_path):
+    # Regression (I1): hashes were carried forward even when the file changed.
+    import os
+    f = tmp_path / "notes.txt"
+    f.write_bytes(b"hello\n")
+    m = build_manifest([f])
+    it = m.items[0]
+    assert it.mtime_ns == f.stat().st_mtime_ns and it.size == 6
+    it.sha256, it.md5 = "a" * 64, "b" * 32
+    m2 = build_manifest([f], existing=m)  # unchanged -> carried forward
+    assert m2.items[0].sha256 == "a" * 64 and m2.changed == []
+    f.write_bytes(b"hello world\n")
+    os.utime(f, ns=(it.mtime_ns + 10**9, it.mtime_ns + 10**9))
+    m3 = build_manifest([f], existing=m2)
+    c = m3.items[0]
+    assert c.evidence_id == it.evidence_id and c.sha256 is None and c.md5 is None
+    assert m3.changed == [it.evidence_id]
+    assert any("evidence changed" in n for n in c.notes)
+
+
+def test_same_size_mtime_change_is_detected(tmp_path):
+    import os
+    f = tmp_path / "notes.txt"
+    f.write_bytes(b"hello\n")
+    m = build_manifest([f])
+    m.items[0].sha256 = "a" * 64
+    st = f.stat().st_mtime_ns
+    f.write_bytes(b"HELLO\n")
+    os.utime(f, ns=(st + 5 * 10**9, st + 5 * 10**9))
+    assert build_manifest([f], existing=m).items[0].sha256 is None
+
+
+def test_old_manifest_without_mtime_loads(tmp_path):
+    f = tmp_path / "notes.txt"
+    f.write_bytes(b"hello\n")
+    old = {"items": [{"evidence_id": "E001", "path": str(f.resolve()), "segments": [], "kind": "text_log",
+                      "encrypted": False, "size": 6, "sha256": "a" * 64, "md5": "b" * 32,
+                      "playbook": None, "status": "unsupported", "notes": []}]}
+    (tmp_path / "m.json").write_text(__import__("json").dumps(old), encoding="utf-8")
+    m = Manifest.load(tmp_path / "m.json")
+    assert build_manifest([f], existing=m).items[0].sha256 == "a" * 64  # size same, mtime unknown

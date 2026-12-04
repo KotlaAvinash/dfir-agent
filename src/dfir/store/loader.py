@@ -170,3 +170,17 @@ def delete_rows(con: duckdb.DuckDBPyConnection, evidence_id: str, parser: str) -
     except BaseException:
         con.execute("ROLLBACK")
         raise
+
+
+def delete_evidence_rows(con: duckdb.DuckDBPyConnection, evidence_id: str) -> None:
+    """Remove every event, detection and entity link of one evidence item (it changed on disk)."""
+    con.execute("BEGIN")
+    try:
+        con.execute("""DELETE FROM entity_events WHERE event_id IN
+                       (SELECT id FROM events WHERE evidence_id = ?)""", [evidence_id])
+        con.execute("DELETE FROM events WHERE evidence_id = ?", [evidence_id])
+        con.execute("DELETE FROM detections WHERE evidence_id = ?", [evidence_id])
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise

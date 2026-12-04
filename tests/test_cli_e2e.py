@@ -230,3 +230,33 @@ def test_default_relative_cases_dir_gives_absolute_step_paths(env, monkeypatch):
     arts = json.loads((tmp_path / "cases" / "rel" / "state" / "artifacts.json").read_text(encoding="utf-8"))
     a = arts["E001"]["ctx"]
     assert Path(a["work_dir"]).is_absolute() and Path(a["case_dir"]).is_absolute()
+
+
+def test_changed_evidence_is_rehashed_and_reparsed(env, monkeypatch):
+    # Regression (I1): a modified evidence file kept its old hashes and steps were skipped.
+    import hashlib
+    tmp_path, ev, brief, cfg = env
+    monkeypatch.setattr(runner, "load_playbook",
+                        lambda name: Playbook(name, [PlaybookStep("hash", "hash"),
+                                                     PlaybookStep("ok", "ok_parser")]))
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    case_dir = tmp_path / "cases" / "t 1"
+    st = ev.stat().st_mtime_ns
+    ev.write_bytes(b"\x00" * 510 + b"\x55\xaa" + b"\x01" * 1024)
+    os.utime(ev, ns=(st + 10**9, st + 10**9))
+    res = _run(cfg, "--case", "t 1", str(ev))
+    assert res.exit_code == 0, res.output
+    m = json.loads((case_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert m["items"][0]["sha256"] == hashlib.sha256(ev.read_bytes()).hexdigest()
+    recs = [json.loads(l) for l in (case_dir / "custody.log").read_text(encoding="utf-8").splitlines()]
+    assert [r["args"] for r in recs if r["action"] == "evidence_changed"] == [["E001", ev.name]]
+    parses = [r for r in recs if r["action"] == "parse"]
+    assert len(parses) == 4  # both steps ran again on the second run
+    con = __import__("duckdb").connect(str(case_dir / "case.duckdb"))
+    try:
+        assert con.execute("SELECT count(*) FROM events").fetchone()[0] == 3
+        # I3: the finding verified on run 1 cited ids that were reloaded -> rejected, report still written
+        assert {r[0] for r in con.execute("SELECT status FROM findings").fetchall()} == {"rejected"}
+    finally:
+        con.close()

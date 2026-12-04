@@ -59,6 +59,15 @@ def _stop(proc) -> None:
         proc.join(5)
 
 
+def forget_evidence(case: Case, evidence_id: str) -> None:
+    """Drop an evidence item's step results so every step reruns (its file changed)."""
+    for name in ("steps", "artifacts"):
+        state = case.load_state(name)
+        if evidence_id in state:
+            del state[evidence_id]
+            case.save_state(name, state)
+
+
 def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> list[StepRecord]:
     custody = Custody(case.custody_path)
     steps_state: dict = case.load_state("steps")

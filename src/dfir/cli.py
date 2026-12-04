@@ -22,9 +22,10 @@ from dfir.doctor import run_doctor
 from dfir.intake.hashing import hash_files
 from dfir.intake.manifest import Manifest, build_manifest
 from dfir.llm.router import Router
-from dfir.pipeline.runner import StepRecord, run_pipeline
+from dfir.pipeline.runner import StepRecord, forget_evidence, run_pipeline
 from dfir.report.markdown import write_report
 from dfir.settings import load_settings
+from dfir.store.loader import delete_evidence_rows
 from dfir.store.schema import open_agent_store, open_store
 from dfir.verify.deterministic import verify_findings
 
@@ -112,6 +113,19 @@ def run(
         existing = Manifest.load(the_case.manifest_path) if the_case.manifest_path.exists() else None
         manifest = build_manifest(list(evidence), existing=existing)
         manifest.save(the_case.manifest_path)
+        if manifest.changed:
+            con = open_store(the_case.db_path)
+            try:
+                for eid in manifest.changed:
+                    it = manifest.get(eid)
+                    custody.record("evidence_changed", tool="dfir", args=[eid, it.path.name],
+                                   evidence_id=eid,
+                                   outputs=[f"size:{it.size}", f"mtime_ns:{it.mtime_ns}"])
+                    forget_evidence(the_case, eid)
+                    delete_evidence_rows(con, eid)
+                    _say(f"[intake] {eid} {it.path.name} changed since last run: re-hashing and re-parsing")
+            finally:
+                con.close()
         custody.record("intake", tool="dfir", args=[str(p) for p in evidence],
                        outputs=[str(the_case.manifest_path)])
         for it in manifest.items:

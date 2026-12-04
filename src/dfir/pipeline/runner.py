@@ -11,6 +11,8 @@ import importlib
 import multiprocessing as mp
 import os
 import shutil
+import stat
+import sys
 import time
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
@@ -24,6 +26,7 @@ from dfir.intake.manifest import EvidenceItem, Manifest
 from dfir.pipeline.base import StepContext, StepOutput, get_parser
 from dfir.pipeline.playbooks import USE_SETTINGS, Playbook, load_playbook
 from dfir.settings import Settings
+from dfir.store.artifacts import load_artifact_index, merge_index_part
 from dfir.store.loader import delete_rows, load_rows
 
 _OK = ("done", "partial")
@@ -105,13 +108,47 @@ def _stop(proc) -> None:
         proc.join(5)
 
 
-def forget_evidence(case: Case, evidence_id: str) -> None:
-    """Drop an evidence item's step results so every step reruns (its file changed)."""
+def _rmtree_force(path: Path) -> None:
+    """Delete a tree whose files may be read-only (extracted evidence copies)."""
+    def onerr(func, p, exc):  # noqa: ARG001
+        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+        func(p)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=onerr)
+    else:
+        shutil.rmtree(path, onerror=lambda f, p, e: onerr(f, p, e))
+
+
+def forget_evidence(case: Case, evidence_id: str, label: str | None = None) -> list[str]:
+    """Drop an evidence item's step results so every step reruns (its file changed); also
+    removes its derived files (02_extracted, 03_parsed, 04_detections under <label>, or the
+    evidence id on old manifests). State is reset first; a folder that cannot be deleted (a locked
+    file) is renamed aside, else left, and reported in the returned notes. Never raises on that."""
     for name in ("steps", "artifacts"):
         state = case.load_state(name)
         if evidence_id in state:
             del state[evidence_id]
             case.save_state(name, state)
+    notes: list[str] = []
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for base in (case.extracted_dir, case.parsed_dir, case.detections_dir):
+        d = base / (label or evidence_id)
+        if not d.is_dir():
+            continue
+        try:
+            _rmtree_force(d)
+            continue
+        except OSError as e:
+            err = f"{type(e).__name__}: {e}"
+        aside = d.with_name(f"{d.name}.stale-{stamp}")
+        try:
+            os.replace(d, aside)
+            notes.append(f"stale folder {d} could not be removed ({err}); renamed to {aside.name}")
+        except OSError as e2:
+            notes.append(f"stale folder {d} could not be removed ({err}) or renamed "
+                         f"({type(e2).__name__}: {e2}); its contents are out of date")
+    return notes
 
 
 def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
@@ -201,16 +238,37 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             activity.report_failure(e)
             return [], None
 
+    def merge_extraction_index(key, item, st, notes: list[str]) -> None:
+        """Fold the step's index_part.csv into 02_extracted/<label>/_index.csv (only this parent
+        process writes it, so parallel extraction steps never collide) and reload `artifacts`."""
+        part = case.work_dir / item.evidence_id / st.id / "index_part.csv"
+        if not part.is_file():
+            return
+        try:
+            index = case.extracted_dir / (item.label or item.evidence_id) / "_index.csv"
+            merge_index_part(index, part, st.id)
+            load_artifact_index(con, index, item.evidence_id)
+            if activity is not None:
+                idx_out = describe_file(index, "csv")
+                idx_out.point_in_time = True  # rewritten by each later extraction step
+                activity.event("examination", "artifact_written", "system:pipeline", "extracted_index",
+                               evidence_id=item.evidence_id, outputs=[idx_out],
+                               details={"point_in_time": True},
+                               message=f"extraction index updated by {st.id}")
+        except Exception as e:  # noqa: BLE001 - never lose the step over its index
+            notes.append(f"extraction index not merged: {type(e).__name__}: {e}")
+
     def complete(key, item, st, out: StepOutput, started: str = "") -> None:
         status, notes = out.status, list(out.notes)
         rows_loaded = 0
+        merge_extraction_index(key, item, st, notes)
         if status in _OK:
             try:
                 delete_rows(con, item.evidence_id, st.parser)
                 if out.rows_file and Path(out.rows_file).exists():
                     stats: dict = {}
                     rows_loaded = load_rows(con, Path(out.rows_file), item.evidence_id, st.parser,
-                                            stats)
+                                            stats, settings=settings)
                     if stats.get("skipped"):
                         notes.append(f"{stats['skipped']} malformed row(s) skipped")
             except Exception as e:  # noqa: BLE001
@@ -307,8 +365,10 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                         continue
                     work = case.work_dir / item.evidence_id / st.id
                     work.mkdir(parents=True, exist_ok=True)
+                    (work / "index_part.csv").unlink(missing_ok=True)  # never merge a stale part
                     ctx = StepContext(case.dir, work, settings,
-                                      {n: arts.get((key[0], n), {}) for n in st.needs})
+                                      {n: arts.get((key[0], n), {}) for n in st.needs},
+                                      case.extracted_dir / (item.label or item.evidence_id))
                     ready.append((key, item, st, ctx, type(parser).__module__))
             while ready and len(running) < workers:
                 key, item, st, ctx, module = ready.pop(0)

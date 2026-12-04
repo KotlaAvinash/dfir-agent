@@ -28,6 +28,11 @@ class EvidenceItem:
     playbook: str | None = None
     status: str = "pending"  # pending | unsupported | encrypted
     notes: list[str] = field(default_factory=list)
+    label: str | None = None
+    host: str | None = None
+    os: str | None = None
+    filesystems: list[str] = field(default_factory=list)
+    probed: bool = False  # identification probe succeeded (host may still be unknown)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -167,8 +172,15 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None) -> Mani
             changed.append(eid)
             notes.append(f"evidence changed since last intake (size {prev.size} -> {size}, "
                          f"mtime_ns {prev.mtime_ns} -> {mtime_ns}): re-hashed and re-parsed")
+        label = prev.label if prev else None  # a label never changes once saved
+        host = os_ = None
+        filesystems: list[str] = []
+        probed = False
+        if prev and eid not in changed:  # changed evidence is re-probed
+            host, os_, filesystems, probed = prev.host, prev.os, list(prev.filesystems), prev.probed
         item = EvidenceItem(
             evidence_id=eid,
+            label=label, host=host, os=os_, filesystems=filesystems, probed=probed,
             path=p,
             segments=segments,
             kind=idn.kind,

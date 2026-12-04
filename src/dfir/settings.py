@@ -6,6 +6,44 @@ from pathlib import Path
 import yaml
 
 
+DEFAULT_TRIAGE_TARGETS = [
+    "Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}",
+    "Windows/AppCompat/Programs/Amcache.hve",
+    "Users/*/NTUSER.DAT",
+    "Users/*/AppData/Local/Microsoft/Windows/UsrClass.dat",
+    "Windows/Prefetch/*.pf",
+    "Windows/System32/sru/SRUDB.dat",
+    "$MFT",
+    "Users/*/AppData/Roaming/Microsoft/Windows/Recent/*.lnk",
+    "Users/*/AppData/Roaming/Microsoft/Windows/Recent/AutomaticDestinations/*",
+    "Users/*/AppData/Roaming/Microsoft/Windows/Recent/CustomDestinations/*",
+    "Windows/System32/Tasks/**",
+    "Users/*/AppData/Local/Google/Chrome/User Data/*/{History,Cookies,Web Data,Login Data}",
+    "Users/*/AppData/Local/Microsoft/Edge/User Data/*/{History,Cookies,Web Data}",
+    "Users/*/AppData/Roaming/Mozilla/Firefox/Profiles/*/places.sqlite",
+    "Users/*/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt",
+    "Windows/System32/wbem/Repository/*",
+]
+
+DEFAULT_ARTIFACT_CATEGORIES = {
+    "evtx": "eventlogs", "hayabusa": "eventlogs",
+    "prefetch": "execution", "amcache": "execution", "shimcache": "execution", "bam": "execution",
+    "services": "persistence", "runkeys": "persistence", "tasks": "persistence",
+    "autoruns": "persistence",
+    "users": "accounts", "sam": "accounts",
+    "mft": "filesystem", "usnjrnl": "filesystem", "lnk": "filesystem", "jumplist": "filesystem",
+    "recyclebin": "filesystem",
+    "browser": "browser", "registry": "registry",
+}
+DEFAULT_CATEGORY_FAMILIES = {
+    "eventlogs": "eventlogs",
+    "execution": "execution_persistence", "persistence": "execution_persistence",
+    "registry": "execution_persistence", "accounts": "execution_persistence",
+    "filesystem": "filesystem", "browser": "browser", "edr": "edr", "proxy": "proxy",
+    "syslog": "linux_logs", "auth": "linux_logs", "web": "web", "cloud": "cloud", "other": "other",
+}
+
+
 @dataclass
 class Settings:
     workers: int
@@ -15,6 +53,15 @@ class Settings:
     tool_output_chars: int = 20000
     agent_max_steps: int = 60
     step_timeout_s: int = 7200
+    cases_root: Path | None = None
+    probe_timeout_s: int = 120
+    triage_targets: list[str] = field(default_factory=lambda: list(DEFAULT_TRIAGE_TARGETS))
+    extract_max_bytes: dict[str, int] = field(
+        default_factory=lambda: {"$MFT": 4294967296, "*": 2147483648})
+    artifact_categories: dict[str, str] = field(
+        default_factory=lambda: dict(DEFAULT_ARTIFACT_CATEGORIES))
+    category_families: dict[str, str] = field(
+        default_factory=lambda: dict(DEFAULT_CATEGORY_FAMILIES))
 
 
 def load_settings(path: Path) -> Settings:
@@ -26,4 +73,6 @@ def load_settings(path: Path) -> Settings:
     for name, p in (data.pop("tools", None) or {}).items():
         p = Path(p)
         tools[name] = p if p.is_absolute() else root / p
+    if data.get("cases_root"):
+        data["cases_root"] = Path(str(data["cases_root"])).expanduser()
     return Settings(tools=tools, **data)

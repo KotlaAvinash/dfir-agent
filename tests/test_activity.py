@@ -13,7 +13,7 @@ from dfir.activity import (
 
 
 def _master(tmp_path):
-    return [json.loads(l) for l in (tmp_path / "activity.jsonl").read_text(encoding="utf-8").splitlines()]
+    return [json.loads(l) for l in (tmp_path / "logs" / "activity.jsonl").read_text(encoding="utf-8").splitlines()]
 
 
 def test_start_finish_routes_to_master_and_phase(tmp_path):
@@ -23,7 +23,7 @@ def test_start_finish_routes_to_master_and_phase(tmp_path):
     f = tmp_path / "out file.csv"
     f.write_bytes(b"a,b\n1,2\n")  # bytes: write_text would emit CRLF on Windows
     seq = a.finish("done", outputs=[describe_file(f, "csv", rows=1)], tail_text="line1\nline2")
-    master = [json.loads(l) for l in (tmp_path / "activity.jsonl").read_text().splitlines()]
+    master = [json.loads(l) for l in (tmp_path / "logs" / "activity.jsonl").read_text().splitlines()]
     assert [r["kind"] for r in master] == ["step_started", "step_finished"]
     assert master[1]["action_id"] == master[0]["seq"] and master[1]["seq"] == seq
     assert master[0]["status"] == "started" and master[0]["ts_end"] is None and master[0]["duration_s"] is None
@@ -57,14 +57,14 @@ def test_system_phase_only_in_master(tmp_path):
     log = ActivityLog(tmp_path, "r")
     log.event("system", "run_started", "system:dfir", "run")
     assert len(_master(tmp_path)) == 1
-    assert not (tmp_path / "logs").exists()
+    assert [p.name for p in (tmp_path / "logs").iterdir()] == ["activity.jsonl"]  # no phase dir
 
 
 def test_seq_continues_and_interrupted_recovered(tmp_path):
     a = ActivityLog(tmp_path, "r1")
     a.start("examination", "step_started", "tool:x", "run")  # never finished
     b = ActivityLog(tmp_path, "r2")
-    recs = [json.loads(l) for l in (tmp_path / "activity.jsonl").read_text().splitlines()]
+    recs = [json.loads(l) for l in (tmp_path / "logs" / "activity.jsonl").read_text().splitlines()]
     assert recs[-1]["kind"] == "interrupted" and recs[-1]["action_id"] == recs[0]["seq"]
     assert recs[-1]["status"] == "interrupted" and recs[-1]["error"] == "no finish record (process ended)"
     assert b.event("system", "run_started", "system:dfir", "run") == recs[-1]["seq"] + 1
@@ -164,12 +164,12 @@ def test_truncated_tail_does_not_corrupt_next_record(tmp_path):
     a = ActivityLog(tmp_path, "r1")
     a.start("examination", "step_started", "tool:x", "run")  # seq 1, open
     ph = tmp_path / "logs/3-examination/phase.jsonl"
-    with open(tmp_path / "activity.jsonl", "ab") as fh:
+    with open(tmp_path / "logs" / "activity.jsonl", "ab") as fh:
         fh.write(b'{"seq": 2, "action_id": 2, "ru')  # crash mid-write
     with open(ph, "ab") as fh:
         fh.write(b'{"seq": 2, "act')
     b = ActivityLog(tmp_path, "r2")
-    lines = (tmp_path / "activity.jsonl").read_text(encoding="utf-8").splitlines()
+    lines = (tmp_path / "logs" / "activity.jsonl").read_text(encoding="utf-8").splitlines()
     assert lines[-2].startswith('{"seq": 2, "action_id": 2, "ru')  # fragment kept on its own line
     recs = [json.loads(l) for l in lines[:1] + lines[2:]]  # the fragment is the only unparseable line
     assert recs[-1]["kind"] == "interrupted" and recs[-1]["action_id"] == 1 and recs[-1]["seq"] == 2
@@ -259,7 +259,8 @@ def test_recover_ignores_unhashable_action_id(tmp_path):
     lines = [{"seq": 1, "action_id": 1, "status": "started", "phase": "system"},
              {"seq": 5, "action_id": [1], "status": "done"},
              {"seq": 6, "action_id": {"a": 1}, "status": "done"}]
-    (tmp_path / "activity.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "activity.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
     log = ActivityLog(tmp_path, "r")  # must not raise
     recs = _master(tmp_path)
     assert log.last_seq == 7

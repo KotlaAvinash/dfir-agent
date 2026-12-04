@@ -249,7 +249,7 @@ class ActivityLog:
         self._lock = threading.RLock()
         self._started = _ts(_now())
         self._headed: set[str] = set()  # phases whose phase.log already has this run's header
-        self.master_path = self.case_dir / "activity.jsonl"
+        self.master_path = self.case_dir / "logs" / "activity.jsonl"
         self._recover()
 
     # -- paths -------------------------------------------------------------

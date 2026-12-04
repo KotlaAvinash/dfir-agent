@@ -218,7 +218,7 @@ from dfir.activity import ActivityLog  # noqa: E402
 
 def _activity(case):
     out = []
-    for ln in (case.dir / "activity.jsonl").read_text(encoding="utf-8").splitlines():
+    for ln in (case.dir / "logs" / "activity.jsonl").read_text(encoding="utf-8").splitlines():
         try:
             out.append(json.loads(ln))
         except ValueError:
@@ -281,4 +281,4 @@ def test_no_activity_report_unchanged(case, con):
     _finding(con, "T", [1])
     assert verify_findings(con).verified == 1
     assert len(write_report(case, MANIFEST, [], DONE, con)) == 3
-    assert not (case.dir / "activity.jsonl").exists()
+    assert not (case.dir / "logs" / "activity.jsonl").exists()

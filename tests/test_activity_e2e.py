@@ -11,7 +11,7 @@ from dfir import cli
 
 def load_activity(case_dir):
     out = []
-    for ln in (case_dir / "activity.jsonl").read_text(encoding="utf-8").splitlines():
+    for ln in (case_dir / "logs" / "activity.jsonl").read_text(encoding="utf-8").splitlines():
         try:
             out.append(json.loads(ln))
         except ValueError:
@@ -20,14 +20,14 @@ def load_activity(case_dir):
 
 
 def custody_lines(case_dir):
-    return [json.loads(l) for l in (case_dir / "custody.log").read_text(encoding="utf-8").splitlines()]
+    return [json.loads(l) for l in (case_dir / "01_evidence" / "custody.log").read_text(encoding="utf-8").splitlines()]
 
 
 @pytest.fixture
 def run_cli_fake(env, monkeypatch):
     tmp_path, ev, brief, cfg = env
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    res = _run(cfg, "--case", "t 1", "--brief", str(brief), str(ev))
+    res = _run(cfg, "--case-dir", "cases/t 1", "--brief", str(brief), str(ev))
     assert res.exit_code == 0, res.output
     return tmp_path / "cases" / "t 1", res
 
@@ -45,7 +45,8 @@ def test_phases_and_identification_logged(run_cli_fake):
     assert recs[-1]["kind"] == "run_finished" and recs[-1]["status"] == "done"
     assert recs[-1]["details"] == {"exit_code": 0}
     opened = [r for r in recs if r["kind"] == "case_opened"][0]
-    assert [o["file"] for o in opened["outputs"]] == ["brief.md"] and opened["outputs"][0]["format"] == "md"
+    assert [o["file"] for o in opened["outputs"]] == ["brief.md", "case.json"]
+    assert [o["format"] for o in opened["outputs"]] == ["md", "json"]
     assert len(opened["inputs"]) == 1 and list(opened["inputs"][0]) == ["path"]
     assert opened["inputs"][0]["path"].endswith("disk.dd")
     assert ident[0]["inputs"] == [{"path": ident[0]["inputs"][0]["path"], "evidence_id": "E001"}]
@@ -54,7 +55,7 @@ def test_phases_and_identification_logged(run_cli_fake):
     assert step and step[0]["status"] == "done" and step[0]["tool"] == "fake"
     assert step[0]["details"]["rows_loaded"] == 3
     assert any(r["kind"] == "run_started" for r in recs)
-    man = [r for r in recs if r["kind"] == "artifact_written" and r["phase"] == "identification"]
+    man = [r for r in recs if r["kind"] == "artifact_written" and r["phase"] == "identification" and r["action"] == "manifest"]
     assert man and man[0]["outputs"][0]["format"] == "json"
     idf = [r for r in recs if r["phase"] == "identification" and r["kind"] == "phase_finished"][0]
     assert idf["details"] == {"items": 1, "routed": 1, "unsupported": 0, "encrypted": 0}
@@ -75,7 +76,7 @@ def test_unsupported_item_hash_logged_under_preservation(env, monkeypatch):
     txt = tmp_path / "evidence dir" / "notes.txt"
     txt.write_text("just some text\n", encoding="utf-8")
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    assert _run(cfg, "--case", "t 1", str(txt)).exit_code == 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(txt)).exit_code == 0
     recs = load_activity(tmp_path / "cases" / "t 1")
     h = [r for r in recs if r["phase"] == "preservation" and r["action"] == "hash"
          and r["kind"] == "step_finished"]
@@ -95,7 +96,7 @@ def test_stage_failure_is_logged(env, monkeypatch):
         raise RuntimeError("kaboom")
     monkeypatch.setattr(cli, "run_pipeline", explode)
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
     recs = load_activity(tmp_path / "cases" / "t 1")
     f = [r for r in recs if r["kind"] == "stage_failed"]
     assert len(f) == 1 and f[0]["status"] == "failed" and "kaboom" in f[0]["error"]
@@ -110,7 +111,7 @@ def test_run_finished_lands_on_exit_1(env, monkeypatch):
         raise RuntimeError("no report")
     monkeypatch.setattr(cli, "write_report", boom)
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    res = _run(cfg, "--case", "t 1", str(ev))
+    res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
     assert res.exit_code == 1
     last = load_activity(tmp_path / "cases" / "t 1")[-1]
     assert last["kind"] == "run_finished" and last["status"] == "failed"
@@ -120,8 +121,8 @@ def test_run_finished_lands_on_exit_1(env, monkeypatch):
 def test_rerun_new_run_id_seq_continues(env, monkeypatch):
     tmp_path, ev, brief, cfg = env
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
     recs = load_activity(tmp_path / "cases" / "t 1")
     seqs = [r["seq"] for r in recs]
     assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
@@ -136,9 +137,9 @@ def test_log_write_failure_adds_one_limitation(env, monkeypatch):
     monkeypatch.setattr(activity.ActivityLog, "_append",
                         lambda self, p, l: (_ for _ in ()).throw(OSError("disk full")))
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    res = _run(cfg, "--case", "t 1", str(ev))
+    res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
     assert res.exit_code == 0, res.output
-    lims = (tmp_path / "cases" / "t 1" / "report" / "report.md").read_text(
+    lims = (tmp_path / "cases" / "t 1" / "07_reports" / "final" / "report.md").read_text(
         encoding="utf-8").split("## Limitations", 1)[1]
     assert lims.count("activity log write failed: disk full") == 1
 
@@ -153,7 +154,7 @@ def test_every_case_file_is_declared(run_cli_fake):
            and not p.name.endswith(".duckdb.wal"):
             assert str(p.resolve()) in logged, f"not in activity log: {p}"
     for name in ["activity_log.csv", "activity_log.md", "phase_logs.zip"]:
-        assert (case_dir / "report" / name).exists()
+        assert (case_dir / "07_reports" / "final" / name).exists()
     exports = {r["outputs"][0]["file"]: r for r in recs if r["kind"] == "artifact_written"
                and r["outputs"] and r["outputs"][0]["file"] in
                {"activity_log.csv", "activity_log.md", "phase_logs.zip"}}
@@ -172,7 +173,7 @@ def test_every_case_file_is_declared(run_cli_fake):
         "custody.log", "phase.jsonl", "phase.log"] and pit
     db = [r for r in recs if r["kind"] == "artifact_written" and r["action"] == "db"]
     assert len(db) == 1 and db[0]["outputs"][0]["format"] == "duckdb" and db[0]["phase"] == "reporting"
-    dbf = case_dir / "case.duckdb"  # hashed after the last connection closed: describes the final file
+    dbf = case_dir / "_system" / "case.duckdb"  # hashed after the last connection closed: describes the final file
     assert db[0]["outputs"][0]["sha256"] == hashlib.sha256(dbf.read_bytes()).hexdigest()
     assert db[0]["outputs"][0]["size_bytes"] == dbf.stat().st_size
     assert db[0]["seq"] > max(r["seq"] for r in recs if r["kind"] == "finding_verified" or
@@ -189,8 +190,9 @@ def test_inventory_record_for_stray_file(env, monkeypatch):
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     case_dir = tmp_path / "cases" / "t 1"
     case_dir.mkdir(parents=True)
+    (case_dir / "case.json").write_text('{"layout": 2}', encoding="utf-8")  # an existing case
     (case_dir / "stray.bin").write_bytes(b"x")
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
     recs = load_activity(case_dir)
     inv = [r for r in recs if r["action"] == "inventory"]
     assert len(inv) == 1 and inv[0]["details"] == {"undeclared": True}
@@ -202,10 +204,10 @@ def test_rerun_appends_phase_logs_with_run_header(env, monkeypatch):
     tmp_path, ev, brief, cfg = env
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     case_dir = tmp_path / "cases" / "t 1"
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
-    first = {ph: (ph / "phase.log").read_text(encoding="utf-8") for ph in (case_dir / "logs").iterdir()}
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
+    first = {ph: (ph / "phase.log").read_text(encoding="utf-8") for ph in (case_dir / "logs").iterdir() if ph.is_dir()}
     assert len(first) == 5
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
     recs = load_activity(case_dir)
     run_ids = [r["run_id"] for r in recs if r["kind"] == "run_started"]
     for ph, before in first.items():
@@ -228,11 +230,11 @@ def test_db_declared_when_report_fails(env, monkeypatch):
         raise RuntimeError("no report")
     monkeypatch.setattr(cli, "write_report", boom)
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 1
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 1
     case_dir = tmp_path / "cases" / "t 1"
     db = [r for r in load_activity(case_dir) if r["action"] == "db"]
     assert len(db) == 1 and db[0]["outputs"][0]["sha256"] == hashlib.sha256(
-        (case_dir / "case.duckdb").read_bytes()).hexdigest()
+        (case_dir / "_system" / "case.duckdb").read_bytes()).hexdigest()
 
 
 # --- final review fixes ------------------------------------------------------------------
@@ -244,8 +246,9 @@ def _open_starts(recs):
 
 # Files whose content legitimately continues after the record that declares them (M1). They
 # are flagged ``point_in_time`` in that record; every other logged file must still match.
-POINT_IN_TIME = {"logs/5-reporting/phase.log", "logs/5-reporting/phase.jsonl", "custody.log",
-                 "report/activity_log.csv", "report/activity_log.md", "report/phase_logs.zip"}
+POINT_IN_TIME = {"CASE_README.md", "logs/5-reporting/phase.log", "logs/5-reporting/phase.jsonl", "01_evidence/custody.log",
+                 "01_evidence/evidence_register.csv",
+                 "07_reports/final/activity_log.csv", "07_reports/final/activity_log.md", "07_reports/final/phase_logs.zip"}
 
 
 def test_latest_logged_hash_matches_every_file(env, monkeypatch):
@@ -262,7 +265,7 @@ def test_latest_logged_hash_matches_every_file(env, monkeypatch):
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     case_dir = tmp_path / "cases" / "t 1"
     for _ in range(2):
-        assert _run(cfg, "--case", "t 1", "--brief", str(brief), str(ev), str(txt)).exit_code == 0
+        assert _run(cfg, "--case-dir", "cases/t 1", "--brief", str(brief), str(ev), str(txt)).exit_code == 0
         recs = load_activity(case_dir)
         latest: dict = {}
         for r in recs:
@@ -288,7 +291,7 @@ def test_keyboard_interrupt_closes_open_phases_as_interrupted(env, monkeypatch):
         raise KeyboardInterrupt
     monkeypatch.setattr(cli, "run_pipeline", ctrl_c)
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    res = _run(cfg, "--case", "t 1", str(ev))
+    res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
     assert res.exit_code != 0
     recs = load_activity(tmp_path / "cases" / "t 1")
     assert not _open_starts(recs)
@@ -306,7 +309,7 @@ def test_interrupt_during_lead_has_no_orphan_reporting_records(env, monkeypatch)
         raise KeyboardInterrupt
     monkeypatch.setattr(cli, "run_lead", ctrl_c)
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code != 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code != 0
     case_dir = tmp_path / "cases" / "t 1"
     recs = load_activity(case_dir)
     assert not _open_starts(recs)
@@ -315,3 +318,13 @@ def test_interrupt_during_lead_has_no_orphan_reporting_records(env, monkeypatch)
     db = [r for r in recs if r["action"] == "db"]
     assert len(db) == 1 and db[0]["phase"] == "system"
     assert {r["phase"]: r["status"] for r in recs if r["kind"] == "phase_finished"}["analysis"] == "interrupted"
+
+
+def test_export_stage_writes_declared_csvs(run_cli_fake):
+    case_dir, _ = run_cli_fake
+    tl = case_dir / "05_timeline" / "super-timeline.csv"
+    idx = case_dir / "03_parsed" / "_index.csv"
+    assert tl.is_file() and idx.is_file()
+    logged = {o["path"] for r in load_activity(case_dir)
+              if r["action"] in ("parsed", "parsed_index", "timeline") for o in (r["outputs"] or [])}
+    assert str(tl.resolve()) in logged and str(idx.resolve()) in logged

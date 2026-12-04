@@ -24,6 +24,7 @@ def test_prefetch_row():
     assert r["object_path"].endswith("evil.exe")
     assert "_classification" not in r["extra"] and "_version" not in r["extra"]
     assert r["extra"]["_source"].endswith(".pf")
+    assert r["source_file"] == r["extra"]["_source"]
 
 
 def test_evtx_row_tz_converted_and_fields():
@@ -32,6 +33,7 @@ def test_evtx_row_tz_converted_and_fields():
     assert r["user"] == "WS01\\bob" and r["pid"] == 4321
     assert r["process"] is None
     assert r["raw_ref"].endswith("Security.evtx#777")
+    assert r["source_file"].endswith("Security.evtx")
 
 
 def test_runkeys_and_users_rows():
@@ -287,4 +289,30 @@ def test_dissect_declares_rows_and_plugin_log(tmp_path, monkeypatch):
 def test_evtx_extract_declares_evtx_outputs(tmp_path, monkeypatch):
     item, ctx = _setup(tmp_path, {}, monkeypatch)
     out = DissectEvtxExtract().run(item, ctx)
-    assert [(o.file, o.format) for o in out.outputs] == [("Security.evtx", "evtx")]
+    assert [(o.file, o.format) for o in out.outputs] == [("Security.evtx", "evtx"),
+                                                         ("index_part.csv", "csv")]
+
+
+def test_evtx_extract_writes_into_extract_dir(tmp_path, monkeypatch):
+    item, ctx = _setup(tmp_path, {}, monkeypatch)
+    ctx.extract_dir = tmp_path / "02_extracted" / "E001_FAKEHOST"
+    try:
+        out = DissectEvtxExtract().run(item, ctx)
+        evtx_dir = ctx.extract_dir / "C" / "Windows" / "System32" / "winevt" / "Logs"
+        assert Path(out.artifacts["evtx_dir"]) == evtx_dir
+        assert (evtx_dir / "Security.evtx").read_bytes() == b"EVTXDATA"
+        import csv
+        with (ctx.work_dir / "index_part.csv").open(encoding="utf-8", newline="") as fh:
+            (row,) = list(csv.DictReader(fh))
+        assert row["path_in_image"] == "C:/Windows/System32/winevt/Logs/Security.evtx"
+        assert row["status"] == "done" and len(row["sha256"]) == 64 and row["size_bytes"] == "8"
+        assert any(o.file == "index_part.csv" for o in out.outputs)
+        # a rerun over the read-only copy works and does not duplicate the index row
+        out2 = DissectEvtxExtract().run(item, ctx)
+        assert out2.status == "done"
+        with (ctx.work_dir / "index_part.csv").open(encoding="utf-8", newline="") as fh:
+            assert len(list(csv.DictReader(fh))) == 1
+    finally:
+        for p in ctx.extract_dir.rglob("*"):
+            if p.is_file():
+                os.chmod(p, 0o600)

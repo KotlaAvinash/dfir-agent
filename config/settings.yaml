@@ -6,3 +6,63 @@ sql_row_cap: 200
 tool_output_chars: 20000
 agent_max_steps: 60
 step_timeout_s: 7200
+# cases_root: D:/dfir-cases   # default: dfir-cases next to the dfir checkout
+# Files copied out of Windows images into 02_extracted (globs relative to the system volume;
+# {a,b} sets are expanded by the parser). Over-cap files are skipped and noted in _index.csv.
+triage_targets:
+  - Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}
+  - Windows/AppCompat/Programs/Amcache.hve
+  - Users/*/NTUSER.DAT
+  - Users/*/AppData/Local/Microsoft/Windows/UsrClass.dat
+  - Windows/Prefetch/*.pf
+  - Windows/System32/sru/SRUDB.dat
+  - $MFT
+  - Users/*/AppData/Roaming/Microsoft/Windows/Recent/*.lnk
+  - Users/*/AppData/Roaming/Microsoft/Windows/Recent/AutomaticDestinations/*
+  - Users/*/AppData/Roaming/Microsoft/Windows/Recent/CustomDestinations/*
+  - Windows/System32/Tasks/**
+  - Users/*/AppData/Local/Google/Chrome/User Data/*/{History,Cookies,Web Data,Login Data}
+  - Users/*/AppData/Local/Microsoft/Edge/User Data/*/{History,Cookies,Web Data}
+  - Users/*/AppData/Roaming/Mozilla/Firefox/Profiles/*/places.sqlite
+  - Users/*/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt
+  - Windows/System32/wbem/Repository/*
+extract_max_bytes:
+  "$MFT": 4294967296
+  "*": 2147483648
+# Event category per artifact name (prefix match on the dotted name, longest wins; unknown -> other)
+artifact_categories:
+  evtx: eventlogs
+  hayabusa: eventlogs
+  prefetch: execution
+  amcache: execution
+  shimcache: execution
+  bam: execution
+  services: persistence
+  runkeys: persistence
+  tasks: persistence
+  autoruns: persistence
+  users: accounts
+  sam: accounts
+  mft: filesystem
+  usnjrnl: filesystem
+  lnk: filesystem
+  jumplist: filesystem
+  recyclebin: filesystem
+  browser: browser
+  registry: registry
+# Category -> family (the group an examiner picks a specialist for)
+category_families:
+  eventlogs: eventlogs
+  execution: execution_persistence
+  persistence: execution_persistence
+  registry: execution_persistence
+  accounts: execution_persistence
+  filesystem: filesystem
+  browser: browser
+  edr: edr
+  proxy: proxy
+  syslog: linux_logs
+  auth: linux_logs
+  web: web
+  cloud: cloud
+  other: other

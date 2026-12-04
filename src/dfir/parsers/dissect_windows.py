@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import math
-import shutil
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 
@@ -14,6 +13,7 @@ from dissect.target.target import Target
 from dfir.activity import declare_file
 from dfir.intake.manifest import EvidenceItem
 from dfir.pipeline.base import StepContext, StepOutput, register
+from dfir.store.artifacts import copy_hashed, stat_times, write_index_part
 
 _USER_KEYS = ("username", "user", "user_id")
 _PATH_KEYS = ("path", "target_path", "filename", "source")
@@ -102,6 +102,7 @@ def record_to_row(rec: dict, plugin: str, evidence_id: str, host: str) -> dict:
         "message": message,
         "extra": extra,
         "raw_ref": f"{evidence_id}:{plugin}:{src}#{ref}",
+        "source_file": str(src) if src else None,
     }
 
 
@@ -127,7 +128,8 @@ def _safe_name(raw: str, dest: Path, used: set[str]) -> str | None:
     return cand
 
 
-def _extract_evtx(target, dest: Path, notes: list[str], written: list[Path] | None = None) -> int:
+def _extract_evtx(target, dest: Path, notes: list[str], written: list[Path] | None = None,
+                  index: list[dict] | None = None, base: Path | None = None) -> int:
     dest.mkdir(parents=True, exist_ok=True)
     n = 0
     used: set[str] = set()
@@ -144,19 +146,36 @@ def _extract_evtx(target, dest: Path, notes: list[str], written: list[Path] | No
                     if name is None:
                         notes.append(f"evtx {f.name!r} skipped: unsafe file name")
                         continue
-                    with f.open("rb") as src, (dest / name).open("wb") as out:
-                        shutil.copyfileobj(src, out)
+                    sha, size = copy_hashed(f, dest / name)
                     n += 1
                     if written is not None:
                         written.append(dest / name)
+                    if index is not None:
+                        index.append({
+                            "path_in_image": "C:/Windows/System32/winevt/Logs/" + str(f.name),
+                            "extracted_path": _rel(dest / name, base), "size_bytes": size,
+                            "sha256": sha, **stat_times(f), "status": "done", "reason": "",
+                            "step": "dissect_evtx_extract"})
                 except Exception as e:  # one unreadable log must not stop the rest
                     notes.append(f"evtx {f.name} not copied: {e}")
+                    if index is not None:
+                        index.append({"path_in_image": "C:/Windows/System32/winevt/Logs/" + str(f.name),
+                                      "extracted_path": "", "status": "failed", "reason": str(e),
+                                      "step": "dissect_evtx_extract"})
             break
         except Exception as e:
             notes.append(f"evtx dir {d} unreadable: {e}")
     if n == 0:
         notes.append("no evtx logs found under winevt/logs")
     return n
+
+
+def _rel(p: Path, base: Path | None) -> str:
+    """Path as stored in the index: relative to the case folder (posix) when inside it."""
+    try:
+        return p.relative_to(base).as_posix() if base else str(p)
+    except ValueError:
+        return str(p)
 
 
 def _version() -> str:
@@ -216,18 +235,23 @@ class DissectEvtxExtract:
             if failure is not None:
                 return failure
             notes: list[str] = []
-            evtx_dir = ctx.work_dir / "evtx"
+            extract_dir = ctx.extract_dir or ctx.work_dir / "extracted"
+            evtx_dir = extract_dir / "C" / "Windows" / "System32" / "winevt" / "Logs"
             written: list[Path] = []
+            index: list[dict] = []
             try:
-                n = _extract_evtx(target, evtx_dir, notes, written)
+                n = _extract_evtx(target, evtx_dir, notes, written, index, ctx.case_dir)
             except Exception as e:
                 evtx_dir.mkdir(parents=True, exist_ok=True)
                 n = 0
                 notes.append(f"evtx extraction failed: {e}")
+            part = ctx.work_dir / "index_part.csv"  # the runner merges it into _index.csv
+            write_index_part(part, index)
             return StepOutput("done" if n else "failed", None,
                               {"evtx_dir": str(evtx_dir), "host": host, "count": n}, notes,
                               tool="dissect.target", tool_version=_version(), command=command,
-                              outputs=[declare_file(p, "evtx") for p in written])
+                              outputs=[declare_file(p, "evtx") for p in written]
+                              + [declare_file(part, "csv")])
         finally:
             _close_all(holder)
 

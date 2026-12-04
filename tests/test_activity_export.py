@@ -36,7 +36,7 @@ def _populate(case_dir):
 
 def test_export_csv_one_row_per_output_and_formula_guard(tmp_path):
     _, f1, f2 = _populate(tmp_path)
-    with open(tmp_path / "activity.jsonl", "a", encoding="utf-8") as fh:
+    with open(tmp_path / "logs" / "activity.jsonl", "a", encoding="utf-8") as fh:
         fh.write('{"seq": 99, "trunc')  # crash fragment: skipped
     out = tmp_path / "report" / "activity_log.csv"
     out.parent.mkdir()
@@ -108,7 +108,8 @@ def test_large_log_streams_with_correct_counts(tmp_path):
     import json
     n = 50_000
     phases = ["identification", "preservation", "examination", "analysis", "reporting", "system"]
-    with open(tmp_path / "activity.jsonl", "w", encoding="utf-8", newline="\n") as fh:
+    (tmp_path / "logs").mkdir()
+    with open(tmp_path / "logs" / "activity.jsonl", "w", encoding="utf-8", newline="\n") as fh:
         for i in range(1, n + 1):
             outs = [{"path": f"C:/c/f{i}-{k}.txt", "folder": "C:/c", "file": f"f{i}-{k}.txt",
                      "format": "text", "size_bytes": 1, "sha256": "0" * 64, "rows": None}

@@ -30,6 +30,7 @@ def test_csv_to_rows_maps_fields():
     assert ev["ts_utc"] == "2024-03-01T10:00:00+00:00" and ev["host"] == "WS01"
     assert ev["artifact"] == "hayabusa" and ev["event_type"] == "PwSh:4104"
     assert ev["raw_ref"] == "E001:PwSh:4104#133990"
+    assert ev["source_file"].endswith("Microsoft-Windows-PowerShell_Operational.evtx")
     assert ev["message"].startswith(r["rule_name"] + " | ScriptBlock:")
     assert ev["extra"]["RuleID"] == r["rule_id"]
     assert [x["severity"] for x in rows] == ["medium", "high", "critical", "low", "info"]

@@ -8,6 +8,13 @@ from pathlib import Path
 from dfir.custody import Custody
 
 
+LAYOUT = 2
+
+
+class LayoutError(ValueError):
+    """The folder is not a layout-2 case folder."""
+
+
 @dataclass(frozen=True)
 class Case:
     """A case directory: cases/<case-id>/ with a fixed layout."""
@@ -43,44 +50,69 @@ class Case:
     @classmethod
     def open(cls, root: Path, case_id: str) -> "Case":
         """Create the case layout if missing; idempotent. Raises ValueError for an unsafe case id."""
-        case = cls(cls.validate_id(root, case_id))
-        for d in (case.dir, case.work_dir, case.state_dir, case.agents_dir, case.report_dir):
+        return cls.at(cls.validate_id(root, case_id))
+
+    @classmethod
+    def at(cls, path: Path) -> "Case":
+        """Open or create a layout-2 case at an absolute folder. Raises LayoutError for another layout."""
+        case = cls(Path(path))
+        if case.meta_path.is_file():
+            try:
+                layout = json.loads(case.meta_path.read_text(encoding="utf-8")).get("layout")
+            except (OSError, ValueError, AttributeError):
+                layout = None
+            if layout != LAYOUT:
+                raise LayoutError(f"{case.dir} is not a layout-{LAYOUT} case folder (case.json layout={layout!r})")
+        for old in ("manifest.json", "case.duckdb"):
+            if (case.dir / old).exists():
+                raise LayoutError(f"{case.dir} is a layout-1 case folder ({old} at its top level)")
+        for d in (case.dir, case.brief_dir, case.evidence_dir, case.extracted_dir, case.parsed_dir,
+                  case.detections_dir, case.timeline_dir, case.analysis_dir, case.agents_dir,
+                  case.reports_dir, case.interim_dir, case.report_dir, case.logs_dir,
+                  case.system_dir, case.state_dir, case.work_dir):
             d.mkdir(parents=True, exist_ok=True)
         return case
 
-    @property
-    def work_dir(self) -> Path:
-        return self.dir / "work"
+    def _sub(self, *parts: str) -> Path:
+        return self.dir.joinpath(*parts)
 
-    @property
-    def state_dir(self) -> Path:
-        return self.dir / "state"
+    brief_dir = property(lambda self: self._sub("00_brief"))
+    brief_path = property(lambda self: self._sub("00_brief", "brief.md"))
+    evidence_dir = property(lambda self: self._sub("01_evidence"))
+    register_path = property(lambda self: self._sub("01_evidence", "evidence_register.csv"))
+    custody_path = property(lambda self: self._sub("01_evidence", "custody.log"))
+    extracted_dir = property(lambda self: self._sub("02_extracted"))
+    parsed_dir = property(lambda self: self._sub("03_parsed"))
+    detections_dir = property(lambda self: self._sub("04_detections"))
+    timeline_dir = property(lambda self: self._sub("05_timeline"))
+    analysis_dir = property(lambda self: self._sub("06_analysis"))
+    agents_dir = property(lambda self: self._sub("06_analysis", "agents"))
+    reports_dir = property(lambda self: self._sub("07_reports"))
+    interim_dir = property(lambda self: self._sub("07_reports", "interim"))
+    report_dir = property(lambda self: self._sub("07_reports", "final"))
+    logs_dir = property(lambda self: self._sub("logs"))
+    activity_path = property(lambda self: self._sub("logs", "activity.jsonl"))
+    system_dir = property(lambda self: self._sub("_system"))
+    db_path = property(lambda self: self._sub("_system", "case.duckdb"))
+    manifest_path = property(lambda self: self._sub("_system", "manifest.json"))
+    state_dir = property(lambda self: self._sub("_system", "state"))
+    work_dir = property(lambda self: self._sub("_system", "work"))
+    readme_path = property(lambda self: self._sub("CASE_README.md"))
+    meta_path = property(lambda self: self._sub("case.json"))
 
-    @property
-    def agents_dir(self) -> Path:
-        return self.dir / "agents"
+    def meta(self) -> dict:
+        if not self.meta_path.is_file():
+            return {}
+        return json.loads(self.meta_path.read_text(encoding="utf-8"))
 
-    @property
-    def report_dir(self) -> Path:
-        return self.dir / "report"
-
-    @property
-    def db_path(self) -> Path:
-        return self.dir / "case.duckdb"
-
-    @property
-    def manifest_path(self) -> Path:
-        return self.dir / "manifest.json"
-
-    @property
-    def brief_path(self) -> Path:
-        return self.dir / "brief.md"
-
-    @property
-    def custody_path(self) -> Path:
-        return self.dir / "custody.log"
+    def write_meta(self, meta: dict) -> None:
+        """Write case.json atomically: temp file in the same dir, then os.replace."""
+        tmp = self.meta_path.with_name(self.meta_path.name + ".tmp")
+        tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.meta_path)
 
     def set_brief(self, text: str) -> None:
+        self.brief_dir.mkdir(parents=True, exist_ok=True)
         self.brief_path.write_text(text, encoding="utf-8")
 
     def brief(self) -> str:

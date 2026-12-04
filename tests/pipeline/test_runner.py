@@ -108,8 +108,9 @@ def test_item_without_playbook_has_no_steps(env):
 
 def test_default_playbook_loads():
     pb = load_playbook("windows_disk")
-    assert [s.id for s in pb.steps] == ["hash", "dissect_evtx_extract", "dissect_windows", "hayabusa"]
-    assert pb.steps[3].needs == ["dissect_evtx_extract"]
+    assert [s.id for s in pb.steps] == ["hash", "dissect_evtx_extract", "extract_triage", "dissect_windows",
+                                       "hayabusa"]
+    assert pb.steps[4].needs == ["dissect_evtx_extract"]
     assert pb.steps[0].timeout_s is None  # hashing a huge image is never killed
     assert pb.steps[1].timeout_s == runner.USE_SETTINGS
     import dfir.parsers  # noqa: F401
@@ -229,7 +230,7 @@ from dfir.activity import ActivityLog  # noqa: E402
 
 def load_activity(case_dir):
     out = []
-    for ln in (case_dir / "activity.jsonl").read_text(encoding="utf-8").splitlines():
+    for ln in (case_dir / "logs" / "activity.jsonl").read_text(encoding="utf-8").splitlines():
         try:
             out.append(json.loads(ln))
         except ValueError:
@@ -327,7 +328,7 @@ def test_no_activity_keeps_custody_unchanged(env):
     case, manifest, settings, con, pbdir, _ = env
     _write_pb(pbdir, "t", [("ok", "logging_parser", [])])
     run_pipeline(case, manifest, settings, con)
-    assert not (case.dir / "activity.jsonl").exists()
+    assert not (case.dir / "logs" / "activity.jsonl").exists()
     assert all("activity_seq" not in l for l in _custody(case))
 
 
@@ -416,3 +417,78 @@ def test_hash_outputs_converts_undeclared_entries(tmp_path):
     runner._hash_outputs(out)
     assert [type(o) for o in out.outputs] == [OutputFile, OutputFile, dict]
     assert out.outputs[0].format == "unknown" and out.outputs[0].sha256 == hashlib.sha256(b"x").hexdigest()
+
+
+def test_extract_dir_set_from_label(env):
+    case, manifest, settings, con, pbdir, _ = env
+    manifest.items[0].label = "E001_HOST1"
+    _write_pb(pbdir, "t", [("c", "ctx_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    art = case.load_state("artifacts")["E001"]["c"]
+    assert art["extract_dir"] == str(case.extracted_dir / "E001_HOST1")
+    manifest.items[0].label = None  # old manifests: fall back to the evidence id
+    case.save_state("steps", {})
+    run_pipeline(case, manifest, settings, con)
+    assert case.load_state("artifacts")["E001"]["c"]["extract_dir"] == str(case.extracted_dir / "E001")
+
+
+def test_extraction_steps_merge_index_and_load_artifacts(env):
+    import csv
+    case, manifest, settings, con, pbdir, _ = env
+    manifest.items[0].label = "E001_HOST1"
+    _write_pb(pbdir, "t", [("ex_a", "index_parser", []), ("ex_b", "index_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    idx = case.extracted_dir / "E001_HOST1" / "_index.csv"
+    rows = list(csv.DictReader(idx.open(encoding="utf-8")))
+    assert sorted((r["step"], r["path_in_image"]) for r in rows) == [("ex_a", "C:/ex_a.bin"),
+                                                                    ("ex_b", "C:/ex_b.bin")]
+    assert con.execute("select count(*) from artifacts where evidence_id='E001'").fetchone()[0] == 2
+    # rerun one step: no duplicates anywhere
+    case.save_state("steps", {"E001": {"ex_b": {"status": "done", "notes": []}}})
+    run_pipeline(case, manifest, settings, con)
+    assert len(list(csv.DictReader(idx.open(encoding="utf-8")))) == 2
+    assert con.execute("select count(*) from artifacts where evidence_id='E001'").fetchone()[0] == 2
+
+
+def test_forget_evidence_removes_read_only_extracted_tree(env):
+    import os
+    import stat
+    case = env[0]
+    d = case.extracted_dir / "E001_HOST1" / "C" / "Windows"
+    d.mkdir(parents=True)
+    f = d / "SYSTEM"
+    f.write_bytes(b"x")
+    os.chmod(f, stat.S_IREAD)
+    keep = case.extracted_dir / "E002_OTHER"
+    keep.mkdir()
+    runner.forget_evidence(case, "E001", "E001_HOST1")
+    assert not (case.extracted_dir / "E001_HOST1").exists() and keep.is_dir()
+
+
+def test_forget_evidence_clears_parsed_and_detections_and_renames_locked(env, monkeypatch):
+    case, *_ = env
+    for base in (case.extracted_dir, case.parsed_dir, case.detections_dir):
+        (base / "E001_HOST1").mkdir(parents=True)
+        (base / "E001_HOST1" / "f.csv").write_text("x", encoding="utf-8")
+    assert runner.forget_evidence(case, "E001", "E001_HOST1") == []
+    for base in (case.extracted_dir, case.parsed_dir, case.detections_dir):
+        assert not (base / "E001_HOST1").exists()
+    # a tree that cannot be deleted is renamed aside, with a note, and nothing raises
+    (case.extracted_dir / "E001_HOST1").mkdir(parents=True)
+    monkeypatch.setattr(runner, "_rmtree_force", lambda p: (_ for _ in ()).throw(PermissionError("locked")))
+    notes = runner.forget_evidence(case, "E001", "E001_HOST1")
+    assert len(notes) == 1 and "renamed to E001_HOST1.stale-" in notes[0]
+    assert not (case.extracted_dir / "E001_HOST1").exists()
+    assert any(p.name.startswith("E001_HOST1.stale-") for p in case.extracted_dir.iterdir())
+
+
+def test_extracted_index_declared_point_in_time(env):
+    from dfir.activity import ActivityLog
+    case, manifest, settings, con, pbdir, _ = env
+    manifest.items[0].label = "E001_HOST1"
+    _write_pb(pbdir, "t", [("ex_a", "index_parser", []), ("ex_b", "index_parser", [])])
+    act = ActivityLog(case.dir, "r1")
+    run_pipeline(case, manifest, settings, con, activity=act)
+    recs = [json.loads(l) for l in case.activity_path.read_text(encoding="utf-8").splitlines()]
+    idx = [o for r in recs if r.get("action") == "extracted_index" for o in r["outputs"]]
+    assert len(idx) == 2 and all(o.get("point_in_time") for o in idx)

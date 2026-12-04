@@ -17,4 +17,5 @@ class HashStep:
             artifacts={"sha256": sha256, "md5": md5},
             tool="dfir-hash",
             tool_version="1",
+            command=["dfir-hash", "sha256+md5", str(item.path), *(str(s) for s in item.segments)],
         )

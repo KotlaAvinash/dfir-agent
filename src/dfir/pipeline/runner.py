@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 import multiprocessing as mp
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from dfir.case import Case
 from dfir.custody import Custody
 from dfir.intake.manifest import EvidenceItem, Manifest
 from dfir.pipeline.base import StepContext, StepOutput, get_parser
-from dfir.pipeline.playbooks import Playbook, load_playbook
+from dfir.pipeline.playbooks import USE_SETTINGS, Playbook, load_playbook
 from dfir.settings import Settings
 from dfir.store.loader import delete_rows, load_rows
 
@@ -49,6 +50,10 @@ def _child(conn, parser_name: str, module: str, item: EvidenceItem, ctx: StepCon
         conn.send(("err", f"{type(e).__name__}: {e}"))
     finally:
         conn.close()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _stop(proc) -> None:
@@ -110,7 +115,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
             arts[key] = artifacts
         persist(key, rec, artifacts if status in _OK else None)
 
-    def complete(key, item, st, out: StepOutput) -> None:
+    def complete(key, item, st, out: StepOutput, started: str = "") -> None:
         status, notes = out.status, list(out.notes)
         if status in _OK:
             try:
@@ -123,20 +128,37 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
             except Exception as e:  # noqa: BLE001
                 status = "failed"
                 notes.append(f"row load failed: {type(e).__name__}: {e}")
+        finished = _now()
         if status in _OK and st.parser == "hash":
             item.sha256 = out.artifacts.get("sha256", item.sha256)
             item.md5 = out.artifacts.get("md5", item.md5)
             manifest.save(case.manifest_path)
+            custody.record(
+                "hash", tool=out.tool, tool_version=out.tool_version,
+                args=[item.path.name, *(s.name for s in item.segments)],
+                input_sha256=item.sha256 or "",
+                outputs=[f"sha256:{item.sha256}", f"md5:{item.md5}"],
+                evidence_id=item.evidence_id, command=list(out.command),
+                started_utc=started, finished_utc=finished, sha256=item.sha256, md5=item.md5)
         custody.record(
             "parse", tool=out.tool, tool_version=out.tool_version,
             args=[st.id, st.parser], input_sha256=item.sha256 or "",
             outputs=[str(out.rows_file)] if out.rows_file else [],
+            evidence_id=item.evidence_id, step=st.id, status=status, command=list(out.command),
+            started_utc=started, finished_utc=finished,
         )
         finish(key, status, notes, out.artifacts)
 
-    def fail_unrun(key, item, st, note: str) -> None:
-        custody.record("parse", args=[st.id, st.parser], input_sha256=item.sha256 or "")
+    def fail_unrun(key, item, st, note: str, started: str = "") -> None:
+        custody.record("parse", tool=st.parser, args=[st.id, st.parser],
+                       input_sha256=item.sha256 or "", evidence_id=item.evidence_id, step=st.id,
+                       status="failed", command=[], started_utc=started or _now(),
+                       finished_utc=_now(), error=note)
         finish(key, "failed", [note])
+
+    def step_timeout(st):
+        """Per-step ``timeout_s`` from the playbook (None = no limit), else the global setting."""
+        return settings.step_timeout_s if st.timeout_s == USE_SETTINGS else st.timeout_s
 
     mpctx = mp.get_context("spawn")
     workers = max(1, settings.workers)
@@ -182,7 +204,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
                 except Exception as e:  # noqa: BLE001
                     fail_unrun(key, item, st, f"could not start worker: {type(e).__name__}: {e}")
                     continue
-                running.append([key, item, st, proc, parent_conn, time.monotonic(), None])
+                running.append([key, item, st, proc, parent_conn, time.monotonic(), None, _now()])
             if not running:
                 if not ready:
                     for key in list(todo):  # unsatisfiable (cycle)
@@ -191,7 +213,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
                 continue
             time.sleep(_POLL_S)
             for r in list(running):
-                key, item, st, proc, conn, spawned, run_started = r
+                key, item, st, proc, conn, spawned, run_started, started_utc = r
                 msg = None
                 eof = False
 
@@ -214,7 +236,8 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
                         proc.join(5)
                         running.remove(r)
                         conn.close()
-                        fail_unrun(key, item, st, f"worker crashed (exitcode {proc.exitcode})")
+                        fail_unrun(key, item, st, f"worker crashed (exitcode {proc.exitcode})",
+                                   started_utc)
                         continue
                 if msg is not None:
                     running.remove(r)
@@ -223,20 +246,21 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
                     if proc.is_alive():
                         _stop(proc)
                     if msg[0] == "ok":
-                        complete(key, item, st, msg[1])
+                        complete(key, item, st, msg[1], started_utc)
                     else:
-                        fail_unrun(key, item, st, msg[1])
-                elif r[6] is not None and time.monotonic() - r[6] > settings.step_timeout_s:
+                        fail_unrun(key, item, st, msg[1], started_utc)
+                elif (r[6] is not None and (limit := step_timeout(st)) is not None
+                      and time.monotonic() - r[6] > limit):
                     running.remove(r)
                     _stop(proc)
                     conn.close()
-                    fail_unrun(key, item, st, f"timeout after {settings.step_timeout_s}s")
+                    fail_unrun(key, item, st, f"timeout after {limit}s", started_utc)
                 elif r[6] is None and time.monotonic() - spawned > _STARTUP_GUARD_S:
                     running.remove(r)
                     _stop(proc)
                     conn.close()
                     fail_unrun(key, item, st,
-                               f"worker failed to start within {_STARTUP_GUARD_S}s")
+                               f"worker failed to start within {_STARTUP_GUARD_S}s", started_utc)
     finally:
         for r in running:  # abnormal exit: never leave children behind
             _stop(r[3])

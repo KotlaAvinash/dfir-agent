@@ -109,7 +109,9 @@ class Hayabusa:
     name = "hayabusa"
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
-        evtx_dir_s = (ctx.dep_artifacts.get("dissect_windows") or {}).get("evtx_dir")
+        # evtx_dir comes from the dissect_evtx_extract dependency (any dep providing one)
+        evtx_dir_s = next((a.get("evtx_dir") for a in ctx.dep_artifacts.values()
+                           if isinstance(a, dict) and a.get("evtx_dir")), None)
         evtx_dir = Path(evtx_dir_s).resolve() if evtx_dir_s else None
         has_evtx = False
         if evtx_dir is not None and evtx_dir.is_dir():
@@ -130,20 +132,21 @@ class Hayabusa:
         out_csv.unlink(missing_ok=True)
         timeout = max(_MIN_TIMEOUT_S, int(ctx.settings.step_timeout_s) - 60)
         argv = build_argv(exe, evtx_dir, out_csv)  # relative ./rules resolves against cwd
+        cmd = {"command": list(argv)}
         try:
             with log.open("w", encoding="utf-8", errors="replace") as lf:
                 proc = subprocess.run(argv, timeout=timeout, stdout=lf, stderr=lf,
                                       stdin=subprocess.DEVNULL, cwd=str(exe.parent))
         except subprocess.TimeoutExpired:
             return StepOutput("failed", notes=[f"hayabusa timed out after {timeout}s"],
-                              tool="hayabusa", tool_version=version)
+                              tool="hayabusa", tool_version=version, **cmd)
         except OSError as e:
             return StepOutput("failed", notes=[f"hayabusa could not start: {e}"],
-                              tool="hayabusa", tool_version=version)
+                              tool="hayabusa", tool_version=version, **cmd)
 
         have_csv = out_csv.is_file() and out_csv.stat().st_size > 0
         if proc.returncode != 0 and not have_csv:
-            return StepOutput("failed", tool="hayabusa", tool_version=version,
+            return StepOutput("failed", tool="hayabusa", tool_version=version, **cmd,
                               notes=[f"hayabusa exited {proc.returncode}: {_log_tail(log)}"])
 
         rows_file = work / "rows.jsonl"
@@ -156,7 +159,7 @@ class Hayabusa:
                         out.write(json.dumps(row, ensure_ascii=True) + "\n")
                         n += 1
         except (OSError, csv.Error, UnicodeDecodeError) as e:
-            return StepOutput("failed", tool="hayabusa", tool_version=version,
+            return StepOutput("failed", tool="hayabusa", tool_version=version, **cmd,
                               notes=[f"could not read hayabusa CSV: {e}"])
         status = "done"
         if proc.returncode != 0:
@@ -165,4 +168,4 @@ class Hayabusa:
         if n == 0:
             notes.append("no detections")
         return StepOutput(status, rows_file, {"csv": str(out_csv), "log": str(log)}, notes,
-                          tool="hayabusa", tool_version=version)
+                          tool="hayabusa", tool_version=version, **cmd)

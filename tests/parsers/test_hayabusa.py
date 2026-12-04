@@ -58,7 +58,7 @@ def test_argv_flags(tmp_path):
 
 def _ctx(tmp_path, evtx_dir, timeout=7200, exe=None):
     st = Settings(workers=1, tools={"hayabusa": exe or REAL_EXE}, step_timeout_s=timeout)
-    deps = {} if evtx_dir is None else {"dissect_windows": {"evtx_dir": str(evtx_dir), "host": "H"}}
+    deps = {} if evtx_dir is None else {"dissect_evtx_extract": {"evtx_dir": str(evtx_dir), "host": "H"}}
     ctx = StepContext(case_dir=tmp_path, work_dir=tmp_path / "work", settings=st, dep_artifacts=deps)
     return EvidenceItem(evidence_id="E001", path=tmp_path / "x.E01"), ctx
 
@@ -121,6 +121,7 @@ def test_exit_zero_with_csv_is_done(tmp_path, evtx, monkeypatch):
     assert kw["timeout"] == 7140 and kw["stdin"] == subprocess.DEVNULL
     assert Path(kw["cwd"]) == REAL_EXE.parent
     assert (ctx.work_dir / "hayabusa.log").exists()
+    assert out.command == run_call[0]  # I4: the real argv goes to custody
 
 
 def test_timeout_has_floor_of_60(tmp_path, evtx, monkeypatch):

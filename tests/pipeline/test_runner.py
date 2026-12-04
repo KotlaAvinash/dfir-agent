@@ -108,10 +108,13 @@ def test_item_without_playbook_has_no_steps(env):
 
 def test_default_playbook_loads():
     pb = load_playbook("windows_disk")
-    assert [s.id for s in pb.steps] == ["hash", "dissect_windows", "hayabusa"]
-    assert pb.steps[2].needs == ["dissect_windows"]
+    assert [s.id for s in pb.steps] == ["hash", "dissect_evtx_extract", "dissect_windows", "hayabusa"]
+    assert pb.steps[3].needs == ["dissect_evtx_extract"]
+    assert pb.steps[0].timeout_s is None  # hashing a huge image is never killed
+    assert pb.steps[1].timeout_s == runner.USE_SETTINGS
     import dfir.parsers  # noqa: F401
     assert get_parser("hash").name == "hash"
+    assert get_parser("dissect_evtx_extract").name == "dissect_evtx_extract"
 
 
 def _add_item(manifest, tmp_path, eid="E002"):
@@ -165,3 +168,55 @@ def test_two_items_same_playbook(env, tmp_path):
     assert len(recs) == 4 and all(r.status == "done" for r in recs)
     assert con.execute("select count(distinct evidence_id) from events").fetchone()[0] == 2
     assert _count(con) == 6
+
+
+def _custody(case):
+    return [json.loads(l) for l in case.custody_path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_custody_parse_records_are_complete(env):
+    # Regression (I4): parse records lacked evidence id, command line and timestamps,
+    # and the disk image hash never reached custody.
+    case, manifest, settings, con, pbdir, ev = env
+    _write_pb(pbdir, "t", [("hash", "hash", []), ("ok", "ok_parser", []), ("x", "nope_parser", []),
+                           ("boom", "boom_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    recs = _custody(case)
+    parse = {r["args"][0]: r for r in recs if r["action"] == "parse"}
+    ok = parse["ok"]
+    assert ok["evidence_id"] == "E001" and ok["tool"] == "fake" and ok["tool_version"] == "1.0"
+    assert ok["command"] == ["fake-tool", "--in", str(ev)]
+    assert ok["started_utc"].endswith("Z") and ok["finished_utc"] >= ok["started_utc"]
+    assert parse["x"]["tool"] == "nope_parser" and parse["x"]["evidence_id"] == "E001"
+    assert parse["boom"]["tool"] == "boom_parser" and parse["boom"]["started_utc"]
+    assert "boom" in parse["boom"]["error"]
+    sha = hashlib.sha256(ev.read_bytes()).hexdigest()
+    h = [r for r in recs if r["action"] == "hash"]
+    assert len(h) == 1 and h[0]["sha256"] == sha and h[0]["input_sha256"] == sha
+    assert h[0]["md5"] == hashlib.md5(ev.read_bytes()).hexdigest() and h[0]["evidence_id"] == "E001"
+    assert h[0]["command"] and h[0]["outputs"] == [f"sha256:{sha}", f"md5:{h[0]['md5']}"]
+
+
+def _write_raw_pb(d, name, body):
+    (d / f"{name}.yaml").write_text(f"name: {name}\nsteps:\n{body}", encoding="utf-8")
+
+
+def test_step_timeout_override_and_null(env):
+    # I5: per-step timeout_s (null = none) overrides settings.step_timeout_s.
+    case, manifest, settings, con, pbdir, _ = env
+    settings.step_timeout_s = 1
+    _write_raw_pb(pbdir, "t", "  - {id: nolimit, parser: sleep2_parser, timeout_s: null}\n"
+                              "  - {id: longer, parser: sleep2_parser, timeout_s: 30}\n"
+                              "  - {id: dflt, parser: sleep_parser}\n")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["nolimit"].status == "done" and recs["longer"].status == "done"
+    assert recs["dflt"].status == "failed" and recs["dflt"].notes == ["timeout after 1s"]
+
+
+def test_playbook_timeout_validation(tmp_path):
+    _write_raw_pb(tmp_path, "b", "  - {id: a, parser: hash, timeout_s: -5}\n")
+    with pytest.raises(ValueError, match="timeout_s"):
+        load_playbook("b", dirs=[tmp_path])
+    _write_raw_pb(tmp_path, "c", "  - {id: a, parser: hash, timeout_s: null}\n  - {id: b, parser: hash}\n")
+    pb = load_playbook("c", dirs=[tmp_path])
+    assert pb.steps[0].timeout_s is None and pb.steps[1].timeout_s == runner.USE_SETTINGS

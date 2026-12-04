@@ -4,11 +4,16 @@ steps:
     parser: hash
     needs: []
     tier: fast
+    timeout_s: null   # hashing a multi-TB image may take hours; never kill it
+  - id: dissect_evtx_extract
+    parser: dissect_evtx_extract
+    needs: []
+    tier: fast
   - id: dissect_windows
     parser: dissect_windows
     needs: []
     tier: fast
   - id: hayabusa
     parser: hayabusa
-    needs: [dissect_windows]
+    needs: [dissect_evtx_extract]
     tier: fast

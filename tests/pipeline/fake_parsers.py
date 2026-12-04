@@ -18,7 +18,8 @@ class OkParser:
             for i in range(3):
                 f.write(json.dumps({"kind": "event", "ts_utc": f"2024-01-01T00:00:0{i}Z",
                                     "artifact": "test", "message": f"m{i}"}) + "\n")
-        return StepOutput("done", rows, {"n": 3}, ["ok"], tool="fake", tool_version="1.0")
+        return StepOutput("done", rows, {"n": 3}, ["ok"], tool="fake", tool_version="1.0",
+                          command=["fake-tool", "--in", str(item.path)])
 
 
 @register

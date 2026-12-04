@@ -7,7 +7,7 @@ import pytest
 
 from dfir.intake.manifest import EvidenceItem
 from dfir.parsers import dissect_windows as dw
-from dfir.parsers.dissect_windows import DissectWindows, record_to_row
+from dfir.parsers.dissect_windows import DissectEvtxExtract, DissectWindows, record_to_row
 from dfir.pipeline.base import StepContext
 from dfir.settings import Settings
 
@@ -180,11 +180,30 @@ def test_run_partial_with_skips_and_midstream_errors(tmp_path, monkeypatch):
     assert lines[0]["host"] == "FAKEHOST"
     assert any(n.startswith("plugin evtx skipped:") for n in out.notes)
     assert any(n.startswith("plugin runkeys stopped after 1 records:") for n in out.notes)
+    assert out.artifacts == {"host": "FAKEHOST"}  # I5: EVTX extraction is its own step now
+    assert not (ctx.work_dir / "evtx").exists()
+    assert out.tool == "dissect.target" and out.tool_version
+    assert out.command == ["dissect.target", "Target.open", str(item.path),
+                           "plugins=prefetch,evtx,runkeys"]
+
+
+def test_evtx_extract_step(tmp_path, monkeypatch):
+    item, ctx = _setup(tmp_path, {}, monkeypatch)
+    out = DissectEvtxExtract().run(item, ctx)
+    assert out.status == "done" and out.rows_file is None
     evtx_dir = Path(out.artifacts["evtx_dir"])
-    assert out.artifacts["host"] == "FAKEHOST"
+    assert out.artifacts["host"] == "FAKEHOST" and out.artifacts["count"] == 1
     assert (evtx_dir / "Security.evtx").read_bytes() == b"EVTXDATA"
     assert not (evtx_dir / "note.txt").exists()
-    assert out.tool == "dissect.target" and out.tool_version
+    assert out.tool == "dissect.target" and out.command[:3] == ["dissect.target", "Target.open", str(item.path)]
+
+
+def test_evtx_extract_independent_of_plugins(tmp_path, monkeypatch):
+    # I5: a crashing artifact plugin can no longer cost Hayabusa its EVTX input.
+    def crash():
+        raise SystemError("plugin blew up")
+    item, ctx = _setup(tmp_path, {"prefetch": crash}, monkeypatch)
+    assert DissectEvtxExtract().run(item, ctx).status == "done"
 
 
 def test_run_done_when_all_ok_and_failed_when_no_rows(tmp_path, monkeypatch):
@@ -200,8 +219,10 @@ def test_run_non_windows_and_no_logs_dir(tmp_path, monkeypatch):
     out = DissectWindows().run(item, ctx)
     assert out.status == "failed"
     assert out.notes == ["OS detected: linux; M1 supports windows only"]
+    assert DissectEvtxExtract().run(item, ctx).notes == ["OS detected: linux; M1 supports windows only"]
     item, ctx = _setup(tmp_path / "c", {"prefetch": _gen_ok}, monkeypatch, logs=False)
-    out = DissectWindows().run(item, ctx)
+    out = DissectEvtxExtract().run(item, ctx)
+    assert out.status == "failed"
     assert Path(out.artifacts["evtx_dir"]).is_dir()
     assert list(Path(out.artifacts["evtx_dir"]).iterdir()) == []
     assert any("evtx" in n.lower() for n in out.notes)
@@ -223,7 +244,7 @@ def test_evtx_hostile_and_colliding_names(tmp_path, monkeypatch):
 
     monkeypatch.setattr(_FakeTarget, "open", classmethod(
         lambda cls, path: (lambda t: (setattr(t, "fs", FS2()), t)[1])(cls())))
-    out = DissectWindows().run(item, ctx)
+    out = DissectEvtxExtract().run(item, ctx)
     d = Path(out.artifacts["evtx_dir"])
     names = sorted(p.name for p in d.iterdir())
     assert names == ["APP_1.evtx", "App.evtx", "x.evtx", "y.evtx"]
@@ -242,4 +263,6 @@ def test_real_image(tmp_path):
     out = DissectWindows().run(EvidenceItem(evidence_id="E001", path=Path(img)), ctx)
     assert out.status in {"done", "partial"}
     assert out.rows_file and out.rows_file.stat().st_size > 0
-    assert list(Path(out.artifacts["evtx_dir"]).glob("*.evtx"))
+    ex = DissectEvtxExtract().run(EvidenceItem(evidence_id="E001", path=Path(img)),
+                                  StepContext(case_dir=tmp_path, work_dir=tmp_path / "x", settings=st))
+    assert list(Path(ex.artifacts["evtx_dir"]).glob("*.evtx"))

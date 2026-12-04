@@ -1,4 +1,5 @@
-"""Windows evidence via dissect.target: plugin records -> event rows, plus EVTX extraction."""
+"""Windows evidence via dissect.target: plugin records -> event rows (dissect_windows) and
+EVTX extraction for Hayabusa (dissect_evtx_extract, a separate early step)."""
 from __future__ import annotations
 
 import importlib.metadata
@@ -155,6 +156,77 @@ def _extract_evtx(target, dest: Path, notes: list[str]) -> int:
     return n
 
 
+def _version() -> str:
+    try:
+        return importlib.metadata.version("dissect.target")
+    except Exception:
+        return ""
+
+
+def _close_all(holder: list) -> None:
+    for t in holder:
+        # dissect's Target.__getattr__ resolves unknown names as plugin
+        # functions and raises PluginNotFoundError (not AttributeError),
+        # so the lookup itself must be guarded, not only the call.
+        try:
+            close = getattr(t, "close", None)
+            if callable(close):
+                close()
+        except Exception:
+            pass
+
+
+def _open_windows(item: EvidenceItem, holder: list, command: list[str]):
+    """Open the image as a dissect Target; return (target, host, None) or (None, None, failure)."""
+    tool, version = "dissect.target", _version()
+    try:
+        target = Target.open(item.path)
+    except Exception as e:
+        return None, None, StepOutput("failed", notes=[f"could not open image: {e}"],
+                                      tool=tool, tool_version=version, command=command)
+    holder.append(target)
+    os_name = str(getattr(target, "os", "") or "")
+    if os_name != "windows":
+        return None, None, StepOutput(
+            "failed", notes=[f"OS detected: {os_name}; M1 supports windows only"],
+            tool=tool, tool_version=version, command=command)
+    try:
+        host = str(target.hostname or "") or item.evidence_id
+    except Exception:
+        host = item.evidence_id
+    return target, host, None
+
+
+@register
+class DissectEvtxExtract:
+    """Copy the Windows event logs out of the image (runs early and on its own, so a
+    slow or crashing artifact plugin cannot cost Hayabusa its input)."""
+
+    name = "dissect_evtx_extract"
+
+    def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
+        holder: list = []
+        command = ["dissect.target", "Target.open", str(item.path),
+                   "copy", "windows/system32/winevt/logs/*.evtx"]
+        try:
+            target, host, failure = _open_windows(item, holder, command)
+            if failure is not None:
+                return failure
+            notes: list[str] = []
+            evtx_dir = ctx.work_dir / "evtx"
+            try:
+                n = _extract_evtx(target, evtx_dir, notes)
+            except Exception as e:
+                evtx_dir.mkdir(parents=True, exist_ok=True)
+                n = 0
+                notes.append(f"evtx extraction failed: {e}")
+            return StepOutput("done" if n else "failed", None,
+                              {"evtx_dir": str(evtx_dir), "host": host, "count": n}, notes,
+                              tool="dissect.target", tool_version=_version(), command=command)
+        finally:
+            _close_all(holder)
+
+
 @register
 class DissectWindows:
     name = "dissect_windows"
@@ -164,37 +236,16 @@ class DissectWindows:
         try:
             return self._run(item, ctx, holder)
         finally:
-            for t in holder:
-                # dissect's Target.__getattr__ resolves unknown names as plugin
-                # functions and raises PluginNotFoundError (not AttributeError),
-                # so the lookup itself must be guarded, not only the call.
-                try:
-                    close = getattr(t, "close", None)
-                    if callable(close):
-                        close()
-                except Exception:
-                    pass
+            _close_all(holder)
 
     def _run(self, item: EvidenceItem, ctx: StepContext, holder: list) -> StepOutput:
-        try:
-            version = importlib.metadata.version("dissect.target")
-        except Exception:
-            version = ""
+        version = _version()
         tool = "dissect.target"
-        try:
-            target = Target.open(item.path)
-        except Exception as e:
-            return StepOutput("failed", notes=[f"could not open image: {e}"],
-                              tool=tool, tool_version=version)
-        holder.append(target)
-        os_name = str(getattr(target, "os", "") or "")
-        if os_name != "windows":
-            return StepOutput("failed", notes=[f"OS detected: {os_name}; M1 supports windows only"],
-                              tool=tool, tool_version=version)
-        try:
-            host = str(target.hostname or "") or item.evidence_id
-        except Exception:
-            host = item.evidence_id
+        command = ["dissect.target", "Target.open", str(item.path),
+                   "plugins=" + ",".join(ctx.settings.dissect_plugins_fast)]
+        target, host, failure = _open_windows(item, holder, command)
+        if failure is not None:
+            return failure
 
         ctx.work_dir.mkdir(parents=True, exist_ok=True)
         rows_file = ctx.work_dir / "rows.jsonl"
@@ -223,16 +274,9 @@ class DissectWindows:
                         notes.append(f"plugin {plugin} skipped: {e}")
                 total += n
 
-        evtx_dir = ctx.work_dir / "evtx"
-        try:
-            _extract_evtx(target, evtx_dir, notes)
-        except Exception as e:
-            evtx_dir.mkdir(parents=True, exist_ok=True)
-            notes.append(f"evtx extraction failed: {e}")
-
         if total == 0:
             status = "failed"
         else:
             status = "partial" if skipped else "done"
-        return StepOutput(status, rows_file, {"evtx_dir": str(evtx_dir), "host": host},
-                          notes, tool=tool, tool_version=version)
+        return StepOutput(status, rows_file, {"host": host}, notes,
+                          tool=tool, tool_version=version, command=command)

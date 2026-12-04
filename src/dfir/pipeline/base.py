@@ -25,6 +25,7 @@ class StepOutput:
     notes: list[str] = field(default_factory=list)
     tool: str = ""
     tool_version: str = ""
+    command: list[str] = field(default_factory=list)  # real command line / API call (custody)
 
 
 class Parser(Protocol):

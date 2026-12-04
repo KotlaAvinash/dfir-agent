@@ -5,6 +5,24 @@ loads everything into a per-case DuckDB, lets an LLM lead investigator query it 
 read-only toolbox, verifies every finding against the cited events, and writes a cited report.
 Evidence is only ever read.
 
+## Analyst console (in development)
+
+The console shows the run as five forensic phases — Identification, Preservation, Examination,
+Analysis, Reporting — each opening in its own tab, plus Evidence, Timeline, Findings, Agents and
+Custody views. Screens below are from the approved design prototype
+([docs/design/console-prototype.html](docs/design/console-prototype.html)); design:
+[docs/design/2026-12-04-analyst-console-design.md](docs/design/2026-12-04-analyst-console-design.md).
+
+![Live overview](docs/images/console-overview.png)
+
+| | |
+|---|---|
+| ![Examination: every tool run](docs/images/console-examination.png) | ![Tool run detail: command line and log](docs/images/console-examination-tool.png) |
+| ![Analysis: every agent and the live feed](docs/images/console-analysis.png) | ![Agent reasoning trail](docs/images/console-analysis-agent.png) |
+| ![Identification: evidence routing](docs/images/console-identification.png) | ![Preservation: hashes and custody](docs/images/console-preservation.png) |
+| ![Reporting](docs/images/console-reporting.png) | ![Finding with cited evidence](docs/images/console-finding.png) |
+| ![Merged timeline](docs/images/console-timeline.png) | ![Architecture](docs/images/architecture.png) |
+
 ## Current scope (milestone 1)
 
 - Windows disk images only (E01/EWF, raw/dd, VMDK, VHD/VHDX): hashing, Dissect artifact

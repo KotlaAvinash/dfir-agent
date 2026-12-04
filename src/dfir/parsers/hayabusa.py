@@ -86,6 +86,7 @@ def csv_to_rows(csv_path: Path, evidence_id: str) -> Iterator[dict]:
                     "message": f"{title} | {rec.get('Details') or ''}",
                     "extra": {k: v for k, v in rec.items() if k is not None},
                     "raw_ref": f"{evidence_id}:{channel}:{eid}#{rec.get('RecordID') or ''}",
+                    "source_file": rec.get("EvtxFile") or None,
                 },
             }
 

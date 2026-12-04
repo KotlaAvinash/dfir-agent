@@ -25,6 +25,24 @@ DEFAULT_TRIAGE_TARGETS = [
     "Windows/System32/wbem/Repository/*",
 ]
 
+DEFAULT_ARTIFACT_CATEGORIES = {
+    "evtx": "eventlogs", "hayabusa": "eventlogs",
+    "prefetch": "execution", "amcache": "execution", "shimcache": "execution", "bam": "execution",
+    "services": "persistence", "runkeys": "persistence", "tasks": "persistence",
+    "autoruns": "persistence",
+    "users": "accounts", "sam": "accounts",
+    "mft": "filesystem", "usnjrnl": "filesystem", "lnk": "filesystem", "jumplist": "filesystem",
+    "recyclebin": "filesystem",
+    "browser": "browser", "registry": "registry",
+}
+DEFAULT_CATEGORY_FAMILIES = {
+    "eventlogs": "eventlogs",
+    "execution": "execution_persistence", "persistence": "execution_persistence",
+    "registry": "execution_persistence", "accounts": "execution_persistence",
+    "filesystem": "filesystem", "browser": "browser", "edr": "edr", "proxy": "proxy",
+    "syslog": "linux_logs", "auth": "linux_logs", "web": "web", "cloud": "cloud", "other": "other",
+}
+
 
 @dataclass
 class Settings:
@@ -40,6 +58,10 @@ class Settings:
     triage_targets: list[str] = field(default_factory=lambda: list(DEFAULT_TRIAGE_TARGETS))
     extract_max_bytes: dict[str, int] = field(
         default_factory=lambda: {"$MFT": 4294967296, "*": 2147483648})
+    artifact_categories: dict[str, str] = field(
+        default_factory=lambda: dict(DEFAULT_ARTIFACT_CATEGORIES))
+    category_families: dict[str, str] = field(
+        default_factory=lambda: dict(DEFAULT_CATEGORY_FAMILIES))
 
 
 def load_settings(path: Path) -> Settings:

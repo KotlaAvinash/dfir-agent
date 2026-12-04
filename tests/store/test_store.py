@@ -173,3 +173,38 @@ def test_unicode_line_separators_kept_both_paths(tmp_path, monkeypatch):
         assert stats["skipped"] == 0
         got.append(sorted(r[0] for r in con.execute("select message from events").fetchall()))
     assert got[0] == got[1] == sorted(msgs)
+
+
+def test_category_family_source_file_set(tmp_path):
+    con = open_store(tmp_path / "c.duckdb")
+    rows = tmp_path / "rows.jsonl"
+    _write(rows, [
+        {"kind": "event", "artifact": "prefetch", "message": "a", "source_file": "C:/x.pf"},
+        {"kind": "event", "artifact": "browser.history", "message": "b"},
+        {"kind": "event", "artifact": "weird", "message": "c"},
+        {"kind": "detection", "rule_id": "r", "rule_name": "R", "severity": "low",
+         "event": {"artifact": "hayabusa", "message": "d", "source_file": "C:/Security.evtx"}},
+    ])
+    load_rows(con, rows, "E1", "t")
+    got = {r[0]: r[1:] for r in con.execute(
+        "select message, category, family, source_file from events").fetchall()}
+    assert got["a"] == ("execution", "execution_persistence", "C:/x.pf")
+    assert got["b"] == ("browser", "browser", None)
+    assert got["c"] == ("other", "other", None)
+    assert got["d"][:2] == ("eventlogs", "eventlogs") and got["d"][2] == "C:/Security.evtx"
+
+
+def test_open_store_adds_new_columns_to_old_db(tmp_path):
+    import duckdb
+    p = tmp_path / "old.duckdb"
+    c = duckdb.connect(str(p))
+    c.execute("CREATE SEQUENCE events_seq START 1")
+    c.execute("CREATE TABLE events(id BIGINT DEFAULT nextval('events_seq'), ts_utc TIMESTAMPTZ, "
+              "evidence_id VARCHAR, host VARCHAR, artifact VARCHAR, parser VARCHAR, event_type VARCHAR, "
+              "user VARCHAR, process VARCHAR, pid BIGINT, parent_process VARCHAR, src_ip VARCHAR, "
+              "dst_ip VARCHAR, object_path VARCHAR, action VARCHAR, message VARCHAR, extra JSON, "
+              "raw_ref VARCHAR, ts_source_tz VARCHAR)")
+    c.close()
+    con = open_store(p)
+    cols = {r[0] for r in con.execute("describe events").fetchall()}
+    assert {"category", "family", "source_file"} <= cols

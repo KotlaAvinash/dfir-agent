@@ -24,6 +24,7 @@ def test_prefetch_row():
     assert r["object_path"].endswith("evil.exe")
     assert "_classification" not in r["extra"] and "_version" not in r["extra"]
     assert r["extra"]["_source"].endswith(".pf")
+    assert r["source_file"] == r["extra"]["_source"]
 
 
 def test_evtx_row_tz_converted_and_fields():
@@ -32,6 +33,7 @@ def test_evtx_row_tz_converted_and_fields():
     assert r["user"] == "WS01\\bob" and r["pid"] == 4321
     assert r["process"] is None
     assert r["raw_ref"].endswith("Security.evtx#777")
+    assert r["source_file"].endswith("Security.evtx")
 
 
 def test_runkeys_and_users_rows():

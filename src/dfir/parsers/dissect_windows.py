@@ -102,6 +102,7 @@ def record_to_row(rec: dict, plugin: str, evidence_id: str, host: str) -> dict:
         "message": message,
         "extra": extra,
         "raw_ref": f"{evidence_id}:{plugin}:{src}#{ref}",
+        "source_file": str(src) if src else None,
     }
 
 

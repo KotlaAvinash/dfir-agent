@@ -247,7 +247,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 if out.rows_file and Path(out.rows_file).exists():
                     stats: dict = {}
                     rows_loaded = load_rows(con, Path(out.rows_file), item.evidence_id, st.parser,
-                                            stats)
+                                            stats, settings=settings)
                     if stats.get("skipped"):
                         notes.append(f"{stats['skipped']} malformed row(s) skipped")
             except Exception as e:  # noqa: BLE001

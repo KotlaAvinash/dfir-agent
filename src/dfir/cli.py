@@ -26,6 +26,8 @@ from dfir.case_folder import (check_case_folder, default_case_folder, default_ca
                               repo_root)
 from dfir.custody import Custody
 from dfir.deps import fix_missing
+from dfir.export.parsed import (export_detections, export_parsed, export_timeline,
+                                write_parsed_index)
 from dfir.doctor import run_doctor
 from dfir.intake.hashing import hash_files
 from dfir.intake.labels import assign_labels
@@ -95,7 +97,7 @@ def _write_case_json(the_case: Case, case: str, evidence, investigator: str | No
 
 
 _STAGE_PHASE = {"case": "system", "deps": "system", "intake": "identification",
-                "hash": "preservation", "pipeline": "examination", "lead": "analysis",
+                "hash": "preservation", "pipeline": "examination", "export": "examination", "lead": "analysis",
                 "verify": "reporting", "report": "reporting"}
 _ACTOR = "system:dfir"
 
@@ -440,7 +442,28 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
 
     begin("examination")
     records: list[StepRecord] = stage("pipeline", pipeline, default=None) or []
-    end("examination", "failed" if "pipeline" in failed_stages else "done",
+
+    def export() -> None:
+        """03_parsed / 04_detections / 05_timeline CSVs, written with the loader-type connection."""
+        def declare(name: str, files) -> None:  # per group, so a later failure leaves no undeclared file
+            if files:
+                activity.event("examination", "artifact_written", "system:export", name,
+                               outputs=files, message=f"{len(files)} {name} file(s)")
+                _say(f"[export] {name}: {len(files)} file(s)")
+
+        con = open_store(the_case.db_path)
+        try:
+            parsed = export_parsed(con, the_case, manifest, settings)
+            declare("parsed", parsed)
+            if parsed:
+                declare("parsed_index", [write_parsed_index(the_case, parsed)])
+            declare("detections", export_detections(con, the_case, manifest))
+            declare("timeline", export_timeline(con, the_case, manifest))
+        finally:
+            con.close()
+
+    stage("export", export)
+    end("examination", "failed" if failed_stages & {"pipeline", "export"} else "done",
         details={"steps": len(records)})
     end("preservation", "failed" if "hash" in failed_stages else "done")
 

@@ -11,12 +11,14 @@ from pathlib import Path
 
 import duckdb
 
+from dfir.export.parsed import categorise
+
 BULK_THRESHOLD = 10_000
 
 _EVENT_FIELDS = (
     "ts_utc", "ts_source_tz", "host", "artifact", "event_type", "user", "process",
     "pid", "parent_process", "src_ip", "dst_ip", "object_path", "action", "message",
-    "raw_ref",
+    "raw_ref", "source_file",
 )
 _TOP = ("kind", *_EVENT_FIELDS, "rule_id", "rule_name", "severity")
 _STAGE_COLS = ", ".join(f"{c} VARCHAR" for c in _TOP) + ", extra JSON, mitre VARCHAR[], event JSON"
@@ -105,11 +107,12 @@ def _insert_detections(con, evidence_id: str, parser: str) -> None:
 
 
 def load_rows(con: duckdb.DuckDBPyConnection, rows_file: Path, evidence_id: str,
-              parser: str, stats: dict | None = None) -> int:
+              parser: str, stats: dict | None = None, settings=None) -> int:
     """Insert events (and detections) from ``rows_file``; return events inserted.
 
     Malformed lines (bad JSON, non-objects, unknown/missing ``kind``) are skipped
-    and counted in ``stats["skipped"]`` if a dict is passed.
+    and counted in ``stats["skipped"]`` if a dict is passed.  ``category``/``family`` come from
+    ``categorise(artifact, settings)`` (default maps when ``settings`` is None).
     """
     rows_file = Path(rows_file)
     nlines = _count_lines(rows_file)
@@ -132,10 +135,15 @@ def load_rows(con: duckdb.DuckDBPyConnection, rows_file: Path, evidence_id: str,
             SELECT rn, nextval('events_seq') AS id FROM _num""")
         sel = ", ".join(f"{_pick(c)} AS {c}" for c in (*_EVENT_FIELDS, "extra"))
         con.execute(f"CREATE OR REPLACE TEMP TABLE _flat AS SELECT rn, kind, rule_id, rule_name, severity, mitre, {sel} FROM _num")
+        con.execute("CREATE OR REPLACE TEMP TABLE _cat(artifact VARCHAR, category VARCHAR, family VARCHAR)")
+        arts = [r[0] for r in con.execute("SELECT DISTINCT artifact FROM _flat").fetchall()]
+        if arts:
+            con.executemany("INSERT INTO _cat VALUES (?, ?, ?)",
+                            [(a, *categorise(a, settings)) for a in arts])
         con.execute(f"""
             INSERT INTO events(id, ts_utc, ts_source_tz, evidence_id, host, artifact, parser,
                 event_type, user, process, pid, parent_process, src_ip, dst_ip, object_path,
-                action, message, extra, raw_ref)
+                action, message, extra, raw_ref, category, family, source_file)
             SELECT i.id, try_cast(f.ts_utc AS TIMESTAMPTZ), f.ts_source_tz, ?, f.host, f.artifact, ?,
                 f.event_type, f.user, f.process, try_cast(f.pid AS BIGINT), f.parent_process,
                 f.src_ip, f.dst_ip, f.object_path, f.action, f.message,
@@ -143,11 +151,12 @@ def load_rows(con: duckdb.DuckDBPyConnection, rows_file: Path, evidence_id: str,
                      THEN json_merge_patch(coalesce(f.extra, '{{}}'::JSON),
                                            json_object('_ts_raw', f.ts_utc))
                      ELSE f.extra END,
-                f.raw_ref
-            FROM _flat f JOIN _ids i USING (rn) ORDER BY i.id""", [evidence_id, parser])
+                f.raw_ref, c.category, c.family, f.source_file
+            FROM _flat f JOIN _ids i USING (rn)
+            LEFT JOIN _cat c ON f.artifact IS NOT DISTINCT FROM c.artifact ORDER BY i.id""", [evidence_id, parser])
         _insert_detections(con, evidence_id, parser)
         con.execute("DROP TABLE IF EXISTS _stage; DROP TABLE IF EXISTS _num; "
-                    "DROP TABLE IF EXISTS _ids; DROP TABLE IF EXISTS _flat")
+                    "DROP TABLE IF EXISTS _ids; DROP TABLE IF EXISTS _flat; DROP TABLE IF EXISTS _cat")
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")

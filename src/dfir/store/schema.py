@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS events(
     artifact VARCHAR, parser VARCHAR, event_type VARCHAR, user VARCHAR,
     process VARCHAR, pid BIGINT, parent_process VARCHAR, src_ip VARCHAR,
     dst_ip VARCHAR, object_path VARCHAR, action VARCHAR, message VARCHAR,
-    extra JSON, raw_ref VARCHAR);
+    extra JSON, raw_ref VARCHAR, category VARCHAR, family VARCHAR, source_file VARCHAR);
 CREATE TABLE IF NOT EXISTS entities(
     id BIGINT DEFAULT nextval('entities_seq'), kind VARCHAR, value VARCHAR,
     first_seen TIMESTAMPTZ, last_seen TIMESTAMPTZ, sources VARCHAR);
@@ -56,6 +56,8 @@ def open_store(path: Path) -> duckdb.DuckDBPyConnection:
     for name in _SEQUENCES:
         con.execute(f"CREATE SEQUENCE IF NOT EXISTS {name}_seq START 1")
     con.execute(_DDL)
+    for col in ("category", "family", "source_file"):  # case DBs created before these existed
+        con.execute(f"ALTER TABLE events ADD COLUMN IF NOT EXISTS {col} VARCHAR")
     return con
 
 

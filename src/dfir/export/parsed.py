@@ -1,0 +1,292 @@
+"""CSV exports of the case store for the case folder (spec Plan D, design 4.3 / 11.1).
+
+``categorise`` maps an artifact name to (category, family); ``export_parsed`` writes
+``03_parsed/<label>/<category>/<artifact>.csv``, ``export_detections`` writes
+``04_detections/<label>/<parser>.csv``, ``export_timeline`` writes ``05_timeline/`` (the
+super-timeline and one file per host) and ``write_parsed_index`` lists the 03_parsed files.
+
+Every CSV is UTF-8 with a BOM (opens correctly in Excel), every cell goes through ``_csv_safe``
+(formula injection), results are streamed in ``_BATCH``-row chunks and each file is written as
+``<name>.tmp`` then ``os.replace``d, so a failure never leaves a partial ``.csv`` behind.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from dfir.activity import OutputFile, describe_file
+from dfir.case import Case
+from dfir.intake.manifest import Manifest
+from dfir.report.markdown import _csv_safe
+from dfir.settings import DEFAULT_ARTIFACT_CATEGORIES, DEFAULT_CATEGORY_FAMILIES, Settings
+
+_BATCH = 10_000
+MAX_EXTRA_COLUMNS = 200
+_FIXED = ["ts_utc", "host", "user", "event_type", "process", "pid", "parent_process", "src_ip",
+          "dst_ip", "object_path", "action", "message"]
+_TS = "strftime({c} AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%S.%fZ')"
+_UNSAFE = re.compile(r"[^A-Za-z0-9._ -]+")
+_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
+             *(f"lpt{i}" for i in range(1, 10))}
+
+
+def categorise(artifact: str | None, settings: Settings | None = None) -> tuple[str, str]:
+    """(category, family) for an artifact name: longest key that equals the name or is a
+    ``.``-separated prefix of it; unknown artifacts are ``other``."""
+    cats = settings.artifact_categories if settings else DEFAULT_ARTIFACT_CATEGORIES
+    fams = settings.category_families if settings else DEFAULT_CATEGORY_FAMILIES
+    name = (artifact or "").strip().lower()
+    best = ""
+    for key in cats:
+        k = key.lower()
+        if (name == k or name.startswith(k + ".")) and len(k) > len(best):
+            best = k
+    category = next((v for key, v in cats.items() if key.lower() == best), "other") if best else "other"
+    return category, fams.get(category, "other")
+
+
+def _safe(name: object, fallback: str = "unknown") -> str:
+    s = _UNSAFE.sub("_", str(name if name is not None else "")).strip(" ._")[:80]
+    if not s:
+        return fallback
+    return "_" + s if s.lower().split(".")[0] in _RESERVED else s
+
+
+def _unique(taken: set[str], name: str, ext: str = ".csv") -> str:
+    cand, n = name + ext, 1
+    while cand.lower() in taken:
+        n += 1
+        cand = f"{name}_{n}{ext}"
+    taken.add(cand.lower())
+    return cand
+
+
+def _label(manifest: Manifest, evidence_id: str) -> str:
+    try:
+        return manifest.get(evidence_id).label or evidence_id
+    except KeyError:
+        return evidence_id
+
+
+class _AtomicCsv:
+    """A BOM'd CSV written to ``<name>.tmp``; ``commit`` renames it into place, ``abort`` removes it."""
+
+    def __init__(self, path: Path, header: list[str]):
+        self.path = Path(path)
+        self.tmp = self.path.with_name(self.path.name + ".tmp")
+        self.rows = 0
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = open(self.tmp, "w", encoding="utf-8-sig", newline="")
+        self._w = csv.writer(self._fh)
+        self._w.writerow([_csv_safe(h) for h in header])
+
+    def write(self, cells) -> None:
+        self._w.writerow([_csv_safe(c) for c in cells])
+        self.rows += 1
+
+    def commit(self) -> OutputFile:
+        self._fh.close()
+        os.replace(self.tmp, self.path)
+        return describe_file(self.path, "csv", rows=self.rows)
+
+    def abort(self) -> None:
+        try:
+            self._fh.close()
+        finally:
+            self.tmp.unlink(missing_ok=True)
+
+
+@dataclass
+class ParsedFile(OutputFile):
+    """An OutputFile of 03_parsed that also knows where it came from (for ``_index.csv``)."""
+    evidence_id: str = ""
+    label: str = ""
+    category: str = ""
+    artifact: str = ""
+    tool: str = ""
+
+    def to_dict(self) -> dict:
+        d = OutputFile.to_dict(self)
+        for k in ("evidence_id", "label", "category", "artifact", "tool"):
+            d.pop(k, None)
+        return d
+
+
+def _backfill_categories(con, settings: Settings) -> None:
+    """Events loaded before the category columns existed get them from the current settings."""
+    arts = [r[0] for r in con.execute(
+        "SELECT DISTINCT artifact FROM events WHERE category IS NULL").fetchall()]
+    for a in arts:
+        cat, fam = categorise(a, settings)
+        con.execute("UPDATE events SET category = ?, family = ? "
+                    "WHERE category IS NULL AND artifact IS NOT DISTINCT FROM ?", [cat, fam, a])
+
+
+def _cell(v) -> object:
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    return v
+
+
+def _extra_columns(con, where: str, params: list) -> tuple[list[str], bool]:
+    """Extra keys of a group in first-seen (lowest event id) order; whether non-object extras exist."""
+    keys = [r[0] for r in con.execute(
+        f"""SELECT k FROM (SELECT unnest(json_keys(CASE WHEN json_type(extra) = 'OBJECT' THEN extra END)) AS k,
+                                  id FROM events WHERE {where})
+            GROUP BY k ORDER BY min(id), k""", params).fetchall()]
+    odd = con.execute(f"SELECT count(*) FROM events WHERE {where} AND extra IS NOT NULL "
+                      f"AND json_type(extra) <> 'OBJECT'", params).fetchone()[0]
+    return keys, bool(odd)
+
+
+def _write_group(con, path: Path, where: str, params: list) -> OutputFile:
+    keys, odd = _extra_columns(con, where, params)
+    shown, rest = keys[:MAX_EXTRA_COLUMNS], keys[MAX_EXTRA_COLUMNS:]
+    taken = set(_FIXED) | {"extra", "raw_ref", "source_file"}
+    names: list[str] = []
+    for k in shown:
+        n = k if k not in taken else f"extra_{k}"
+        while n in taken:
+            n += "_"
+        taken.add(n)
+        names.append(n)
+    has_extra = bool(rest) or odd
+    header = [*_FIXED, *names, *(["extra"] if has_extra else []), "raw_ref", "source_file"]
+    out = _AtomicCsv(path, header)
+    try:
+        cur = con.execute(
+            f"""SELECT {_TS.format(c='ts_utc')}, host, user, event_type, process, pid, parent_process,
+                       src_ip, dst_ip, object_path, action, message, extra::VARCHAR, raw_ref, source_file
+                FROM events WHERE {where} ORDER BY ts_utc NULLS LAST, id""", params)
+        while batch := cur.fetchmany(_BATCH):
+            for r in batch:
+                fixed, extra_txt, tail = list(r[:12]), r[12], list(r[13:])
+                try:
+                    obj = json.loads(extra_txt) if extra_txt else None
+                except ValueError:
+                    obj = extra_txt
+                d = obj if isinstance(obj, dict) else {}
+                cells = [*(_cell(v) for v in fixed), *(_cell(d.get(k)) for k in shown)]
+                if has_extra:
+                    left = {k: v for k, v in d.items() if k not in shown}
+                    cells.append(json.dumps(left, ensure_ascii=False) if left
+                                 else (_cell(obj) if obj is not None and not isinstance(obj, dict) else ""))
+                out.write([*cells, *(_cell(v) for v in tail)])
+    except BaseException:
+        out.abort()
+        raise
+    return out.commit()
+
+
+def export_parsed(con, case: Case, manifest: Manifest, settings: Settings) -> list[OutputFile]:
+    """One CSV per (evidence, category, artifact); ``evtx`` is split per channel."""
+    _backfill_categories(con, settings)
+    chan = "CASE WHEN artifact = 'evtx' THEN coalesce(json_extract_string(extra, '$.Channel'), '') ELSE '' END"
+    groups = con.execute(f"""
+        SELECT evidence_id, coalesce(category, 'other'), artifact, {chan}, string_agg(DISTINCT parser, ',')
+        FROM events GROUP BY ALL ORDER BY 1, 2, 3, 4""").fetchall()
+    results: list[OutputFile] = []
+    taken: dict[Path, set[str]] = {}
+    for evidence_id, category, artifact, channel, parsers in groups:
+        label = _label(manifest, evidence_id)
+        folder = case.parsed_dir / _safe(label) / _safe(category, "other")
+        if artifact == "evtx":
+            stem = "evtx_" + _safe(channel)
+        else:
+            stem = _safe(artifact)
+        path = folder / _unique(taken.setdefault(folder, set()), stem)
+        where = ("evidence_id = ? AND coalesce(category, 'other') = ? AND artifact IS NOT DISTINCT FROM ? "
+                 f"AND {chan} = ?")
+        of = _write_group(con, path, where, [evidence_id, category, artifact, channel])
+        results.append(ParsedFile(**{**of.__dict__, "evidence_id": evidence_id, "label": label,
+                                     "category": category, "artifact": artifact or "unknown",
+                                     "tool": parsers or ""}))
+    return results
+
+
+def export_detections(con, case: Case, manifest: Manifest) -> list[OutputFile]:
+    """``04_detections/<label>/<parser>.csv``: each detection with its event's time, host, message."""
+    groups = con.execute("SELECT DISTINCT evidence_id, parser FROM detections ORDER BY 1, 2").fetchall()
+    results: list[OutputFile] = []
+    for evidence_id, parser in groups:
+        path = case.detections_dir / _safe(_label(manifest, evidence_id)) / (_safe(parser) + ".csv")
+        out = _AtomicCsv(path, ["rule", "severity", "mitre", "ts", "host", "message", "raw_ref"])
+        try:
+            cur = con.execute(
+                f"""SELECT d.rule_name, d.severity, array_to_string(d.mitre, ';'),
+                           {_TS.format(c='e.ts_utc')}, e.host, e.message, e.raw_ref
+                    FROM detections d LEFT JOIN events e ON e.id = d.event_ids[1]
+                    WHERE d.evidence_id = ? AND d.parser = ?
+                    ORDER BY e.ts_utc NULLS LAST, d.id""", [evidence_id, parser])
+            while batch := cur.fetchmany(_BATCH):
+                for r in batch:
+                    out.write([_cell(v) for v in r])
+        except BaseException:
+            out.abort()
+            raise
+        results.append(out.commit())
+    return results
+
+
+_TL_HEADER = ["ts_utc", "label", "host", "category", "artifact", "event_type", "user", "process",
+              "message", "raw_ref", "source_file"]
+
+
+def export_timeline(con, case: Case, manifest: Manifest) -> list[OutputFile]:
+    """``05_timeline/super-timeline.csv`` (every event with a timestamp) and ``by-host/<host>.csv``."""
+    con.execute("CREATE OR REPLACE TEMP TABLE _lbl(evidence_id VARCHAR, label VARCHAR)")
+    con.executemany("INSERT INTO _lbl VALUES (?, ?)",
+                    [(i.evidence_id, i.label or i.evidence_id) for i in manifest.items])
+    outs: list[_AtomicCsv] = []
+    try:
+        main = _AtomicCsv(case.timeline_dir / "super-timeline.csv", _TL_HEADER)
+        outs.append(main)
+        per_host: dict[str, _AtomicCsv] = {}
+        taken: set[str] = set()
+        cur = con.execute(
+            f"""SELECT {_TS.format(c='e.ts_utc')}, coalesce(l.label, e.evidence_id), e.host,
+                       coalesce(e.category, 'other'), e.artifact, e.event_type, e.user, e.process,
+                       e.message, e.raw_ref, e.source_file
+                FROM events e LEFT JOIN _lbl l ON l.evidence_id = e.evidence_id
+                WHERE e.ts_utc IS NOT NULL ORDER BY e.ts_utc, e.id""")
+        while batch := cur.fetchmany(_BATCH):
+            for r in batch:
+                cells = [_cell(v) for v in r]
+                main.write(cells)
+                host = r[2] or ""
+                w = per_host.get(host)
+                if w is None:
+                    name = _unique(taken, _safe(host))
+                    w = per_host[host] = _AtomicCsv(case.timeline_dir / "by-host" / name, _TL_HEADER)
+                    outs.append(w)
+                w.write(cells)
+    except BaseException:
+        for o in outs:
+            o.abort()
+        raise
+    finally:
+        con.execute("DROP TABLE IF EXISTS _lbl")
+    return [o.commit() for o in outs]
+
+
+def write_parsed_index(case: Case, files: list[OutputFile]) -> OutputFile:
+    """``03_parsed/_index.csv``: one line per parsed CSV with its source, size in rows and hash."""
+    out = _AtomicCsv(case.parsed_dir / "_index.csv",
+                     ["evidence_id", "label", "category", "artifact", "path", "rows", "sha256", "tool"])
+    try:
+        for f in files:
+            rel = Path(f.path).relative_to(case.parsed_dir.resolve()).as_posix()
+            out.write([getattr(f, "evidence_id", ""), getattr(f, "label", ""), getattr(f, "category", ""),
+                       getattr(f, "artifact", ""), rel, f.rows, f.sha256, getattr(f, "tool", "")])
+    except BaseException:
+        out.abort()
+        raise
+    return out.commit()

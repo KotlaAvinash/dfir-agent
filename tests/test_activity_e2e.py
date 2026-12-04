@@ -317,3 +317,13 @@ def test_interrupt_during_lead_has_no_orphan_reporting_records(env, monkeypatch)
     db = [r for r in recs if r["action"] == "db"]
     assert len(db) == 1 and db[0]["phase"] == "system"
     assert {r["phase"]: r["status"] for r in recs if r["kind"] == "phase_finished"}["analysis"] == "interrupted"
+
+
+def test_export_stage_writes_declared_csvs(run_cli_fake):
+    case_dir, _ = run_cli_fake
+    tl = case_dir / "05_timeline" / "super-timeline.csv"
+    idx = case_dir / "03_parsed" / "_index.csv"
+    assert tl.is_file() and idx.is_file()
+    logged = {o["path"] for r in load_activity(case_dir)
+              if r["action"] in ("parsed", "parsed_index", "timeline") for o in (r["outputs"] or [])}
+    assert str(tl.resolve()) in logged and str(idx.resolve()) in logged

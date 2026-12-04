@@ -445,20 +445,19 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
 
     def export() -> None:
         """03_parsed / 04_detections / 05_timeline CSVs, written with the loader-type connection."""
-        def declare(name: str, files) -> None:  # per group, so a later failure leaves no undeclared file
-            if files:
+        def declarer(name: str):  # per file, as each is committed: a later failure leaves none undeclared
+            def declare(f) -> None:
                 activity.event("examination", "artifact_written", "system:export", name,
-                               outputs=files, message=f"{len(files)} {name} file(s)")
-                _say(f"[export] {name}: {len(files)} file(s)")
+                               outputs=[f], message=f"{name}: {f.file}")
+            return declare
 
         con = open_store(the_case.db_path)
         try:
-            parsed = export_parsed(con, the_case, manifest, settings)
-            declare("parsed", parsed)
+            parsed = export_parsed(con, the_case, manifest, settings, on_file=declarer("parsed"))
             if parsed:
-                declare("parsed_index", [write_parsed_index(the_case, parsed)])
-            declare("detections", export_detections(con, the_case, manifest))
-            declare("timeline", export_timeline(con, the_case, manifest))
+                declarer("parsed_index")(write_parsed_index(the_case, parsed))
+            export_detections(con, the_case, manifest, on_file=declarer("detections"))
+            export_timeline(con, the_case, manifest, on_file=declarer("timeline"))
         finally:
             con.close()
 

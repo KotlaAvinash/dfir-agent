@@ -17,6 +17,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from dfir.activity import OutputFile, describe_file
 from dfir.case import Case
@@ -136,19 +137,23 @@ def _cell(v) -> object:
     return v
 
 
-def _extra_columns(con, where: str, params: list) -> tuple[list[str], bool]:
-    """Extra keys of a group in first-seen (lowest event id) order; whether non-object extras exist."""
-    keys = [r[0] for r in con.execute(
-        f"""SELECT k FROM (SELECT unnest(json_keys(CASE WHEN json_type(extra) = 'OBJECT' THEN extra END)) AS k,
-                                  id FROM events WHERE {where})
-            GROUP BY k ORDER BY min(id), k""", params).fetchall()]
-    odd = con.execute(f"SELECT count(*) FROM events WHERE {where} AND extra IS NOT NULL "
-                      f"AND json_type(extra) <> 'OBJECT'", params).fetchone()[0]
-    return keys, bool(odd)
+def _extra_columns(con) -> dict[str, tuple[list[str], bool]]:
+    """Per channel of ``_x``: extra keys in first-seen (lowest event id) order, and whether
+    non-object extras exist.  One scan for all channels."""
+    out: dict[str, tuple[list[str], bool]] = {}
+    for chan, k in con.execute(
+            """SELECT chan, k FROM (SELECT chan, id, unnest(json_keys(
+                   CASE WHEN json_type(extra) = 'OBJECT' THEN extra END)) AS k FROM _x)
+               GROUP BY chan, k ORDER BY chan, min(id), k""").fetchall():
+        out.setdefault(chan, ([], False))[0].append(k)
+    for (chan,) in con.execute("SELECT DISTINCT chan FROM _x WHERE extra IS NOT NULL "
+                               "AND json_type(extra) <> 'OBJECT'").fetchall():
+        keys, _ = out.get(chan, ([], False))
+        out[chan] = (keys, True)
+    return out
 
 
-def _write_group(con, path: Path, where: str, params: list) -> OutputFile:
-    keys, odd = _extra_columns(con, where, params)
+def _write_group(con, path: Path, chan: str, keys: list[str], odd: bool) -> OutputFile:
     shown, rest = keys[:MAX_EXTRA_COLUMNS], keys[MAX_EXTRA_COLUMNS:]
     taken = set(_FIXED) | {"extra", "raw_ref", "source_file"}
     names: list[str] = []
@@ -165,7 +170,7 @@ def _write_group(con, path: Path, where: str, params: list) -> OutputFile:
         cur = con.execute(
             f"""SELECT {_TS.format(c='ts_utc')}, host, user, event_type, process, pid, parent_process,
                        src_ip, dst_ip, object_path, action, message, extra::VARCHAR, raw_ref, source_file
-                FROM events WHERE {where} ORDER BY ts_utc NULLS LAST, id""", params)
+                FROM _x WHERE chan = ? ORDER BY ts_utc NULLS LAST, id""", [chan])
         while batch := cur.fetchmany(_BATCH):
             for r in batch:
                 fixed, extra_txt, tail = list(r[:12]), r[12], list(r[13:])
@@ -186,33 +191,52 @@ def _write_group(con, path: Path, where: str, params: list) -> OutputFile:
     return out.commit()
 
 
-def export_parsed(con, case: Case, manifest: Manifest, settings: Settings) -> list[OutputFile]:
-    """One CSV per (evidence, category, artifact); ``evtx`` is split per channel."""
+def export_parsed(con, case: Case, manifest: Manifest, settings: Settings,
+                  on_file: Callable[[OutputFile], None] | None = None) -> list[OutputFile]:
+    """One CSV per (evidence, category, artifact); ``evtx`` is split per channel.
+
+    Events that back a detection (Hayabusa) go to 04_detections only.  ``on_file`` is called
+    with each CSV right after it is committed, so a later failure never leaves it undeclared.
+    """
     _backfill_categories(con, settings)
     chan = "CASE WHEN artifact = 'evtx' THEN coalesce(json_extract_string(extra, '$.Channel'), '') ELSE '' END"
-    groups = con.execute(f"""
-        SELECT evidence_id, coalesce(category, 'other'), artifact, {chan}, string_agg(DISTINCT parser, ',')
-        FROM events GROUP BY ALL ORDER BY 1, 2, 3, 4""").fetchall()
+    pairs = con.execute("""
+        SELECT evidence_id, coalesce(category, 'other'), artifact FROM events
+        WHERE id NOT IN (SELECT e FROM (SELECT unnest(event_ids) AS e FROM detections) WHERE e IS NOT NULL)
+        GROUP BY ALL ORDER BY 1, 2, 3""").fetchall()
     results: list[OutputFile] = []
     taken: dict[Path, set[str]] = {}
-    for evidence_id, category, artifact, channel, parsers in groups:
-        label = _label(manifest, evidence_id)
-        folder = case.parsed_dir / _safe(label) / _safe(category, "other")
-        if artifact == "evtx":
-            stem = "evtx_" + _safe(channel)
-        else:
-            stem = _safe(artifact)
-        path = folder / _unique(taken.setdefault(folder, set()), stem)
-        where = ("evidence_id = ? AND coalesce(category, 'other') = ? AND artifact IS NOT DISTINCT FROM ? "
-                 f"AND {chan} = ?")
-        of = _write_group(con, path, where, [evidence_id, category, artifact, channel])
-        results.append(ParsedFile(**{**of.__dict__, "evidence_id": evidence_id, "label": label,
-                                     "category": category, "artifact": artifact or "unknown",
-                                     "tool": parsers or ""}))
+    try:
+        for evidence_id, category, artifact in pairs:
+            # the artifact's rows once, with the channel computed once and sorted by it (zonemaps
+            # then keep every per-channel read to its own rows)
+            con.execute(f"""CREATE OR REPLACE TEMP TABLE _x AS
+                SELECT *, {chan} AS chan FROM events
+                WHERE evidence_id = ? AND coalesce(category, 'other') = ? AND artifact IS NOT DISTINCT FROM ?
+                  AND id NOT IN (SELECT e FROM (SELECT unnest(event_ids) AS e FROM detections) WHERE e IS NOT NULL)
+                ORDER BY chan, ts_utc NULLS LAST, id""", [evidence_id, category, artifact])
+            keys = _extra_columns(con)
+            tools = (con.execute("SELECT string_agg(DISTINCT parser, ',') FROM _x").fetchone()[0]) or ""
+            label = _label(manifest, evidence_id)
+            folder = case.parsed_dir / _safe(label) / _safe(category, "other")
+            for (channel,) in con.execute("SELECT DISTINCT chan FROM _x ORDER BY 1").fetchall():
+                stem = ("evtx_" + _safe(channel)) if artifact == "evtx" else _safe(artifact)
+                path = folder / _unique(taken.setdefault(folder, set()), stem)
+                k, odd = keys.get(channel, ([], False))
+                of = _write_group(con, path, channel, k, odd)
+                pf = ParsedFile(**{**of.__dict__, "evidence_id": evidence_id, "label": label,
+                                   "category": category, "artifact": artifact or "unknown",
+                                   "tool": tools})
+                results.append(pf)
+                if on_file:
+                    on_file(pf)
+    finally:
+        con.execute("DROP TABLE IF EXISTS _x")
     return results
 
 
-def export_detections(con, case: Case, manifest: Manifest) -> list[OutputFile]:
+def export_detections(con, case: Case, manifest: Manifest,
+                      on_file: Callable[[OutputFile], None] | None = None) -> list[OutputFile]:
     """``04_detections/<label>/<parser>.csv``: each detection with its event's time, host, message."""
     groups = con.execute("SELECT DISTINCT evidence_id, parser FROM detections ORDER BY 1, 2").fetchall()
     results: list[OutputFile] = []
@@ -232,7 +256,10 @@ def export_detections(con, case: Case, manifest: Manifest) -> list[OutputFile]:
         except BaseException:
             out.abort()
             raise
-        results.append(out.commit())
+        of = out.commit()
+        results.append(of)
+        if on_file:
+            on_file(of)
     return results
 
 
@@ -240,12 +267,19 @@ _TL_HEADER = ["ts_utc", "label", "host", "category", "artifact", "event_type", "
               "message", "raw_ref", "source_file"]
 
 
-def export_timeline(con, case: Case, manifest: Manifest) -> list[OutputFile]:
-    """``05_timeline/super-timeline.csv`` (every event with a timestamp) and ``by-host/<host>.csv``."""
+def export_timeline(con, case: Case, manifest: Manifest,
+                    on_file: Callable[[OutputFile], None] | None = None) -> list[OutputFile]:
+    """``05_timeline/super-timeline.csv`` (every event with a timestamp) and ``by-host/<host>.csv``.
+
+    All files are written as ``.tmp`` first and renamed together at the end; if a rename fails the
+    not-yet-renamed files are aborted (tmp removed) and the renamed ones were already reported
+    through ``on_file``.
+    """
     con.execute("CREATE OR REPLACE TEMP TABLE _lbl(evidence_id VARCHAR, label VARCHAR)")
     con.executemany("INSERT INTO _lbl VALUES (?, ?)",
                     [(i.evidence_id, i.label or i.evidence_id) for i in manifest.items])
     outs: list[_AtomicCsv] = []
+    results: list[OutputFile] = []
     try:
         main = _AtomicCsv(case.timeline_dir / "super-timeline.csv", _TL_HEADER)
         outs.append(main)
@@ -268,13 +302,18 @@ def export_timeline(con, case: Case, manifest: Manifest) -> list[OutputFile]:
                     w = per_host[host] = _AtomicCsv(case.timeline_dir / "by-host" / name, _TL_HEADER)
                     outs.append(w)
                 w.write(cells)
-    except BaseException:
         for o in outs:
+            of = o.commit()
+            results.append(of)
+            if on_file:
+                on_file(of)
+    except BaseException:
+        for o in outs:  # committed ones have no tmp left; abort() is then a no-op
             o.abort()
         raise
     finally:
         con.execute("DROP TABLE IF EXISTS _lbl")
-    return [o.commit() for o in outs]
+    return results
 
 
 def write_parsed_index(case: Case, files: list[OutputFile]) -> OutputFile:

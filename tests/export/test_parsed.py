@@ -218,3 +218,59 @@ def test_parsed_index_lists_every_file(env):
                    ("E002", "E002_SRV", "persistence", "runkeys", "E002_SRV/persistence/runkeys.csv", "1",
                     "dissect_windows")}
     assert all(len(r[6]) == 64 for r in rows[1:])
+
+
+def test_hayabusa_events_only_in_detections(env):
+    case, con, man = env
+    _ins(con, artifact="hayabusa", category="eventlogs", parser="hayabusa")
+    eid = con.execute("select max(id) from events").fetchone()[0]
+    con.execute("INSERT INTO detections(rule_id, rule_name, severity, mitre, event_ids, evidence_id, parser) "
+                "VALUES ('r','R','low',[],[?],'E001','hayabusa')", [eid])
+    _ins(con, artifact="evtx", category="eventlogs", extra={"Channel": "Security"})
+    out = export_parsed(con, case, man, _settings())
+    assert [Path(o.path).name for o in out] == ["evtx_Security.csv"]
+    assert len(export_detections(con, case, man)) == 1
+
+
+def test_on_file_reports_committed_files_when_a_later_group_fails(env, monkeypatch):
+    case, con, man = env
+    _ins(con, artifact="prefetch")
+    _ins(con, artifact="runkeys", category="persistence")
+    seen = []
+    real = parsed._write_group
+    n = {"c": 0}
+
+    def flaky(*a, **k):
+        n["c"] += 1
+        if n["c"] == 2:
+            raise RuntimeError("second group fails")
+        return real(*a, **k)
+
+    monkeypatch.setattr(parsed, "_write_group", flaky)
+    with pytest.raises(RuntimeError):
+        export_parsed(con, case, man, _settings(), on_file=seen.append)
+    on_disk = sorted(p.name for p in case.parsed_dir.rglob("*") if p.is_file())
+    assert on_disk == [Path(o.path).name for o in seen] == ["prefetch.csv"]
+    assert not list(case.parsed_dir.rglob("*.tmp"))
+
+
+def test_timeline_commit_failure_aborts_the_rest_and_reports_committed(env, monkeypatch):
+    case, con, man = env
+    _ins(con, host="A")
+    _ins(con, host="B")
+    seen = []
+    real = parsed.os.replace
+    n = {"c": 0}
+
+    def flaky(src, dst):
+        n["c"] += 1
+        if n["c"] == 2:
+            raise OSError("locked")
+        return real(src, dst)
+
+    monkeypatch.setattr(parsed.os, "replace", flaky)
+    with pytest.raises(OSError):
+        export_timeline(con, case, man, on_file=seen.append)
+    assert not list(case.timeline_dir.rglob("*.tmp"))
+    on_disk = sorted(p.name for p in case.timeline_dir.rglob("*.csv"))
+    assert on_disk == sorted(Path(o.path).name for o in seen) == ["super-timeline.csv"]

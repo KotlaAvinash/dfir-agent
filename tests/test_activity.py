@@ -221,3 +221,10 @@ def test_declare_file_has_no_hash():
     from dfir.activity import declare_file
     o = declare_file(Path("nope/x.jsonl"), "jsonl", rows=4)
     assert o.sha256 is None and o.size_bytes is None and o.rows == 4 and Path(o.path).is_absolute()
+
+
+def test_report_failure_is_public_and_reports_once(tmp_path):
+    errs = []
+    log = ActivityLog(tmp_path, "r", on_error=errs.append)
+    log.report_failure(OSError("copy failed"))
+    assert log.failed and errs == ["activity log write failed: copy failed"]

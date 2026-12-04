@@ -102,3 +102,52 @@ def test_inventory_finds_unlogged_file(tmp_path):
     assert found[0].format == "txt" and found[0].undeclared is True and found[0].sha256
     assert found[0].to_dict()["undeclared"] is True
     assert "undeclared" not in describe_file(f1, "jsonl").to_dict()
+
+
+def test_large_log_streams_with_correct_counts(tmp_path):
+    import json
+    n = 50_000
+    phases = ["identification", "preservation", "examination", "analysis", "reporting", "system"]
+    with open(tmp_path / "activity.jsonl", "w", encoding="utf-8", newline="\n") as fh:
+        for i in range(1, n + 1):
+            outs = [{"path": f"C:/c/f{i}-{k}.txt", "folder": "C:/c", "file": f"f{i}-{k}.txt",
+                     "format": "text", "size_bytes": 1, "sha256": "0" * 64, "rows": None}
+                    for k in range(i % 3)]  # 0, 1 or 2 outputs
+            fh.write(json.dumps({"seq": i, "action_id": i, "run_id": "r", "ts_start": "t", "ts_end": "t",
+                                 "duration_s": 0, "phase": phases[i % 6], "kind": "artifact_written",
+                                 "actor": "a", "action": "x", "evidence_id": None, "tool": "",
+                                 "tool_version": "", "command": None, "inputs": None, "outputs": outs,
+                                 "status": "done", "message": "", "error": None, "details": None}) + "\n")
+        fh.write('{"seq": 50001, "frag')  # crash fragment
+    expected_rows = sum(max(1, i % 3) for i in range(1, n + 1))
+    assert export_csv(tmp_path, tmp_path / "a.csv") == expected_rows
+    with open(tmp_path / "a.csv", encoding="utf-8", newline="") as fh:
+        assert sum(1 for _ in csv.reader(fh)) == expected_rows + 1
+    export_md(tmp_path, tmp_path / "a.md")
+    text = (tmp_path / "a.md").read_text(encoding="utf-8")
+    assert sum(ln.startswith("| t |") for ln in text.splitlines()) == n
+    sysw = text.split("## System", 1)[1]
+    assert sum(ln.startswith("| t |") for ln in sysw.splitlines()) == n // 6
+    assert len(logged_paths(read_activity(tmp_path))) == sum(i % 3 for i in range(1, n + 1))
+
+
+def test_symlinks_skipped_by_zip_and_inventory(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    log, _, _ = _populate(tmp_path)
+    target = tmp_path.parent / (tmp_path.name + "-outside.txt")
+    target.write_text("secret", encoding="utf-8")
+    links = [tmp_path / "logs" / "link.txt", tmp_path / "work" / "link2.txt"]
+    try:
+        for ln in links:
+            os.symlink(target, ln)
+    except (OSError, NotImplementedError):  # no symlink privilege (Windows): simulate them
+        for ln in links:
+            ln.write_text("secret", encoding="utf-8")
+        real = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda self: self.name.startswith("link") or real(self))
+    zip_phase_logs(tmp_path, tmp_path / "z.zip")
+    with zipfile.ZipFile(tmp_path / "z.zip") as z:
+        assert "logs/link.txt" not in z.namelist()
+    found = inventory_undeclared(tmp_path, logged_paths(read_activity(tmp_path)))
+    assert {o.file for o in found} == {"z.zip"}

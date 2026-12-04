@@ -1,6 +1,7 @@
 """Exports of the activity log (CSV, Markdown, phase-log zip) and the completeness inventory.
 
-Every reader here skips unparseable lines of ``activity.jsonl`` (a crash can leave a fragment).
+Every reader here streams ``activity.jsonl`` (a long case log is never held in memory) and skips
+unparseable lines (a crash can leave a fragment).
 Every export is written to a temp file next to its target and then ``os.replace``d into place.
 """
 from __future__ import annotations
@@ -8,9 +9,11 @@ from __future__ import annotations
 import csv
 import json
 import os
+import shutil
+import tempfile
 import zipfile
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 from dfir.activity import PHASE_DIRS, OutputFile, describe_file
 from dfir.report.markdown import _cell, _csv_safe
@@ -24,12 +27,11 @@ _MD_HEADER = "| Time (UTC) | Actor | Action | Evidence | Status | Duration | Out
 _PHASE_LOG_NAMES = {"phase.log", "phase.jsonl"}
 
 
-def read_activity(case_dir: Path) -> list[dict[str, Any]]:
-    """All parseable records of ``activity.jsonl`` in file order (fragments are skipped)."""
-    out: list[dict[str, Any]] = []
+def read_activity(case_dir: Path) -> Iterator[dict[str, Any]]:
+    """Yield the parseable records of ``activity.jsonl`` in file order (fragments are skipped)."""
     path = Path(case_dir) / "activity.jsonl"
     if not path.exists():
-        return out
+        return
     with open(path, encoding="utf-8", errors="replace") as fh:
         for ln in fh:
             try:
@@ -37,8 +39,7 @@ def read_activity(case_dir: Path) -> list[dict[str, Any]]:
             except ValueError:
                 continue
             if isinstance(r, dict):
-                out.append(r)
-    return out
+                yield r
 
 
 def _outputs(rec: dict[str, Any]) -> list[dict[str, Any]]:
@@ -73,25 +74,28 @@ def _atomic(out: Path, write: Callable[[Path], None]) -> None:
 
 
 def export_csv(case_dir: Path, out: Path) -> int:
-    """One row per output object (or one row with empty output columns); returns the row count."""
-    rows: list[list[Any]] = []
-    for r in read_activity(case_dir):
-        base = {k: r.get(k) for k in CSV_COLUMNS if k not in dict(_OUT_COLS)}
-        base["command"] = _command(r.get("command"))
-        for o in _outputs(r) or [None]:
-            row = dict(base)
-            for col, key in _OUT_COLS:
-                row[col] = None if o is None else o.get(key)
-            rows.append([_csv_safe("" if row[c] is None else row[c]) for c in CSV_COLUMNS])
+    """One row per output object (or one row with empty output columns); returns the row count.
+    Rows are streamed straight into the temp file."""
+    out_cols = dict(_OUT_COLS)
+    count = 0
 
     def write(tmp: Path) -> None:
+        nonlocal count
         with open(tmp, "w", encoding="utf-8", newline="") as fh:
             w = csv.writer(fh, lineterminator="\r\n")
             w.writerow(CSV_COLUMNS)
-            w.writerows(rows)
+            for r in read_activity(case_dir):
+                base = {k: r.get(k) for k in CSV_COLUMNS if k not in out_cols}
+                base["command"] = _command(r.get("command"))
+                for o in _outputs(r) or [None]:
+                    row = dict(base)
+                    for col, key in _OUT_COLS:
+                        row[col] = None if o is None else o.get(key)
+                    w.writerow([_csv_safe("" if row[c] is None else row[c]) for c in CSV_COLUMNS])
+                    count += 1
 
     _atomic(out, write)
-    return len(rows)
+    return count
 
 
 def _dur(d: Any) -> str:
@@ -99,30 +103,37 @@ def _dur(d: Any) -> str:
 
 
 def export_md(case_dir: Path, out: Path) -> None:
-    """A chronological table per phase (phase order), then the system records."""
-    recs = read_activity(case_dir)
+    """A chronological table per phase (phase order), then the system records.
+    One streaming pass spools each section's rows to its own temp file; they are then
+    concatenated in phase order."""
     sections = [(f"{i}. {ph.capitalize()}", ph) for i, ph in enumerate(PHASE_DIRS, 1)]
     sections.append(("System", "system"))
-    md = ["# Activity log", ""]
-    for title, ph in sections:
-        md += [f"## {title}", ""]
-        mine = [r for r in recs if r.get("phase") == ph
-                or (ph == "system" and r.get("phase") not in PHASE_DIRS)]
-        if not mine:
-            md += ["_No records._", ""]
-            continue
-        md += [_MD_HEADER, "|---|---|---|---|---|---|---|"]
-        for r in mine:
-            outs = "<br>".join(f"{_cell(o.get('path'))} · {_cell(o.get('format'))}" for o in _outputs(r))
-            md.append("| " + " | ".join([
-                _cell(r.get("ts_start")), _cell(r.get("actor")), _cell(r.get("action")),
-                _cell(r.get("evidence_id")), _cell(r.get("status")), _cell(_dur(r.get("duration_s"))),
-                outs]) + " |")
-        md.append("")
 
     def write(tmp: Path) -> None:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write("\n".join(md))
+        spools = {ph: tempfile.TemporaryFile("w+", encoding="utf-8", newline="\n") for _, ph in sections}
+        counts = dict.fromkeys(spools, 0)
+        try:
+            for r in read_activity(case_dir):
+                ph = r.get("phase") if r.get("phase") in PHASE_DIRS else "system"
+                outs = "<br>".join(f"{_cell(o.get('path'))} · {_cell(o.get('format'))}" for o in _outputs(r))
+                spools[ph].write("| " + " | ".join([
+                    _cell(r.get("ts_start")), _cell(r.get("actor")), _cell(r.get("action")),
+                    _cell(r.get("evidence_id")), _cell(r.get("status")), _cell(_dur(r.get("duration_s"))),
+                    outs]) + " |\n")
+                counts[ph] += 1
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("# Activity log\n")
+                for title, ph in sections:
+                    fh.write(f"\n## {title}\n\n")
+                    if not counts[ph]:
+                        fh.write("_No records._\n")
+                        continue
+                    fh.write(_MD_HEADER + "\n|---|---|---|---|---|---|---|\n")
+                    spools[ph].seek(0)
+                    shutil.copyfileobj(spools[ph], fh)
+        finally:
+            for f in spools.values():
+                f.close()
 
     _atomic(out, write)
 
@@ -130,7 +141,7 @@ def export_md(case_dir: Path, out: Path) -> None:
 def zip_phase_logs(case_dir: Path, out: Path) -> None:
     """Zip everything under ``logs/``; arcnames are relative to the case dir (``logs/...``)."""
     case_dir = Path(case_dir)
-    files = sorted(p for p in (case_dir / "logs").rglob("*") if p.is_file())
+    files = sorted(p for p in (case_dir / "logs").rglob("*") if p.is_file() and not p.is_symlink())
 
     def write(tmp: Path) -> None:
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as z:
@@ -152,7 +163,7 @@ def inventory_undeclared(case_dir: Path, logged_paths: set[str]) -> list[OutputF
     case_dir = Path(case_dir).resolve()
     found: list[OutputFile] = []
     for p in sorted(case_dir.rglob("*")):
-        if not p.is_file() or _excluded(case_dir, p) or str(p.resolve()) in logged_paths:
+        if not p.is_file() or p.is_symlink() or _excluded(case_dir, p) or str(p.resolve()) in logged_paths:
             continue
         o = describe_file(p, p.suffix.lower().lstrip(".") or "bin")
         o.undeclared = True

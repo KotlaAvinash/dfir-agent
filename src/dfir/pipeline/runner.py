@@ -187,7 +187,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 shutil.copyfileobj(fi, fo)
             return [describe_file(dest, "text")], _tail(dest)
         except Exception as e:  # noqa: BLE001 - logging must never abort a run
-            activity._fail(e)
+            activity.report_failure(e)
             return [], None
 
     def complete(key, item, st, out: StepOutput, started: str = "") -> None:

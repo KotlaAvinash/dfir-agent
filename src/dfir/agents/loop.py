@@ -54,7 +54,7 @@ class _Obs:
             try:
                 self.path = activity.agent_log_path(agent_name)
             except Exception as e:  # noqa: BLE001
-                activity._fail(e)
+                activity.report_failure(e)
 
     def text(self, s: str) -> None:
         if self.path is None:
@@ -64,7 +64,7 @@ class _Obs:
                 fh.write(s)
                 fh.flush()
         except Exception as e:  # noqa: BLE001
-            self.activity._fail(e)
+            self.activity.report_failure(e)
 
     def header(self, model: str) -> None:
         self.text(f"===== agent {self.actor} run {self.activity.run_id if self.activity else ''} "

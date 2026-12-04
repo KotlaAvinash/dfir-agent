@@ -248,6 +248,11 @@ class ActivityLog:
         except Exception:  # noqa: BLE001 - logging must never abort a run
             pass
 
+    def report_failure(self, exc: BaseException) -> None:
+        """For callers whose own logging work (copying a log, hashing outputs) failed: report it
+        like a failed log write (stderr + one limitation per run); never raises."""
+        self._fail(exc)
+
     def _append(self, path: Path, line: str) -> None:
         with self._lock:
             path.parent.mkdir(parents=True, exist_ok=True)

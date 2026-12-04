@@ -168,7 +168,12 @@ def test_every_case_file_is_declared(run_cli_fake):
     assert any(o["file"].startswith("lead-") for o in logs[0]["outputs"])
     assert logs[0]["details"]["note"] == "custody.log continues after this record"
     db = [r for r in recs if r["kind"] == "artifact_written" and r["action"] == "db"]
-    assert len(db) == 1 and db[0]["outputs"][0]["sha256"] and db[0]["outputs"][0]["format"] == "duckdb"
+    assert len(db) == 1 and db[0]["outputs"][0]["format"] == "duckdb" and db[0]["phase"] == "reporting"
+    dbf = case_dir / "case.duckdb"  # hashed after the last connection closed: describes the final file
+    assert db[0]["outputs"][0]["sha256"] == hashlib.sha256(dbf.read_bytes()).hexdigest()
+    assert db[0]["outputs"][0]["size_bytes"] == dbf.stat().st_size
+    assert db[0]["seq"] > max(r["seq"] for r in recs if r["kind"] == "finding_verified" or
+                              (r["action"] == "write" and r["actor"] == "system:report"))
     state = [r for r in recs if r["action"] == "state"]
     assert len(state) == 1 and {o["file"] for o in state[0]["outputs"]} >= {"steps.json", "lead.json"}
     assert recs[-1]["kind"] == "run_finished"
@@ -211,3 +216,17 @@ def test_rerun_appends_phase_logs_with_run_header(env, monkeypatch):
     assert reused[0]["message"] == "reused from earlier run" and reused[0]["evidence_id"] == "E001"
     assert reused[0]["phase"] == "examination" and reused[0]["actor"] == "tool:ok_parser"
     assert not [r for r in recs if r["action"] == "inventory"]
+
+
+def test_db_declared_when_report_fails(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+
+    def boom(*a, **k):
+        raise RuntimeError("no report")
+    monkeypatch.setattr(cli, "write_report", boom)
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 1
+    case_dir = tmp_path / "cases" / "t 1"
+    db = [r for r in load_activity(case_dir) if r["action"] == "db"]
+    assert len(db) == 1 and db[0]["outputs"][0]["sha256"] == hashlib.sha256(
+        (case_dir / "case.duckdb").read_bytes()).hexdigest()

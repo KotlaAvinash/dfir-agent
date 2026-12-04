@@ -306,9 +306,6 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
 
     begin("examination")
     records: list[StepRecord] = stage("pipeline", pipeline, default=None) or []
-    if the_case.db_path.exists():  # logged once the pipeline connection is closed, so it can be hashed
-        activity.event("examination", "artifact_written", "system:store", "db",
-                       outputs=[describe_file(the_case.db_path, "duckdb")])
     end("examination", "failed" if "pipeline" in failed_stages else "done",
         details={"steps": len(records)})
     end("preservation", "failed" if "hash" in failed_stages else "done")
@@ -318,6 +315,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
         con = open_agent_store(the_case.db_path)
     except Exception as e:  # noqa: BLE001
         _say(f"error: cannot open case store: {type(e).__name__}: {e}")
+        _log_db(the_case, activity)
         raise typer.Exit(1)
     try:
         def lead() -> AgentResult:
@@ -360,7 +358,10 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
                            error=f"{type(e).__name__}: {e}")
             raise typer.Exit(1)
     finally:
-        con.close()
+        try:
+            con.close()
+        finally:
+            _log_db(the_case, activity)  # final DB state, also when lead/verify/report failed
 
     report_md = next((p for p in paths if p.suffix == ".md"), None)
     if report_md is None:
@@ -375,6 +376,14 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
     end("reporting")
     _log_inventory(the_case, activity)
     typer.echo(str(report_md.resolve()))
+
+
+def _log_db(the_case: Case, activity: ActivityLog) -> None:
+    """Declare case.duckdb once every connection is closed (an open DB can't be hashed on
+    Windows, and lead/verify write to it after the pipeline)."""
+    if the_case.db_path.exists():
+        activity.event("reporting", "artifact_written", "system:store", "db",
+                       outputs=[describe_file(the_case.db_path, "duckdb")])
 
 
 def _write_activity_exports(the_case: Case, activity: ActivityLog) -> None:
@@ -411,7 +420,7 @@ def _write_activity_exports(the_case: Case, activity: ActivityLog) -> None:
         if the_case.custody_path.is_file():
             logs.append(describe_file(the_case.custody_path, "jsonl"))
     except Exception as e:  # noqa: BLE001
-        activity._fail(e)
+        activity.report_failure(e)
         return
     activity.event("reporting", "artifact_written", _ACTOR, "logs", outputs=logs,
                    message="phase, tool and agent logs and the custody log",
@@ -423,7 +432,7 @@ def _log_inventory(the_case: Case, activity: ActivityLog) -> None:
     try:
         found = inventory_undeclared(the_case.dir, logged_paths(read_activity(the_case.dir)))
     except Exception as e:  # noqa: BLE001
-        activity._fail(e)
+        activity.report_failure(e)
         return
     if found:
         _say(f"[report] {len(found)} undeclared file(s) in the case directory (see activity log)")

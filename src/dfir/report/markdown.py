@@ -211,5 +211,5 @@ def write_report(case, manifest, step_records, lead, con, extra_limitations: lis
                 if seqs is not None:
                     seqs[p] = seq
             except Exception as e:  # noqa: BLE001 - logging must never abort the report
-                activity._fail(e)
+                activity.report_failure(e)
     return written

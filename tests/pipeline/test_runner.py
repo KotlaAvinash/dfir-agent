@@ -229,7 +229,7 @@ from dfir.activity import ActivityLog  # noqa: E402
 
 def load_activity(case_dir):
     out = []
-    for ln in (case_dir / "activity.jsonl").read_text(encoding="utf-8").splitlines():
+    for ln in (case_dir / "logs" / "activity.jsonl").read_text(encoding="utf-8").splitlines():
         try:
             out.append(json.loads(ln))
         except ValueError:
@@ -327,7 +327,7 @@ def test_no_activity_keeps_custody_unchanged(env):
     case, manifest, settings, con, pbdir, _ = env
     _write_pb(pbdir, "t", [("ok", "logging_parser", [])])
     run_pipeline(case, manifest, settings, con)
-    assert not (case.dir / "activity.jsonl").exists()
+    assert not (case.dir / "logs" / "activity.jsonl").exists()
     assert all("activity_seq" not in l for l in _custody(case))
 
 

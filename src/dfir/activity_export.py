@@ -29,7 +29,7 @@ _PHASE_LOG_NAMES = {"phase.log", "phase.jsonl"}
 
 def read_activity(case_dir: Path) -> Iterator[dict[str, Any]]:
     """Yield the parseable records of ``activity.jsonl`` in file order (fragments are skipped)."""
-    path = Path(case_dir) / "activity.jsonl"
+    path = Path(case_dir) / "logs" / "activity.jsonl"
     if not path.exists():
         return
     with open(path, encoding="utf-8", errors="replace") as fh:
@@ -153,7 +153,7 @@ def zip_phase_logs(case_dir: Path, out: Path) -> None:
 
 def _excluded(case_dir: Path, p: Path) -> bool:
     rel = p.relative_to(case_dir)
-    if rel.as_posix() == "activity.jsonl" or p.name.endswith(".duckdb.wal"):
+    if rel.as_posix() == "logs/activity.jsonl" or p.name.endswith(".duckdb.wal"):
         return True
     return rel.parts[0] == "logs" and p.name in _PHASE_LOG_NAMES
 

@@ -66,7 +66,7 @@ def _run(cfg, *args):
 
 
 def _report(tmp_path, name="t 1") -> str:
-    return (tmp_path / "cases" / name / "report" / "report.md").read_text(encoding="utf-8")
+    return (tmp_path / "cases" / name / "07_reports" / "final" / "report.md").read_text(encoding="utf-8")
 
 
 def test_e2e_with_fake_parsers_and_model(env, monkeypatch):
@@ -79,11 +79,11 @@ def test_e2e_with_fake_parsers_and_model(env, monkeypatch):
     assert "Exec summary" in md and "## Findings" in md
     assert "Suspicious test event" in md
     case_dir = tmp_path / "cases" / "t 1"
-    assert (case_dir / "brief.md").read_text(encoding="utf-8") == "Suspected intrusion on WS01"
-    assert str(case_dir / "report" / "report.md") in res.stdout
+    assert (case_dir / "00_brief" / "brief.md").read_text(encoding="utf-8") == "Suspected intrusion on WS01"
+    assert str(case_dir / "07_reports" / "final" / "report.md") in res.stdout
     assert "[pipeline] E001 ok done" in res.stderr
     actions = [json.loads(l)["action"] for l in
-               (case_dir / "custody.log").read_text(encoding="utf-8").splitlines()]
+               (case_dir / "01_evidence" / "custody.log").read_text(encoding="utf-8").splitlines()]
     assert actions[:2] == ["case_opened", "intake"] and "parse" in actions
     assert ev.read_bytes() == before  # evidence untouched
 
@@ -129,7 +129,7 @@ def test_stage_exception_still_writes_report(env, monkeypatch):
     lims = _report(tmp_path).split("## Limitations", 1)[1]
     assert "stage pipeline failed: RuntimeError: kaboom" in lims
     assert "Lead agent status: skipped: no data loaded" in lims  # nothing loaded -> lead skipped
-    log = (tmp_path / "cases" / "t 1" / "custody.log").read_text(encoding="utf-8")
+    log = (tmp_path / "cases" / "t 1" / "01_evidence" / "custody.log").read_text(encoding="utf-8")
     assert "stage_failed" in log and "kaboom" in log
 
 
@@ -150,7 +150,7 @@ def test_unsupported_evidence_skips_lead(env, monkeypatch):
     md = _report(tmp_path)
     assert f"| {sha} | {md5} | unsupported |" in md and "pending" not in md.split("## Findings")[0]
     recs = [json.loads(l) for l in
-            (tmp_path / "cases" / "t 1" / "custody.log").read_text(encoding="utf-8").splitlines()]
+            (tmp_path / "cases" / "t 1" / "01_evidence" / "custody.log").read_text(encoding="utf-8").splitlines()]
     h = [r for r in recs if r["action"] == "hash"]
     assert len(h) == 1 and h[0]["input_sha256"] == sha and h[0]["args"] == ["notes.txt"]
 
@@ -213,8 +213,8 @@ def test_real_e2e(tmp_path):
                                    "--config", str(repo_config), os.environ["DFIR_TEST_E01"]])
     assert res.exit_code == 0, res.output
     case_dir = tmp_path / "cases" / "real"
-    assert (case_dir / "report" / "report.md").exists()
-    findings = json.loads((case_dir / "report" / "findings.json").read_text(encoding="utf-8"))
+    assert (case_dir / "07_reports" / "final" / "report.md").exists()
+    findings = json.loads((case_dir / "07_reports" / "final" / "findings.json").read_text(encoding="utf-8"))
     assert len(findings) >= 1 and all(f["event_ids"] for f in findings)
 
 
@@ -227,7 +227,7 @@ def test_default_relative_cases_dir_gives_absolute_step_paths(env, monkeypatch):
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     res = _run(cfg, "--case", "rel", str(ev))
     assert res.exit_code == 0, res.output
-    arts = json.loads((tmp_path / "cases" / "rel" / "state" / "artifacts.json").read_text(encoding="utf-8"))
+    arts = json.loads((tmp_path / "cases" / "rel" / "_system" / "state" / "artifacts.json").read_text(encoding="utf-8"))
     a = arts["E001"]["ctx"]
     assert Path(a["work_dir"]).is_absolute() and Path(a["case_dir"]).is_absolute()
 
@@ -247,13 +247,13 @@ def test_changed_evidence_is_rehashed_and_reparsed(env, monkeypatch):
     os.utime(ev, ns=(st + 10**9, st + 10**9))
     res = _run(cfg, "--case", "t 1", str(ev))
     assert res.exit_code == 0, res.output
-    m = json.loads((case_dir / "manifest.json").read_text(encoding="utf-8"))
+    m = json.loads((case_dir / "_system" / "manifest.json").read_text(encoding="utf-8"))
     assert m["items"][0]["sha256"] == hashlib.sha256(ev.read_bytes()).hexdigest()
-    recs = [json.loads(l) for l in (case_dir / "custody.log").read_text(encoding="utf-8").splitlines()]
+    recs = [json.loads(l) for l in (case_dir / "01_evidence" / "custody.log").read_text(encoding="utf-8").splitlines()]
     assert [r["args"] for r in recs if r["action"] == "evidence_changed"] == [["E001", ev.name]]
     parses = [r for r in recs if r["action"] == "parse"]
     assert len(parses) == 4  # both steps ran again on the second run
-    con = __import__("duckdb").connect(str(case_dir / "case.duckdb"))
+    con = __import__("duckdb").connect(str(case_dir / "_system" / "case.duckdb"))
     try:
         assert con.execute("SELECT count(*) FROM events").fetchone()[0] == 3
         # I3: the finding verified on run 1 cited ids that were reloaded -> rejected, report still written
@@ -264,7 +264,7 @@ def test_changed_evidence_is_rehashed_and_reparsed(env, monkeypatch):
 
 def _findings(case_dir):
     import duckdb
-    con = duckdb.connect(str(case_dir / "case.duckdb"))
+    con = duckdb.connect(str(case_dir / "_system" / "case.duckdb"))
     try:
         return con.execute("SELECT title, status, round FROM findings ORDER BY id").fetchall()
     finally:
@@ -331,7 +331,7 @@ def test_default_config_is_repo_config_not_cwd(env, monkeypatch, tmp_path_factor
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     res = CliRunner().invoke(app, ["run", "--case", "c", str(ev)])
     assert res.exit_code == 0, res.output
-    assert (elsewhere / "cases" / "c" / "report" / "report.md").exists()
+    assert (elsewhere / "cases" / "c" / "07_reports" / "final" / "report.md").exists()
 
 
 def test_default_config_dir_resolution(tmp_path, monkeypatch):

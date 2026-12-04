@@ -11,7 +11,7 @@ from dfir import cli
 
 def load_activity(case_dir):
     out = []
-    for ln in (case_dir / "activity.jsonl").read_text(encoding="utf-8").splitlines():
+    for ln in (case_dir / "logs" / "activity.jsonl").read_text(encoding="utf-8").splitlines():
         try:
             out.append(json.loads(ln))
         except ValueError:
@@ -20,7 +20,7 @@ def load_activity(case_dir):
 
 
 def custody_lines(case_dir):
-    return [json.loads(l) for l in (case_dir / "custody.log").read_text(encoding="utf-8").splitlines()]
+    return [json.loads(l) for l in (case_dir / "01_evidence" / "custody.log").read_text(encoding="utf-8").splitlines()]
 
 
 @pytest.fixture
@@ -138,7 +138,7 @@ def test_log_write_failure_adds_one_limitation(env, monkeypatch):
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     res = _run(cfg, "--case", "t 1", str(ev))
     assert res.exit_code == 0, res.output
-    lims = (tmp_path / "cases" / "t 1" / "report" / "report.md").read_text(
+    lims = (tmp_path / "cases" / "t 1" / "07_reports" / "final" / "report.md").read_text(
         encoding="utf-8").split("## Limitations", 1)[1]
     assert lims.count("activity log write failed: disk full") == 1
 
@@ -153,7 +153,7 @@ def test_every_case_file_is_declared(run_cli_fake):
            and not p.name.endswith(".duckdb.wal"):
             assert str(p.resolve()) in logged, f"not in activity log: {p}"
     for name in ["activity_log.csv", "activity_log.md", "phase_logs.zip"]:
-        assert (case_dir / "report" / name).exists()
+        assert (case_dir / "07_reports" / "final" / name).exists()
     exports = {r["outputs"][0]["file"]: r for r in recs if r["kind"] == "artifact_written"
                and r["outputs"] and r["outputs"][0]["file"] in
                {"activity_log.csv", "activity_log.md", "phase_logs.zip"}}
@@ -172,7 +172,7 @@ def test_every_case_file_is_declared(run_cli_fake):
         "custody.log", "phase.jsonl", "phase.log"] and pit
     db = [r for r in recs if r["kind"] == "artifact_written" and r["action"] == "db"]
     assert len(db) == 1 and db[0]["outputs"][0]["format"] == "duckdb" and db[0]["phase"] == "reporting"
-    dbf = case_dir / "case.duckdb"  # hashed after the last connection closed: describes the final file
+    dbf = case_dir / "_system" / "case.duckdb"  # hashed after the last connection closed: describes the final file
     assert db[0]["outputs"][0]["sha256"] == hashlib.sha256(dbf.read_bytes()).hexdigest()
     assert db[0]["outputs"][0]["size_bytes"] == dbf.stat().st_size
     assert db[0]["seq"] > max(r["seq"] for r in recs if r["kind"] == "finding_verified" or
@@ -203,7 +203,7 @@ def test_rerun_appends_phase_logs_with_run_header(env, monkeypatch):
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     case_dir = tmp_path / "cases" / "t 1"
     assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
-    first = {ph: (ph / "phase.log").read_text(encoding="utf-8") for ph in (case_dir / "logs").iterdir()}
+    first = {ph: (ph / "phase.log").read_text(encoding="utf-8") for ph in (case_dir / "logs").iterdir() if ph.is_dir()}
     assert len(first) == 5
     assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
     recs = load_activity(case_dir)
@@ -232,7 +232,7 @@ def test_db_declared_when_report_fails(env, monkeypatch):
     case_dir = tmp_path / "cases" / "t 1"
     db = [r for r in load_activity(case_dir) if r["action"] == "db"]
     assert len(db) == 1 and db[0]["outputs"][0]["sha256"] == hashlib.sha256(
-        (case_dir / "case.duckdb").read_bytes()).hexdigest()
+        (case_dir / "_system" / "case.duckdb").read_bytes()).hexdigest()
 
 
 # --- final review fixes ------------------------------------------------------------------
@@ -244,8 +244,8 @@ def _open_starts(recs):
 
 # Files whose content legitimately continues after the record that declares them (M1). They
 # are flagged ``point_in_time`` in that record; every other logged file must still match.
-POINT_IN_TIME = {"logs/5-reporting/phase.log", "logs/5-reporting/phase.jsonl", "custody.log",
-                 "report/activity_log.csv", "report/activity_log.md", "report/phase_logs.zip"}
+POINT_IN_TIME = {"logs/5-reporting/phase.log", "logs/5-reporting/phase.jsonl", "01_evidence/custody.log",
+                 "07_reports/final/activity_log.csv", "07_reports/final/activity_log.md", "07_reports/final/phase_logs.zip"}
 
 
 def test_latest_logged_hash_matches_every_file(env, monkeypatch):

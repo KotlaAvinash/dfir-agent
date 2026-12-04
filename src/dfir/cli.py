@@ -127,7 +127,7 @@ def run(
         if not any(l.startswith("activity log write failed") for l in limitations):
             limitations.append(msg)  # once per run
 
-    activity = ActivityLog(the_case.dir, new_run_id(_existing_run_ids(the_case.dir / "activity.jsonl")),
+    activity = ActivityLog(the_case.dir, new_run_id(_existing_run_ids(the_case.activity_path)),
                            on_error=on_log_error)
     exit_code = 0
     interrupted: str | None = None
@@ -428,14 +428,14 @@ def _write_activity_exports(the_case: Case, activity: ActivityLog) -> None:
     try:
         logs: list = []
         for ph, d in PHASE_DIRS.items():
-            pdir = the_case.dir / "logs" / d
+            pdir = the_case.logs_dir / d
             for name, fmt in (("phase.log", "text"), ("phase.jsonl", "jsonl")):
                 if (pdir / name).is_file():
                     f = describe_file(pdir / name, fmt)
                     f.point_in_time = ph == "reporting"  # this record itself is appended to it
                     logs.append(f)
         for sub in ("3-examination/tools", "4-analysis/agents"):
-            logs += [describe_file(p, "text") for p in sorted((the_case.dir / "logs" / sub).glob("*.log"))
+            logs += [describe_file(p, "text") for p in sorted((the_case.logs_dir / sub).glob("*.log"))
                      if p.is_file()]
         if the_case.custody_path.is_file():
             f = describe_file(the_case.custody_path, "jsonl")

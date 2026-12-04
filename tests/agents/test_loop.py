@@ -173,7 +173,7 @@ from dfir.activity import ActivityLog  # noqa: E402
 
 def load_activity(case_dir):
     out = []
-    for ln in (case_dir / "activity.jsonl").read_text(encoding="utf-8").splitlines():
+    for ln in (case_dir / "logs" / "activity.jsonl").read_text(encoding="utf-8").splitlines():
         try:
             out.append(json.loads(ln))
         except ValueError:
@@ -260,4 +260,4 @@ def test_record_finding_logs_finding_recorded(con, tmp_path):
 def test_no_activity_keeps_old_behaviour(tb, tmp_path):
     r = run_agent(FakeModel([use(finding()), Turn("x")]), "s", "t", tb, 10, tmp_path / "t.jsonl")
     assert r.status == "done"
-    assert not (tmp_path / "activity.jsonl").exists() and not (tmp_path / "logs").exists()
+    assert not (tmp_path / "logs" / "activity.jsonl").exists() and not (tmp_path / "logs").exists()

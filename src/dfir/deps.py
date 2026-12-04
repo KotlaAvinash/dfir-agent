@@ -18,6 +18,18 @@ from typing import Callable
 from dfir.settings import Settings
 
 HAYABUSA_REPO = "Yamato-Security/hayabusa"
+HAYABUSA_TAG = "v4.5.1"  # pinned release (the parser targets 4.5.1's dfir-timeline CLI)
+HTTP_TIMEOUT_S = 60  # per request (connect / read); never hang an unattended run
+
+# Must match pyproject.toml [project].dependencies (asserted by tests).
+PINS = {
+    "dissect": "dissect>=3.22,<3.23",
+    "duckdb": "duckdb>=2.0.1,<3",
+    "pyyaml": "pyyaml>=6.0,<7",
+    "typer": "typer>=0.29,<0.30",
+    "anthropic": "anthropic>=2.17,<3",
+    "openai": "openai>=3.63,<4",
+}
 
 
 @dataclass
@@ -73,20 +85,21 @@ def fix_missing(settings: Settings, deps: list[Dependency] | None = None) -> lis
 
 def _open(opener, url: str):
     req = urllib.request.Request(url, headers={"User-Agent": "dfir-install"})
-    return opener(req)
+    return opener(req, timeout=HTTP_TIMEOUT_S)
 
 
 def download_release_asset(repo: str, asset_pattern: str, dest: Path,
-                           opener=urllib.request.urlopen) -> Path:
-    """Download the latest GitHub release asset whose name matches the regex `asset_pattern` into `dest`."""
+                           opener=urllib.request.urlopen, tag: str | None = None) -> Path:
+    """Download the asset matching regex `asset_pattern` of release `tag` (latest if None) into `dest`."""
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
-    with _open(opener, f"https://api.github.com/repos/{repo}/releases/latest") as resp:
+    which = f"tags/{tag}" if tag else "latest"
+    with _open(opener, f"https://api.github.com/repos/{repo}/releases/{which}") as resp:
         release = json.loads(resp.read().decode("utf-8"))
     pat = re.compile(asset_pattern)
     asset = next((a for a in release.get("assets", []) if pat.search(a["name"])), None)
     if asset is None:
-        raise RuntimeError(f"no asset matching {asset_pattern!r} in latest release of {repo}")
+        raise RuntimeError(f"no asset matching {asset_pattern!r} in release {tag or 'latest'} of {repo}")
     out = dest / Path(asset["name"]).name
     with _open(opener, asset["browser_download_url"]) as resp:
         out.write_bytes(resp.read())
@@ -98,7 +111,7 @@ def _detect_os() -> str:
 
 
 def install_hayabusa_into(dest: Path, opener=urllib.request.urlopen, os_name: str | None = None) -> Path:
-    """Download the latest Hayabusa release into `dest`, extract it and normalise the exe name."""
+    """Download the pinned Hayabusa release into `dest`, extract it and normalise the exe name."""
     os_name = os_name or _detect_os()
     if os_name == "windows":
         pattern, exe_glob, final = r"win-x64\.zip$", "hayabusa*-win-x64*.exe", "hayabusa.exe"
@@ -109,7 +122,8 @@ def install_hayabusa_into(dest: Path, opener=urllib.request.urlopen, os_name: st
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
-        archive = download_release_asset(HAYABUSA_REPO, pattern, Path(tmp), opener=opener)
+        archive = download_release_asset(HAYABUSA_REPO, pattern, Path(tmp), opener=opener,
+                                         tag=HAYABUSA_TAG)
         with zipfile.ZipFile(archive) as zf:
             zf.extractall(dest)
     found = next(iter(sorted(dest.rglob(exe_glob))), None)
@@ -149,7 +163,7 @@ def _package_dep(name: str, module: str) -> Dependency:
             return ToolCheck(name, False, f"import failed: {e}")
 
     def install(settings: Settings) -> None:
-        r = subprocess.run([sys.executable, "-m", "pip", "install", name],
+        r = subprocess.run([sys.executable, "-m", "pip", "install", PINS.get(name, name)],
                            capture_output=True, text=True, timeout=1800)
         if r.returncode != 0:
             raise RuntimeError(f"pip install {name} failed (exit {r.returncode}): {r.stderr.strip()[-300:]}")

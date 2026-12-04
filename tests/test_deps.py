@@ -54,12 +54,14 @@ def _stub_opener(zip_bytes, asset_name):
         def __exit__(self, *a):
             self.close()
 
-    def opener(req):
+    def opener(req, timeout=None):
         url = getattr(req, "full_url", req)
-        if url.endswith("/releases/latest"):
+        opener.timeouts.append(timeout)
+        if url.endswith(f"/releases/tags/{deps.HAYABUSA_TAG}"):
             return Resp(json.dumps(release).encode())
         assert url == "https://x/asset.zip"
         return Resp(zip_bytes)
+    opener.timeouts = []
     return opener
 
 
@@ -121,3 +123,31 @@ def test_registry_covers_pyproject_runtime_deps():
     data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     names = {re.split(r"[<>=!~\[ ;]", d, 1)[0].lower() for d in data["project"]["dependencies"]}
     assert names <= {d.name for d in REGISTRY}
+
+
+def test_hayabusa_release_is_pinned_and_downloads_time_out(tmp_path):
+    # I6: a pinned release tag, not "latest"; I9: every request has a timeout.
+    assert deps.HAYABUSA_TAG == "v4.5.1"
+    z = _zip(["hayabusa-4.5.1-win-x64.exe"])
+    stub = _stub_opener(z, "hayabusa-4.5.1-win-x64.zip")
+    install_hayabusa_into(tmp_path / "h", opener=stub, os_name="windows")
+    assert len(stub.timeouts) == 2 and all(t and t <= 120 for t in stub.timeouts)
+
+
+def test_pyproject_runtime_deps_are_bounded():
+    root = Path(__file__).resolve().parents[1]
+    data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    for d in data["project"]["dependencies"] + data["project"]["optional-dependencies"]["dev"]:
+        assert ">=" in d and "<" in d, d
+    pins = {re.split(r"[<>=!~\[ ;]", d, 1)[0].lower(): d for d in data["project"]["dependencies"]}
+    assert pins == deps.PINS
+
+
+def test_package_installer_installs_pinned_spec(monkeypatch):
+    import subprocess
+    seen = []
+    monkeypatch.setattr(deps.subprocess, "run",
+                        lambda argv, **kw: seen.append(argv) or subprocess.CompletedProcess(argv, 0, "", ""))
+    dep = next(d for d in REGISTRY if d.name == "duckdb")
+    dep.install(Settings(workers=1, tools={}))
+    assert seen[0][-1] == deps.PINS["duckdb"] and "<" in seen[0][-1]

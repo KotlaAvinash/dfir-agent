@@ -7,10 +7,18 @@ name = "dfir"
 version = "0.1.0"
 description = "Autonomous DFIR agent"
 requires-python = ">=3.11,<3.14"
-dependencies = ["dissect", "duckdb", "pyyaml", "typer", "anthropic", "openai"]
+# Compatible-release bounds around the tested versions (exact versions: requirements.lock).
+dependencies = [
+    "dissect>=3.22,<3.23",
+    "duckdb>=2.0.1,<3",
+    "pyyaml>=6.0,<7",
+    "typer>=0.29,<0.30",
+    "anthropic>=2.17,<3",
+    "openai>=3.63,<4",
+]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest>=9,<10"]
 
 [project.scripts]
 dfir = "dfir.cli:app"

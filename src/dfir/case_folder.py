@@ -19,6 +19,7 @@ class FolderCheck:
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     resume: bool = False
+    in_repo: bool = False
 
 
 def repo_root() -> Path | None:
@@ -65,7 +66,9 @@ def check_case_folder(folder: Path, evidence: list[Path], repo_root: Path | None
     errors: list[str] = []
     warnings: list[str] = []
     resume = False
+    in_repo = False
     f = _norm(folder)
+    ev_norm = [_norm(ev) for ev in evidence]
     for ev in evidence:
         e = _norm(ev)
         if _inside(f, e):
@@ -80,12 +83,16 @@ def check_case_folder(folder: Path, evidence: list[Path], repo_root: Path | None
         elif any(Path(folder).iterdir()):
             errors.append(f"{folder} is not a dfir case folder (not empty, no case.json)")
     if repo_root is not None and _inside(f, _norm(repo_root)):
+        in_repo = True
         warnings.append(f"{REPO_WARNING} ({repo_root}); case data would sit next to the code")
     anc = _existing_ancestor(Path(folder))
-    try:
-        _probe_writable(anc)
-    except OSError as e:
-        errors.append(f"cannot write to {anc}: {type(e).__name__}: {e}")
+    if errors or any(_inside(_norm(anc), e) for e in ev_norm):
+        pass  # never write (even a probe file) into or next to evidence, or into a refused folder
+    else:
+        try:
+            _probe_writable(anc)
+        except OSError as e:
+            errors.append(f"cannot write to {anc}: {type(e).__name__}: {e}")
     try:
         free = shutil.disk_usage(anc).free
     except OSError:
@@ -96,4 +103,4 @@ def check_case_folder(folder: Path, evidence: list[Path], repo_root: Path | None
         elif free < evidence_bytes:
             warnings.append(f"free space on {anc} ({free // GIB} GiB) is less than the evidence size "
                             f"({evidence_bytes // GIB} GiB); extraction may fill the disk")
-    return FolderCheck(not errors, errors, warnings, resume)
+    return FolderCheck(not errors, errors, warnings, resume, in_repo)

@@ -22,7 +22,7 @@ from dfir.activity_export import (export_csv, export_md, inventory_undeclared, l
 from dfir.agents.lead import run_lead
 from dfir.agents.loop import AgentResult
 from dfir.case import Case
-from dfir.case_folder import (REPO_WARNING, check_case_folder, default_case_folder, default_cases_root,
+from dfir.case_folder import (check_case_folder, default_case_folder, default_cases_root,
                               repo_root)
 from dfir.custody import Custody
 from dfir.deps import fix_missing
@@ -201,7 +201,7 @@ def run(
         if interactive:
             if not typer.confirm(f"warning: {w}. Continue?", default=False):
                 errors.append(f"declined: {w}")
-        elif w.startswith(REPO_WARNING):
+        elif check.in_repo and w is check.warnings[0]:  # the repo warning is always first
             errors.append(w)
         else:
             _say(f"warning: {w}")

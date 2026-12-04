@@ -106,3 +106,27 @@ def test_default_folder_outside_repo(tmp_path, monkeypatch):
     monkeypatch.setattr(case_folder, "repo_root", lambda: None)
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     assert default_case_folder(s, "c1") == tmp_path / "home" / "dfir-cases" / "c1"
+
+
+def test_probe_never_runs_near_evidence_or_for_refused_folder(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(case_folder, "_probe_writable", lambda p: calls.append(p))
+    ev = tmp_path / "ev"
+    ev.mkdir()
+    assert not _check(ev / "case", [ev]).ok          # inside evidence: refused, ancestor is ev
+    assert not _check(ev, [ev]).ok                    # equal to evidence
+    assert not _check(tmp_path / "x", [tmp_path / "x" / "d.dd"]).ok  # contains evidence
+    f = tmp_path / "foreign"
+    f.mkdir()
+    (f / "a").write_text("x", encoding="utf-8")
+    assert not _check(f).ok                           # refused by rule 5
+    assert calls == []
+    assert _check(tmp_path / "fine", [ev]).ok
+    assert len(calls) == 1
+
+
+def test_in_repo_flag(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert _check(repo / "c", [], repo).in_repo
+    assert not _check(tmp_path / "c", [], repo).in_repo

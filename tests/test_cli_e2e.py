@@ -423,3 +423,50 @@ def test_corrupt_case_json_exit_2(env):
     (bad / "case.json").write_text("{not json", encoding="utf-8")
     res = _run(cfg, "--case-dir", str(bad), str(ev))
     assert res.exit_code == 2
+
+
+def test_layout1_case_json_reaches_layout_error_exit_2(env):
+    tmp_path, ev, brief, cfg = env
+    old = tmp_path / "old1"
+    old.mkdir()
+    (old / "case.json").write_text('{"layout": 1}', encoding="utf-8")
+    res = _run(cfg, "--case-dir", str(old), str(ev))
+    assert res.exit_code == 2
+    assert "layout" in res.stderr
+    assert not (old / "00_brief").exists()
+
+
+def test_non_interactive_inside_repo_is_error(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(cli, "repo_root", lambda: repo)
+    res = _run(cfg, "--case-dir", str(repo / "c"), str(ev))
+    assert res.exit_code == 2
+    assert "repository" in res.stderr
+    assert not (repo / "c").exists()
+
+
+def test_interactive_declined_warning_exit_2(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(cli, "repo_root", lambda: repo)
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    res = CliRunner().invoke(app, ["run", "--config", str(cfg), str(ev)],
+                             input=f"c1\n{repo / 'c1'}\n\nn\n")
+    assert res.exit_code == 2, res.output
+    assert not (repo / "c1").exists()
+
+
+def test_non_interactive_space_warning_continues(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    import shutil
+    from collections import namedtuple
+    U = namedtuple("U", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: U(0, 0, 5 << 30))
+    monkeypatch.setattr(cli, "_evidence_bytes", lambda paths: 10 << 30)
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case-dir", str(tmp_path / "lowspace"), str(ev))
+    assert res.exit_code == 0, res.output
+    assert "warning:" in res.stderr and "free space" in res.stderr

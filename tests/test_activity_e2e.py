@@ -1,0 +1,134 @@
+"""End-to-end activity logging for `dfir run`: phases, identification, preservation, failure, reruns."""
+import hashlib
+import json
+
+import pytest
+
+from test_cli_e2e import _good_model, _router, _run, env  # noqa: F401  (env is a fixture)
+
+from dfir import cli
+
+
+def load_activity(case_dir):
+    out = []
+    for ln in (case_dir / "activity.jsonl").read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(ln))
+        except ValueError:
+            continue
+    return out
+
+
+def custody_lines(case_dir):
+    return [json.loads(l) for l in (case_dir / "custody.log").read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.fixture
+def run_cli_fake(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case", "t 1", "--brief", str(brief), str(ev))
+    assert res.exit_code == 0, res.output
+    return tmp_path / "cases" / "t 1", res
+
+
+def test_phases_and_identification_logged(run_cli_fake):
+    case_dir, _ = run_cli_fake
+    recs = load_activity(case_dir)
+    kinds = [(r["phase"], r["kind"]) for r in recs]
+    for ph in ["identification", "preservation", "examination", "analysis", "reporting"]:
+        assert (ph, "phase_started") in kinds and (ph, "phase_finished") in kinds
+    ident = [r for r in recs if r["phase"] == "identification" and r["action"] == "identify"]
+    assert ident and ident[0]["details"]["kind"] and ident[0]["details"]["playbook"] is not None
+    assert ident[0]["evidence_id"] == "E001" and "→" in ident[0]["message"]
+    assert {"kind", "encrypted", "notes", "playbook", "status", "size", "segments"} <= set(ident[0]["details"])
+    assert recs[-1]["kind"] == "run_finished" and recs[-1]["status"] == "done"
+    assert recs[-1]["details"] == {"exit_code": 0}
+    opened = [r for r in recs if r["kind"] == "case_opened"][0]
+    assert [o["file"] for o in opened["outputs"]] == ["brief.md"] and opened["outputs"][0]["format"] == "md"
+    assert any(r["kind"] == "run_started" for r in recs)
+    man = [r for r in recs if r["kind"] == "artifact_written" and r["phase"] == "identification"]
+    assert man and man[0]["outputs"][0]["format"] == "json"
+    idf = [r for r in recs if r["phase"] == "identification" and r["kind"] == "phase_finished"][0]
+    assert idf["details"] == {"items": 1, "routed": 1, "unsupported": 0, "encrypted": 0}
+    # pipeline-written custody lines (parse, hash steps...) get activity_seq in Task 3
+    lines = [l for l in custody_lines(case_dir) if l["action"] in
+             {"case_opened", "intake", "hash", "evidence_changed", "stage_failed", "report"}]
+    assert {l["action"] for l in lines} >= {"case_opened", "intake", "report"}
+    for line in lines:
+        assert "activity_seq" in line
+    seqs = {r["seq"] for r in recs}
+    assert all(l["activity_seq"] in seqs for l in lines)
+
+
+def test_unsupported_item_hash_logged_under_preservation(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    txt = tmp_path / "evidence dir" / "notes.txt"
+    txt.write_text("just some text\n", encoding="utf-8")
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case", "t 1", str(txt)).exit_code == 0
+    recs = load_activity(tmp_path / "cases" / "t 1")
+    h = [r for r in recs if r["phase"] == "preservation" and r["action"] == "hash"
+         and r["kind"] == "step_finished"]
+    assert len(h) == 1
+    sha = hashlib.sha256(txt.read_bytes()).hexdigest()
+    assert h[0]["details"]["sha256"] == sha and h[0]["details"]["segments"] == 1
+    assert h[0]["details"]["bytes"] == txt.stat().st_size and h[0]["actor"] == "tool:dfir-hash"
+    assert h[0]["inputs"] == [{"path": str(txt.resolve()), "evidence_id": "E001"}]
+    hl = [l for l in custody_lines(tmp_path / "cases" / "t 1") if l["action"] == "hash"]
+    assert hl[0]["activity_seq"] == h[0]["seq"]
+
+
+def test_stage_failure_is_logged(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+
+    def explode(*a, **k):
+        raise RuntimeError("kaboom")
+    monkeypatch.setattr(cli, "run_pipeline", explode)
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    recs = load_activity(tmp_path / "cases" / "t 1")
+    f = [r for r in recs if r["kind"] == "stage_failed"]
+    assert len(f) == 1 and f[0]["status"] == "failed" and "kaboom" in f[0]["error"]
+    assert f[0]["phase"] == "examination" and f[0]["action"] == "pipeline"
+    assert recs[-1]["kind"] == "run_finished"
+
+
+def test_run_finished_lands_on_exit_1(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+
+    def boom(*a, **k):
+        raise RuntimeError("no report")
+    monkeypatch.setattr(cli, "write_report", boom)
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case", "t 1", str(ev))
+    assert res.exit_code == 1
+    last = load_activity(tmp_path / "cases" / "t 1")[-1]
+    assert last["kind"] == "run_finished" and last["status"] == "failed"
+    assert last["details"] == {"exit_code": 1}
+
+
+def test_rerun_new_run_id_seq_continues(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    recs = load_activity(tmp_path / "cases" / "t 1")
+    seqs = [r["seq"] for r in recs]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+    run_ids = [r["run_id"] for r in recs if r["kind"] == "run_started"]
+    assert len(run_ids) == 2 and run_ids[0] != run_ids[1]
+    assert {r["run_id"] for r in recs} == set(run_ids)
+
+
+def test_log_write_failure_adds_one_limitation(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    from dfir import activity
+    monkeypatch.setattr(activity.ActivityLog, "_append",
+                        lambda self, p, l: (_ for _ in ()).throw(OSError("disk full")))
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case", "t 1", str(ev))
+    assert res.exit_code == 0, res.output
+    lims = (tmp_path / "cases" / "t 1" / "report" / "report.md").read_text(
+        encoding="utf-8").split("## Limitations", 1)[1]
+    assert lims.count("activity log write failed: disk full") == 1

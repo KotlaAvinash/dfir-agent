@@ -463,3 +463,20 @@ def test_forget_evidence_removes_read_only_extracted_tree(env):
     keep.mkdir()
     runner.forget_evidence(case, "E001", "E001_HOST1")
     assert not (case.extracted_dir / "E001_HOST1").exists() and keep.is_dir()
+
+
+def test_forget_evidence_clears_parsed_and_detections_and_renames_locked(env, monkeypatch):
+    case, *_ = env
+    for base in (case.extracted_dir, case.parsed_dir, case.detections_dir):
+        (base / "E001_HOST1").mkdir(parents=True)
+        (base / "E001_HOST1" / "f.csv").write_text("x", encoding="utf-8")
+    assert runner.forget_evidence(case, "E001", "E001_HOST1") == []
+    for base in (case.extracted_dir, case.parsed_dir, case.detections_dir):
+        assert not (base / "E001_HOST1").exists()
+    # a tree that cannot be deleted is renamed aside, with a note, and nothing raises
+    (case.extracted_dir / "E001_HOST1").mkdir(parents=True)
+    monkeypatch.setattr(runner, "_rmtree_force", lambda p: (_ for _ in ()).throw(PermissionError("locked")))
+    notes = runner.forget_evidence(case, "E001", "E001_HOST1")
+    assert len(notes) == 1 and "renamed to E001_HOST1.stale-" in notes[0]
+    assert not (case.extracted_dir / "E001_HOST1").exists()
+    assert any(p.name.startswith("E001_HOST1.stale-") for p in case.extracted_dir.iterdir())

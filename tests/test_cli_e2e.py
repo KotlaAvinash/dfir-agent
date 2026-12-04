@@ -634,3 +634,24 @@ def test_case_at_oserror_is_clean_exit_2(env, monkeypatch):
     res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
     assert res.exit_code == 2, res.output
     assert "cannot create the case folder" in res.output
+
+
+def test_stale_exports_removed_and_logged(env, monkeypatch):
+    # I2: leftovers from an earlier run must not look current.
+    tmp_path, ev, brief, cfg = env
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
+    case_dir = tmp_path / "cases" / "t 1"
+    stale = case_dir / "04_detections" / "OLD" / "hayabusa.csv"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("x", encoding="utf-8")
+    stale2 = case_dir / "05_timeline" / "by-host" / "vanished.csv"
+    stale2.parent.mkdir(parents=True, exist_ok=True)
+    stale2.write_text("x", encoding="utf-8")
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
+    assert not stale.exists() and not stale2.exists()
+    assert (case_dir / "03_parsed" / "_index.csv").is_file()
+    recs = [json.loads(l) for l in (case_dir / "logs" / "activity.jsonl").read_text(encoding="utf-8").splitlines()]
+    rm = [r for r in recs if r.get("action") == "stale_removed" and r.get("details", {}).get("removed")]
+    assert rm and any("vanished.csv" in p for p in rm[-1]["details"]["removed"])

@@ -274,3 +274,32 @@ def test_timeline_commit_failure_aborts_the_rest_and_reports_committed(env, monk
     assert not list(case.timeline_dir.rglob("*.tmp"))
     on_disk = sorted(p.name for p in case.timeline_dir.rglob("*.csv"))
     assert on_disk == sorted(Path(o.path).name for o in seen) == ["super-timeline.csv"]
+
+
+def test_prune_stale_exports_removes_unwritten_csvs_only(tmp_path):
+    from dfir.activity import describe_file
+    from dfir.export.parsed import prune_stale_exports
+    case = Case.at(tmp_path / "case")
+    keep = case.parsed_dir / "L" / "other" / "keep.csv"
+    stale = case.parsed_dir / "L" / "other" / "gone.csv"
+    stale_det = case.detections_dir / "L" / "hayabusa.csv"
+    stale_tl = case.timeline_dir / "by-host" / "oldhost.csv"
+    note = case.parsed_dir / "L" / "other" / "notes.txt"
+    for p in (keep, stale, stale_det, stale_tl, note):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x", encoding="utf-8")
+    import os, stat
+    os.chmod(stale, stat.S_IREAD)
+    removed = prune_stale_exports(case, [describe_file(keep, "csv")])
+    assert sorted(Path(r).name for r in removed) == ["gone.csv", "hayabusa.csv", "oldhost.csv"]
+    assert keep.exists() and note.exists()
+    assert not stale.exists() and not stale_det.exists() and not stale_tl.exists()
+    assert not stale_det.parent.exists()  # emptied folder is tidied
+
+
+def test_parsed_index_rewritten_when_empty(tmp_path):
+    case = Case.at(tmp_path / "case")
+    (case.parsed_dir / "_index.csv").write_text("evidence_id\nE001\n", encoding="utf-8")
+    write_parsed_index(case, [])
+    lines = (case.parsed_dir / "_index.csv").read_text(encoding="utf-8-sig").splitlines()
+    assert lines == ["evidence_id,label,category,artifact,path,rows,sha256,tool"]

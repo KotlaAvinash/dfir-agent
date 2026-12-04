@@ -28,7 +28,7 @@ from dfir.custody import Custody
 from dfir.deps import fix_missing
 from dfir.export.readme import write_case_readme
 from dfir.export.parsed import (export_detections, export_parsed, export_timeline,
-                                write_parsed_index)
+                                write_parsed_index, prune_stale_exports)
 from dfir.doctor import run_doctor
 from dfir.intake.hashing import hash_files
 from dfir.intake.labels import assign_labels
@@ -467,8 +467,11 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
 
     def export() -> None:
         """03_parsed / 04_detections / 05_timeline CSVs, written with the loader-type connection."""
+        written: list = []
+
         def declarer(name: str):  # per file, as each is committed: a later failure leaves none undeclared
             def declare(f) -> None:
+                written.append(f)
                 activity.event("examination", "artifact_written", "system:export", name,
                                outputs=[f], message=f"{name}: {f.file}")
             return declare
@@ -476,12 +479,19 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
         con = open_store(the_case.db_path)
         try:
             parsed = export_parsed(con, the_case, manifest, settings, on_file=declarer("parsed"))
-            if parsed:
-                declarer("parsed_index")(write_parsed_index(the_case, parsed))
+            declarer("parsed_index")(write_parsed_index(the_case, parsed))  # also when empty
             export_detections(con, the_case, manifest, on_file=declarer("detections"))
             export_timeline(con, the_case, manifest, on_file=declarer("timeline"))
         finally:
             con.close()
+        removed = prune_stale_exports(the_case, written)  # only after every export succeeded
+        if removed:
+            activity.event("examination", "artifact_written", "system:export", "stale_removed",
+                           message=f"{len(removed)} stale export file(s) removed",
+                           details={"removed": removed})
+            for r in removed:
+                if "(not removed:" in r:
+                    limitations.append(f"stale export file left in place: {r}")
 
     stage("export", export)
     end("examination", "failed" if failed_stages & {"pipeline", "export"} else "done",

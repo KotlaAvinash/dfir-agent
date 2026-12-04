@@ -329,3 +329,30 @@ def write_parsed_index(case: Case, files: list[OutputFile]) -> OutputFile:
         out.abort()
         raise
     return out.commit()
+
+
+def prune_stale_exports(case: Case, written: list[OutputFile]) -> list[str]:
+    """Delete every ``*.csv`` under 03_parsed, 04_detections and 05_timeline that this run did not
+    write (an artifact, channel, host or detection source that is gone). Returns the removed paths;
+    a file that cannot be removed is left and reported as ``"<path> (not removed: <error>)"``."""
+    import stat
+    keep = {os.path.normcase(str(Path(f.path).resolve())) for f in written}
+    removed: list[str] = []
+    for base in (case.parsed_dir, case.detections_dir, case.timeline_dir):
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*.csv")):
+            if os.path.normcase(str(p.resolve())) in keep:
+                continue
+            try:
+                os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+                p.unlink()
+                removed.append(str(p))
+            except OSError as e:
+                removed.append(f"{p} (not removed: {type(e).__name__}: {e})")
+        for d in sorted((x for x in base.rglob("*") if x.is_dir()), reverse=True):
+            try:
+                d.rmdir()  # empty leftovers only
+            except OSError:
+                pass
+    return removed

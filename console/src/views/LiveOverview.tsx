@@ -1,4 +1,4 @@
-import { memo, useCallback } from "react";
+import { memo, useCallback, useRef, useState } from "react";
 import type { ActivityRecord, ConnectionState, Finding } from "../api/types";
 import { agentFeed, type RunningTool } from "../live/records";
 import { useLiveActivity } from "../live/useLiveActivity";
@@ -106,6 +106,39 @@ function Slot({ index, tool }: { index: number; tool: RunningTool | null }) {
   );
 }
 
+/**
+ * Hold policy for the newest-first feed. Browsers do not scroll-anchor at scrollTop 0, so rows
+ * inserted at the top would move under the pointer and a click could land on the wrong row.
+ * While the pointer is over the feed, or the reader has scrolled away from the top, records
+ * newer than `frozenAt` are held back (counted, not inserted). Moving the pointer out while at
+ * the top, or showing them explicitly, inserts them.
+ */
+function useFeedHold(newestSeq: number) {
+  const newest = useRef(newestSeq);
+  newest.current = newestSeq;
+  const flags = useRef({ over: false, away: false });
+  const listRef = useRef<HTMLUListElement>(null);
+  const [frozenAt, setFrozenAt] = useState<number | null>(null);
+
+  const apply = (over: boolean, away: boolean) => {
+    flags.current = { over, away };
+    setFrozenAt((f) => (over || away ? (f ?? newest.current) : null));
+  };
+  return {
+    frozenAt,
+    listRef,
+    handlers: {
+      onPointerEnter: () => apply(true, flags.current.away),
+      onPointerLeave: () => apply(false, flags.current.away),
+      onScroll: () => apply(flags.current.over, (listRef.current?.scrollTop ?? 0) > 0),
+    },
+    showNew: () => {
+      if (listRef.current) listRef.current.scrollTop = 0;
+      apply(false, false);
+    },
+  };
+}
+
 const CONNECTION_TEXT: Record<ConnectionState, [string, string]> = {
   connected: ["Live", "ok"],
   reconnecting: ["Reconnecting…", "warn"],
@@ -117,6 +150,9 @@ export function LiveOverview() {
   const live = useLiveActivity();
   const open = useCallback<OpenDrawer>((c) => openDrawer(c), [openDrawer]);
   const feed = agentFeed(live.records, FEED_ROWS);
+  const hold = useFeedHold(feed.length ? feed[0].seq : 0);
+  const shown = hold.frozenAt === null ? feed : feed.filter((r) => r.seq <= hold.frozenAt!);
+  const held = feed.length - shown.length;
 
   if (!detail) return <div className="panel-body">{!loadError && <p className="sub">Loading…</p>}</div>;
 
@@ -181,11 +217,16 @@ export function LiveOverview() {
           <div className="grid g2" style={{ marginTop: 12 }}>
             <div className="card">
               <h3>Live agent feed</h3>
-              {feed.length === 0 ? (
+              {held > 0 && (
+                <button type="button" className="feed-new" onClick={hold.showNew}>
+                  {held} new {held === 1 ? "record" : "records"} — show
+                </button>
+              )}
+              {shown.length === 0 ? (
                 <p className="hint">No agent activity yet.</p>
               ) : (
-                <ul className="feed" aria-label="Live agent feed">
-                  {feed.map((r) => (
+                <ul className="feed" aria-label="Live agent feed" ref={hold.listRef} {...hold.handlers}>
+                  {shown.map((r) => (
                     <FeedRow key={r.seq} record={r} onOpen={open} />
                   ))}
                 </ul>

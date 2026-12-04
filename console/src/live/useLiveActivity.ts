@@ -129,7 +129,21 @@ export function useLiveActivity(): LiveActivity {
   const records = useMemo(() => mergeRecords(page, liveRecords), [page, liveRecords]);
   const running = useMemo(() => deriveRunning(steps, records), [steps, records]);
   const slots = useMemo(() => slotView(running, MIN_SLOTS), [running]);
-  const sortedFindings = useMemo(() => newestFirst(findings), [findings]);
+  // Verifier records update a finding's status live (no refetch needed).
+  const sortedFindings = useMemo(() => {
+    const verdict = new Map<string, { status: Finding["status"]; reason: string | null }>();
+    for (const r of records) {
+      if (r.kind !== "finding_verified") continue;
+      const id = (r.details as { id?: unknown } | null)?.id;
+      if (typeof id !== "string") continue;
+      verdict.set(id, r.status === "failed" ? { status: "rejected", reason: r.error } : { status: "verified", reason: null });
+    }
+    const patched = findings.map((f) => {
+      const v = verdict.get(f.id);
+      return v && (f.status !== v.status || f.reason !== v.reason) ? { ...f, ...v } : f;
+    });
+    return newestFirst(patched);
+  }, [findings, records]);
   const phases = useMemo(() => currentPhases(view?.phases ?? []), [view?.phases]);
 
   // A step the server reports as running has its own count; the live derivation can only differ

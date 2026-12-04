@@ -161,8 +161,8 @@ tr.click:hover td { background: #182330; }
 }
 
 /* feeds and agent colours */
-.feed { font-family: var(--mono); font-size: 12px; max-height: 290px; overflow: auto; }
-.feed { list-style: none; margin: 0; padding: 0; }
+.feed { font-family: var(--mono); font-size: 12px; max-height: 290px; overflow: auto; list-style: none; margin: 0; padding: 0; }
+.feed-new { display: block; width: 100%; margin-bottom: 6px; padding: 4px; background: #0f2c47; color: var(--accent); border: 1px solid #1d4f7d; border-radius: 6px; cursor: pointer; }
 .feed li { padding: 4px 0; border-bottom: 1px dashed #1e2a37; }
 .feed .ts { color: var(--muted); margin-right: 8px; }
 .who { font-weight: 700; }

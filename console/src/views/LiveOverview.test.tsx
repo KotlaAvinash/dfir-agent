@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildFixtureCases, FIXTURE_CASE_ID, LEGACY_CASE_ID } from "../../mock/fixture-case";
@@ -101,11 +101,9 @@ describe("live overview content", () => {
     expect(feedRows().length).toBeGreaterThan(5);
     const findings = within(main).getByLabelText("Latest findings");
     expect(within(findings).getAllByRole("listitem")).toHaveLength(5);
-    const top = fx.findings.find((f) => f.mitre.length > 0)!;
     expect(findings).toHaveTextContent(/T\d{4}/);
     expect(findings).toHaveTextContent(/verified|draft|rejected/i);
     expect(findings).toHaveTextContent(/critical|high|medium|low/i);
-    expect(top).toBeDefined();
   });
 
   it("shows a clear state for a case with no activity log", async () => {
@@ -168,7 +166,7 @@ describe("incremental live updates", () => {
     act(() => {
       for (let i = 2; i <= 51; i++) push(record(LAST + i));
     });
-    await waitFor(() => expect(within(feed()).getByText(`thought ${LAST + 51}`)).toBeInTheDocument());
+    await screen.findByRole("button", { name: /new records?/i });
     expect(screen.getByRole("complementary", { name: /details/i })).toHaveTextContent("Pinned thought");
   });
 
@@ -236,5 +234,77 @@ describe("incremental live updates", () => {
       ),
     );
     await waitFor(() => expect(slots()[0]).toHaveTextContent(/free/i));
+  });
+});
+
+describe("finding status stays current", () => {
+  const findingsPanel = () => screen.getByLabelText("Latest findings");
+
+  it("turns a draft into verified or rejected when the verifier record arrives", async () => {
+    vi.mocked(getActivity).mockResolvedValue({ records: [], next_after_seq: null, total: 0 });
+    vi.mocked(getFindings).mockImplementation(async () =>
+      fx.findings.map(({ cited_events: _c, ...f }) => ({ ...f, status: "draft" as const, reason: null })),
+    );
+    render(<App />);
+    await screen.findByRole("tablist");
+    await screen.findByLabelText("Latest findings");
+    const [a, b] = [...fx.findings].sort((x, y) => ((x.recorded_ts ?? "") < (y.recorded_ts ?? "") ? 1 : -1));
+    const rowOf = (title: string) => within(findingsPanel()).getByText(title).closest("li") as HTMLElement;
+    await waitFor(() => expect(rowOf(a.title)).toHaveTextContent("draft"));
+    act(() => {
+      push(record(LAST + 1, { kind: "finding_verified", actor: "system:verifier", details: { id: a.id }, message: "ok" }));
+      push(
+        record(LAST + 2, {
+          kind: "finding_verified", actor: "system:verifier", status: "failed", error: "event 9 missing",
+          details: { id: b.id }, message: "rejected",
+        }),
+      );
+    });
+    await waitFor(() => expect(rowOf(a.title)).toHaveTextContent("verified"));
+    expect(rowOf(b.title)).toHaveTextContent("rejected");
+  });
+});
+
+describe("feed hold policy", () => {
+  const holdBar = () => screen.queryByRole("button", { name: /new records?/i });
+
+  it("holds new records while the pointer is over the feed, then inserts them keeping row identity", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    const rows = feedRows();
+    const first = rows[0];
+    await user.hover(feed());
+    act(() => {
+      for (let i = 1; i <= 5; i++) push(record(LAST + i, { message: `held ${i}` }));
+    });
+    await waitFor(() => expect(holdBar()).toHaveTextContent(/5 new records/i));
+    expect(within(feed()).queryByText("held 5")).not.toBeInTheDocument();
+    expect(feedRows()).toHaveLength(rows.length);
+    expect(feedRows()[0]).toBe(first);
+
+    act(() => push(record(LAST + 6, { message: "held 6" })));
+    await waitFor(() => expect(holdBar()).toHaveTextContent(/6 new records/i));
+
+    await user.unhover(feed());
+    await within(feed()).findByText("held 6");
+    expect(holdBar()).toBeNull();
+    expect(feedRows()).toContain(first);
+    expect(feedRows()).toHaveLength(rows.length + 6);
+  });
+
+  it("holds when the user has scrolled away from the top until the bar is clicked", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    const list = feed();
+    Object.defineProperty(list, "scrollTop", { value: 120, writable: true, configurable: true });
+    fireEvent.scroll(list);
+    act(() => push(record(LAST + 1, { message: "while away" })));
+    await waitFor(() => expect(holdBar()).toHaveTextContent(/1 new record/i));
+    expect(within(feed()).queryByText("while away")).not.toBeInTheDocument();
+    await user.click(holdBar()!);
+    await within(feed()).findByText("while away");
+    expect(holdBar()).toBeNull();
   });
 });

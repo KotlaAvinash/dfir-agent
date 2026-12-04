@@ -208,3 +208,16 @@ def test_nothing_found_is_failed_and_mentions_usnjrnl(env):
     out, ctx, ex = _run(env, {"Other/x": b"1"})
     assert out.status == "failed" and _part(ctx) == []
     assert any("UsnJrnl" in n for n in out.notes)
+
+
+def test_bad_path_skips_reserved_names_and_deep_folders(tmp_path):
+    from dfir.parsers.extract_triage import _bad_path
+    base = tmp_path / "x"
+    for name in ("NUL", "con.txt", "COM1", "aux.dat"):
+        why = _bad_path(base / name, [name])
+        assert why and "reserved" in why, name
+    assert _bad_path(base / "nullable.txt", ["nullable.txt"]) is None
+    deep = Path("C:/" + "/".join(["d" * 49] * 5))  # 253 chars: file path still <= 259
+    assert 247 < len(str(deep)) and len(str(deep / "f")) <= 259
+    why = _bad_path(deep / "f", ["f"])
+    assert why and "folder path longer than 247" in why

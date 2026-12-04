@@ -11,12 +11,14 @@ import re
 from pathlib import Path
 
 from dfir.activity import declare_file
+from dfir.export.parsed import _RESERVED
 from dfir.intake.manifest import EvidenceItem
 from dfir.parsers.dissect_windows import _close_all, _open_windows, _rel, _version
 from dfir.pipeline.base import StepContext, StepOutput, register
 from dfir.store.artifacts import copy_hashed, stat_times, write_index_part
 
 _MAX_PATH = 259
+_MAX_DIR = 247  # Windows refuses to create a directory longer than this (8.3 name reserve)
 _ILLEGAL = set('<>:"|?*')
 _MAX_DEPTH = 40
 _HIVES = {"system", "software", "sam", "security", "default", "amcache.hve", "ntuser.dat",
@@ -108,12 +110,17 @@ def _cap(caps: dict[str, int], name: str) -> int | None:
 def _bad_path(dest: Path, rel: list[str]) -> str | None:
     if len(str(dest)) > _MAX_PATH:
         return f"destination path longer than {_MAX_PATH} characters ({len(str(dest))})"
+    if len(str(dest.parent)) > _MAX_DIR:
+        return (f"destination folder path longer than {_MAX_DIR} characters ({len(str(dest.parent))}); "
+                "Windows cannot create it")
     for comp in rel:
         bad = sorted(set(comp) & _ILLEGAL)
         if bad:
             return f"illegal character(s) {''.join(bad)} in {comp!r}"
         if comp != comp.rstrip(" .") or comp in ("", ".", ".."):
             return f"name {comp!r} ends in a dot or space (not valid on Windows)"
+        if comp.lower().split(".")[0].rstrip(" ") in _RESERVED:
+            return f"name {comp!r} is a reserved Windows device name"
     return None
 
 

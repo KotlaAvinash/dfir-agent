@@ -72,8 +72,8 @@ def test_verifier_idempotent(con):
     _finding(con, "good", [1])
     _finding(con, "old-rej", [1], status="rejected")
     assert verify_findings(con).verified == 1
-    s = verify_findings(con)
-    assert (s.verified, s.rejected) == (0, 0)
+    s = verify_findings(con)  # verified findings are re-checked each run; rejected ones stay
+    assert (s.verified, s.rejected) == (1, 0)
     assert con.execute("SELECT status FROM findings WHERE title='old-rej'").fetchone()[0] == "rejected"
 
 
@@ -175,3 +175,24 @@ def test_markdown_cannot_be_forged(case, con):
     md = (case.report_dir / "report.md").read_text(encoding="utf-8")
     assert "\n## Fake heading" not in md and "\n## Evil" not in md and "\n## Forged" not in md
     assert "> ## Fake heading" in md
+
+
+def test_verified_finding_rechecked_when_events_vanish(case, con):
+    # Regression (I3): a reloaded step changes event ids; a previously verified finding
+    # must be re-checked (and rejected), not left verified with no resolvable events.
+    _finding(con, "Was fine", [1, 2])
+    assert verify_findings(con).verified == 1
+    con.execute("DELETE FROM events WHERE id = 2")
+    s = verify_findings(con)
+    assert (s.verified, s.rejected) == (0, 1)
+    st, note = con.execute("SELECT status, verify_note FROM findings").fetchone()
+    assert st == "rejected" and "[2]" in note and "previously verified" in note
+
+
+def test_report_survives_verified_finding_without_events(case, con):
+    # Regression (I3): f["events"][0] raised IndexError -> no report at all.
+    _finding(con, "Has events", [1], severity="high", status="verified")
+    _finding(con, "No events left", [999999], severity="high", status="verified")
+    write_report(case, MANIFEST, [], DONE, con)
+    md = (case.report_dir / "report.md").read_text(encoding="utf-8")
+    assert md.index("Has events") < md.index("No events left")

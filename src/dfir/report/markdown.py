@@ -105,9 +105,11 @@ def _load_findings(con):
         findings.append({"id": fid, "title": title, "severity": sev, "confidence": conf,
                          "mitre": list(mitre or []), "narrative": narr, "event_ids": eids,
                          "agent": agent, "events": evs})
-    findings.sort(key=lambda f: (_SEV.get((f["severity"] or "").lower(), 5),
-                                 f["events"][0]["ts_utc"] == "", f["events"][0]["ts_utc"] if f["events"] else "",
-                                 f["id"]))
+    def order(f):
+        first = f["events"][0]["ts_utc"] if f["events"] else ""
+        # findings without a resolvable (timestamped) event sort last within their severity
+        return (_SEV.get((f["severity"] or "").lower(), 5), first == "", first, f["id"])
+    findings.sort(key=order)
     return findings
 
 

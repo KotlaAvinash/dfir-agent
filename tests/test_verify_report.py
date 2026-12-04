@@ -65,7 +65,7 @@ def test_verifier_rejects_missing_ids(con):
     notes = dict(con.execute("SELECT title, verify_note FROM findings").fetchall())
     assert notes["bad"] == "rejected: missing event ids [999999]"
     assert notes["empty"] == "rejected: no event ids"
-    assert notes["good"] == "ok: 2 events"
+    assert notes["good"] == "no checkable claims"  # narrative "n" names nothing checkable
 
 
 def test_verifier_idempotent(con):
@@ -282,3 +282,26 @@ def test_no_activity_report_unchanged(case, con):
     assert verify_findings(con).verified == 1
     assert len(write_report(case, MANIFEST, [], DONE, con)) == 3
     assert not (case.dir / "logs" / "activity.jsonl").exists()
+
+
+# --- Task 1 (H1): honest executive summary -------------------------------------------------
+
+def test_summary_lists_only_verified_findings_and_narrative_is_unverified(case, con):
+    _finding(con, "Verified one", [1], severity="critical")
+    _finding(con, "Rejected one", [999999], severity="high")
+    verify_findings(con)
+    write_report(case, MANIFEST, [], AgentResult("done", "Lead says the attacker used 198.51.100.9", 1), con)
+    md = (case.report_dir / "report.md").read_text(encoding="utf-8")
+    summary = md.split("## Executive summary")[1].split("\n## ")[0]
+    assert "Verified one" in summary and "critical" in summary
+    assert "Rejected one" not in summary and "198.51.100.9" not in summary
+    assert "## Lead agent narrative (unverified)" in md
+    narrative = md.split("## Lead agent narrative (unverified)")[1].split("\n## ")[0]
+    assert "198.51.100.9" in narrative
+
+
+def test_summary_without_verified_findings(case, con):
+    write_report(case, MANIFEST, [], DONE, con)
+    md = (case.report_dir / "report.md").read_text(encoding="utf-8")
+    summary = md.split("## Executive summary")[1].split("\n## ")[0]
+    assert "No verified findings" in summary and "All good" not in summary

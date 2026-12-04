@@ -150,9 +150,16 @@ def write_report(case, manifest, step_records, lead, con, extra_limitations: lis
         "SELECT rule_name, severity, count(*) AS n FROM detections "
         "GROUP BY rule_id, rule_name, severity ORDER BY n DESC, rule_name LIMIT 20").fetchall()
 
-    md = [f"# DFIR Report — {_line(case.dir.name)}", "", "## Executive summary", "",
-          _quote(lead.final_text) if (lead.final_text or "").strip() else "_No summary was produced by the lead agent._", "",
-          "## Evidence", "", "| ID | File | Kind | SHA-256 | MD5 | Status |", "|---|---|---|---|---|---|"]
+    md = [f"# DFIR Report — {_line(case.dir.name)}", "", "## Executive summary", ""]
+    if findings:
+        md += [f"{len(findings)} verified finding(s):", ""]
+        md += [f"- {_line(f['title'])} (severity: {_line(f['severity'])})" for f in findings]
+    else:
+        md.append("No verified findings.")
+    md += ["", "## Lead agent narrative (unverified)", "",
+           "_Free text written by the lead agent; it is not checked against the evidence._", "",
+           _quote(lead.final_text) if (lead.final_text or "").strip() else "_No summary was produced by the lead agent._", "",
+           "## Evidence", "", "| ID | File | Kind | SHA-256 | MD5 | Status |", "|---|---|---|---|---|---|"]
     for it in manifest.items:
         md.append(f"| {_cell(it.evidence_id)} | {_cell(it.path.name)} | {_cell(it.kind)} | "
                   f"{_cell(it.sha256 or 'pending')} | {_cell(it.md5 or 'pending')} | {_cell(it.status)} |")

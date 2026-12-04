@@ -284,7 +284,7 @@ def test_rerun_without_new_data_skips_lead(env, monkeypatch):
     assert len(calls) == 1
     assert "lead skipped: no new data since last run" in res.stderr
     md = _report(tmp_path)
-    assert md.count("Suspicious test event") == 1 and "Exec summary" in md
+    assert md.count("### 1. Suspicious test event") == 1 and "Exec summary" in md  # no duplicated finding; summary bullet is separate
     assert [(t, s) for t, s, _ in _findings(tmp_path / "cases" / "t 1")] == [
         ("Suspicious test event", "verified")]
 

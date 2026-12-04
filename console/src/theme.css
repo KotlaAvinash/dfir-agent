@@ -1,0 +1,180 @@
+/* Dark forensic theme: colour tokens and base styles from docs/design/console-prototype.html.
+   No external fonts or CDNs (CSP default-src 'self'). */
+:root {
+  --bg: #0b0f14;
+  --panel: #111821;
+  --panel2: #16202b;
+  --line: #223041;
+  --text: #d7e1ea;
+  --muted: #7f93a6;
+  --accent: #3aa0ff;
+  --ok: #2ecc8a;
+  --warn: #f2b43c;
+  --bad: #ff5d6c;
+  --crit: #ff2e63;
+  --purple: #a879ff;
+  --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  --sans: "Segoe UI", system-ui, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.45 var(--sans);
+}
+
+h2 {
+  margin: 0 0 4px;
+  font-size: 18px;
+}
+
+.sub {
+  color: var(--muted);
+  margin: 0 0 14px;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.mono {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+/* pills and severity */
+.pill {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.pill.run { background: #0f2c47; color: var(--accent); }
+.pill.ok { background: #0f3326; color: var(--ok); }
+.pill.warn { background: #3a2c0d; color: var(--warn); }
+.pill.bad { background: #3d1219; color: var(--bad); }
+.pill.q { background: #1c2733; color: var(--muted); }
+
+.sev {
+  font-weight: 700;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 4px;
+}
+.sev.critical { background: #4a0f22; color: var(--crit); }
+.sev.high { background: #3d1219; color: var(--bad); }
+.sev.medium { background: #3a2c0d; color: var(--warn); }
+.sev.low { background: #132b3d; color: var(--accent); }
+.sev.info { background: #1c2733; color: var(--muted); }
+
+.chip {
+  display: inline-block;
+  background: #1c2733;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 7px;
+  margin: 2px;
+  font-size: 11px;
+  font-family: var(--mono);
+}
+
+/* cards, grids, tables */
+.card {
+  background: var(--panel2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+}
+.card h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.7px;
+  font-weight: 600;
+}
+.grid { display: grid; gap: 12px; }
+.g2 { grid-template-columns: 1fr 1fr; }
+.g3 { grid-template-columns: repeat(3, 1fr); }
+.g4 { grid-template-columns: repeat(4, 1fr); }
+.big { font-size: 26px; font-weight: 700; }
+
+table { width: 100%; border-collapse: collapse; }
+th {
+  text-align: left;
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+td { padding: 7px 8px; border-bottom: 1px solid #1b2733; }
+tr.click { cursor: pointer; }
+tr.click:hover td { background: #182330; }
+
+/* progress bar */
+.bar { height: 5px; background: #1c2733; border-radius: 4px; overflow: hidden; margin-top: 6px; }
+.bar i { display: block; height: 100%; background: var(--accent); transition: width 0.6s; }
+
+/* phase cards (pulsing dot while active) */
+.phase {
+  flex: 1;
+  cursor: pointer;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  position: relative;
+  transition: 0.15s;
+}
+.phase:hover { border-color: var(--accent); transform: translateY(-1px); }
+.phase.done .bar i { background: var(--ok); }
+.phase.idle { opacity: 0.6; }
+.phase.active { box-shadow: 0 0 0 1px var(--accent) inset; }
+.phase.active::after {
+  content: "";
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pulse 1.4s infinite;
+}
+@keyframes pulse {
+  0% { box-shadow: 0 0 0 0 rgba(58, 160, 255, 0.6); }
+  100% { box-shadow: 0 0 0 8px rgba(58, 160, 255, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .phase.active::after { animation: none; }
+  .bar i { transition: none; }
+}
+
+/* feeds and agent colours */
+.feed { font-family: var(--mono); font-size: 12px; max-height: 290px; overflow: auto; }
+.feed div { padding: 4px 0; border-bottom: 1px dashed #1e2a37; }
+.feed .ts { color: var(--muted); margin-right: 8px; }
+.who { font-weight: 700; }
+.who.lead { color: var(--purple); }
+.who.win { color: var(--accent); }
+.who.mem { color: var(--warn); }
+.who.cor { color: var(--ok); }
+.who.ver { color: #ff9f6e; }
+
+pre {
+  background: #0a0f14;
+  padding: 10px;
+  border-radius: 8px;
+  white-space: pre-wrap;
+  font-size: 11.5px;
+}

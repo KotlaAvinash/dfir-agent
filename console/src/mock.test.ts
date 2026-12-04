@@ -1,0 +1,259 @@
+import { describe, expect, it } from "vitest";
+import { handleApi, streamAfter } from "../mock/api";
+import { buildFixtureCases, FIXTURE_CASE_ID, LEGACY_CASE_ID } from "../mock/fixture-case";
+import type {
+  ActivityPage,
+  CaseDetail,
+  CaseSummary,
+  EvidenceItem,
+  FindingDetail,
+  Finding,
+  Agent,
+  Question,
+  Step,
+  TimelinePage,
+} from "./api/types";
+
+const cases = buildFixtureCases();
+
+function get<T>(path: string): { status: number; body: T } {
+  const r = handleApi(cases, "GET", path);
+  if (!r) throw new Error(`no route for ${path}`);
+  return r as { status: number; body: T };
+}
+
+const base = `/api/cases/${FIXTURE_CASE_ID}`;
+
+describe("fixture case", () => {
+  it("has the prototype's shape", () => {
+    const ev = get<EvidenceItem[]>(`${base}/evidence`).body;
+    expect(ev).toHaveLength(3);
+    expect(ev.some((e) => e.encrypted && e.kind === "vhdx" && e.status === "encrypted")).toBe(true);
+    expect(ev.some((e) => e.log_type && e.log_status)).toBe(true);
+    expect(get<Step[]>(`${base}/steps`).body.length).toBeGreaterThanOrEqual(11);
+    expect(get<Agent[]>(`${base}/agents`).body).toHaveLength(5);
+    const findings = get<Finding[]>(`${base}/findings`).body;
+    expect(findings).toHaveLength(6);
+    expect(get<Question[]>(`${base}/questions`).body.filter((q) => q.status === "open")).toHaveLength(2);
+  });
+
+  it("has about 400 contiguous activity records with md5 on outputs", () => {
+    const c = cases[FIXTURE_CASE_ID];
+    expect(c.activity.length).toBeGreaterThanOrEqual(380);
+    expect(c.activity.length).toBeLessThanOrEqual(450);
+    c.activity.forEach((r, i) => expect(r.seq).toBe(i + 1));
+    const withOutputs = c.activity.find((r) => r.outputs.length > 0)!;
+    expect(withOutputs.outputs[0].md5).toMatch(/^[0-9a-f]{32}$/);
+    expect(withOutputs.outputs[0].sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("is synthetic: no real-looking host paths outside the case", () => {
+    const text = JSON.stringify(cases[FIXTURE_CASE_ID].activity);
+    expect(text).not.toMatch(/F:\\\\dfir/i);
+  });
+});
+
+describe("cases endpoints", () => {
+  it("lists the live case and a legacy case with no activity log", () => {
+    const list = get<CaseSummary[]>("/api/cases").body;
+    expect(list.map((c) => c.id)).toEqual([FIXTURE_CASE_ID, LEGACY_CASE_ID]);
+    const detail = get<CaseDetail>(`/api/cases/${LEGACY_CASE_ID}`).body;
+    expect(detail.has_activity_log).toBe(false);
+    expect(detail.phases.every((p) => p.status === "not_started")).toBe(true);
+    expect(get<ActivityPage>(`/api/cases/${LEGACY_CASE_ID}/activity`).body.records).toEqual([]);
+  });
+
+  it("returns derived phase states for the live case", () => {
+    const d = get<CaseDetail>(base).body;
+    expect(d.phases.map((p) => p.phase)).toEqual([
+      "identification",
+      "preservation",
+      "examination",
+      "analysis",
+      "reporting",
+    ]);
+    expect(d.phases[2].status).toBe("running");
+    expect(d.open_questions).toBe(2);
+    expect(d.last_seq).toBe(cases[FIXTURE_CASE_ID].activity.length);
+  });
+
+  it("404s an unknown case or finding", () => {
+    expect(get("/api/cases/nope").status).toBe(404);
+    expect(get(`${base}/findings/F99`).status).toBe(404);
+  });
+
+  it("returns routes that are not part of the contract as null", () => {
+    expect(handleApi(cases, "GET", "/api/other")).toBeNull();
+    expect(handleApi(cases, "GET", "/index.html")).toBeNull();
+  });
+});
+
+describe("activity paging and filters", () => {
+  it("pages by after_seq with a stable cursor and no gaps", () => {
+    const seen: number[] = [];
+    let after: number | null = 0;
+    let guard = 0;
+    while (after !== null && guard++ < 50) {
+      const page: ActivityPage = get<ActivityPage>(`${base}/activity?after_seq=${after}&limit=100`).body;
+      expect(page.records.length).toBeLessThanOrEqual(100);
+      expect(page.total).toBe(cases[FIXTURE_CASE_ID].activity.length);
+      seen.push(...page.records.map((r) => r.seq));
+      after = page.next_after_seq;
+    }
+    expect(seen).toEqual(cases[FIXTURE_CASE_ID].activity.map((r) => r.seq));
+  });
+
+  it("caps limit at 1000 and defaults to a page", () => {
+    const page = get<ActivityPage>(`${base}/activity?limit=999999`).body;
+    expect(page.records.length).toBeLessThanOrEqual(1000);
+    const def = get<ActivityPage>(`${base}/activity`).body;
+    expect(def.records.length).toBeLessThanOrEqual(200);
+  });
+
+  it("filters by phase, actor, evidence_id, kind and status, combined", () => {
+    const exam = get<ActivityPage>(`${base}/activity?phase=examination&limit=1000`).body;
+    expect(exam.total).toBeGreaterThan(0);
+    expect(exam.records.every((r) => r.phase === "examination")).toBe(true);
+
+    const actor = get<ActivityPage>(`${base}/activity?actor=tool:hayabusa&limit=1000`).body;
+    expect(actor.total).toBeGreaterThan(0);
+    expect(actor.records.every((r) => r.actor === "tool:hayabusa")).toBe(true);
+
+    const ev = get<ActivityPage>(`${base}/activity?evidence_id=E001&limit=1000`).body;
+    expect(ev.records.every((r) => r.evidence_id === "E001")).toBe(true);
+
+    const failed = get<ActivityPage>(`${base}/activity?status=failed&limit=1000`).body;
+    expect(failed.total).toBeGreaterThan(0);
+    expect(failed.records.every((r) => r.status === "failed")).toBe(true);
+
+    const both = get<ActivityPage>(
+      `${base}/activity?phase=examination&kind=step_finished&evidence_id=E001&limit=1000`,
+    ).body;
+    expect(both.records.every((r) => r.phase === "examination" && r.kind === "step_finished" && r.evidence_id === "E001")).toBe(true);
+    expect(both.total).toBeLessThan(exam.total);
+  });
+
+  it("filter totals are independent of the page size", () => {
+    const a = get<ActivityPage>(`${base}/activity?phase=analysis&limit=5`).body;
+    const b = get<ActivityPage>(`${base}/activity?phase=analysis&limit=1000`).body;
+    expect(a.total).toBe(b.total);
+    expect(a.next_after_seq).not.toBeNull();
+    expect(b.next_after_seq).toBeNull();
+  });
+});
+
+describe("timeline paging and filters", () => {
+  it("serves pages of at most 500 rows with total and sorted by time", () => {
+    const p1 = get<TimelinePage>(`${base}/timeline?page=1&page_size=500`).body;
+    expect(p1.rows.length).toBeLessThanOrEqual(500);
+    expect(p1.total).toBeGreaterThan(500);
+    const over = get<TimelinePage>(`${base}/timeline?page_size=100000`).body;
+    expect(over.page_size).toBe(500);
+    expect(over.rows.length).toBeLessThanOrEqual(500);
+    const times = p1.rows.map((r) => r.ts_utc);
+    expect([...times].sort()).toEqual(times);
+    const p2 = get<TimelinePage>(`${base}/timeline?page=2&page_size=500`).body;
+    expect(p2.page).toBe(2);
+    expect(p2.rows[0].event_id).not.toBe(p1.rows[0].event_id);
+    expect(p2.rows[0].ts_utc >= p1.rows[p1.rows.length - 1].ts_utc).toBe(true);
+  });
+
+  it("filters by host, user, artifact, text and time range", () => {
+    const host = get<TimelinePage>(`${base}/timeline?host=WS01&page_size=500`).body;
+    expect(host.total).toBeGreaterThan(0);
+    expect(host.rows.every((r) => r.host === "WS01")).toBe(true);
+
+    const user = get<TimelinePage>(`${base}/timeline?user=alice&page_size=500`).body;
+    expect(user.rows.every((r) => r.user === "alice")).toBe(true);
+
+    const art = get<TimelinePage>(`${base}/timeline?artifact=Prefetch&page_size=500`).body;
+    expect(art.total).toBeGreaterThan(0);
+    expect(art.rows.every((r) => r.artifact === "Prefetch")).toBe(true);
+
+    const q = get<TimelinePage>(`${base}/timeline?q=procdump&page_size=500`).body;
+    expect(q.total).toBeGreaterThan(0);
+    expect(q.rows.every((r) => JSON.stringify(r).toLowerCase().includes("procdump"))).toBe(true);
+
+    const all = get<TimelinePage>(`${base}/timeline?page_size=500`).body;
+    const mid = all.rows[100].ts_utc;
+    const ranged = get<TimelinePage>(`${base}/timeline?from=${encodeURIComponent(mid)}&page_size=500`).body;
+    expect(ranged.rows.every((r) => r.ts_utc >= mid)).toBe(true);
+    expect(ranged.total).toBeLessThan(all.total);
+    const upto = get<TimelinePage>(`${base}/timeline?to=${encodeURIComponent(mid)}&page_size=500`).body;
+    expect(upto.rows.every((r) => r.ts_utc <= mid)).toBe(true);
+  });
+
+  it("marks cited events with the findings that cite them", () => {
+    const findings = get<Finding[]>(`${base}/findings`).body;
+    const f = findings.find((x) => x.event_ids.length > 0)!;
+    const all = get<TimelinePage>(`${base}/timeline?page_size=500&page=1`).body;
+    // find the cited event over all pages
+    let hit = all.rows.find((r) => r.event_id === f.event_ids[0]);
+    for (let p = 2; !hit && p <= Math.ceil(all.total / 500); p++) {
+      hit = get<TimelinePage>(`${base}/timeline?page_size=500&page=${p}`).body.rows.find(
+        (r) => r.event_id === f.event_ids[0],
+      );
+    }
+    expect(hit?.cited_by).toContain(f.id);
+  });
+});
+
+describe("findings", () => {
+  it("returns a finding with its cited rows", () => {
+    const f = get<Finding[]>(`${base}/findings`).body[0];
+    const d = get<FindingDetail>(`${base}/findings/${f.id}`).body;
+    expect(d.cited_events.map((e) => e.event_id)).toEqual(f.event_ids);
+    expect(d.cited_events.every((e) => e.raw_ref.length > 0)).toBe(true);
+  });
+});
+
+describe("agents trail, custody, files", () => {
+  it("pages an agent trail", () => {
+    const agents = get<Agent[]>(`${base}/agents`).body;
+    const lead = agents[0];
+    const p = get<{ entries: { index: number }[]; next_after: number | null }>(
+      `${base}/agents/${encodeURIComponent(lead.name)}/trail`,
+    ).body;
+    expect(p.entries.length).toBeGreaterThan(0);
+    expect(get(`${base}/agents/nobody/trail`).status).toBe(404);
+  });
+
+  it("serves custody and an attachment-only file route", () => {
+    const cust = get<unknown[]>(`${base}/custody`).body;
+    expect(cust.length).toBeGreaterThan(3);
+    const f = handleApi(cases, "GET", `${base}/files?path=report.md`)!;
+    expect(f.status).toBe(200);
+    expect(f.headers?.["Content-Disposition"]).toMatch(/^attachment/);
+    expect(handleApi(cases, "GET", `${base}/files?path=..%2F..%2Fsecret`)!.status).toBe(400);
+    expect(handleApi(cases, "GET", `${base}/files`)!.status).toBe(400);
+  });
+});
+
+describe("create and stop", () => {
+  it("validates POST /api/cases like the CLI", () => {
+    const bad = handleApi(cases, "POST", "/api/cases", { case: "../x", evidence_paths: [], brief: "" })!;
+    expect(bad.status).toBe(400);
+    const ok = handleApi(cases, "POST", "/api/cases", {
+      case: "fresh-case",
+      evidence_paths: ["D:/evidence/a.E01"],
+      brief: "triage",
+    })!;
+    expect(ok.status).toBe(201);
+    expect((ok.body as { id: string }).id).toBe("fresh-case");
+  });
+
+  it("stop on the live case reports ok", () => {
+    expect(handleApi(cases, "POST", `${base}/stop`)!.status).toBe(200);
+    expect(handleApi(cases, "POST", "/api/cases/nope/stop")!.status).toBe(404);
+  });
+});
+
+describe("stream replay", () => {
+  it("replays records strictly after the Last-Event-ID", () => {
+    const all = cases[FIXTURE_CASE_ID].activity;
+    expect(streamAfter(all, 0)[0].seq).toBe(1);
+    const rest = streamAfter(all, 390);
+    expect(rest.map((r) => r.seq)).toEqual(all.filter((r) => r.seq > 390).map((r) => r.seq));
+    expect(streamAfter(all, all.length)).toEqual([]);
+  });
+});

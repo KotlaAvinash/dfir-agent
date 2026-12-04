@@ -274,3 +274,11 @@ button { font: inherit; color: inherit; }
 .agent { cursor: pointer; }
 .trail { padding: 6px 0; border-bottom: 1px dashed #1e2a37; font-size: 12px; }
 .trail.err { color: var(--bad); }
+
+/* workspace views */
+.filters { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: flex-end; margin: 8px 0 12px; }
+.filters label { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
+.filters button, .pager button { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 12px; cursor: pointer; }
+.pager { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+.pager button:disabled { opacity: 0.4; cursor: default; }
+.output { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }

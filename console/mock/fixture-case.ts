@@ -139,7 +139,7 @@ function buildTimeline(): { rows: TimelineRow[]; idByKey: Map<string, number> } 
   const rows = raws.map((r, i): TimelineRow => {
     const { key, ...rest } = r;
     if (key) idByKey.set(key, i + 1);
-    return { ...rest, event_id: i + 1, cited_by: [] };
+    return { ...rest, source_file: `02_extracted/E001/${r.artifact.toLowerCase()}/source`, event_id: i + 1, cited_by: [] };
   });
   return { rows, idByKey };
 }
@@ -385,7 +385,7 @@ function deriveAgents(activity: ActivityRecord[]): { agents: Agent[]; trails: Re
 function custodyRecords(activity: ActivityRecord[], evidence: EvidenceItem[]): CustodyRecord[] {
   const seqOf = (action: string, ev?: string) => activity.find((r) => r.action === action && (!ev || r.evidence_id === ev) && r.status !== "started")?.seq ?? null;
   const rec = (ts: string, event: string, ev: string | null, detail: string, e?: EvidenceItem, seq?: number | null): CustodyRecord =>
-    ({ ts, event, evidence_id: ev, detail, sha256: e?.sha256 ?? null, md5: e?.md5 ?? null, activity_seq: seq ?? null });
+    ({ ts, event, evidence_id: ev, detail, sha256: e?.sha256 ?? null, md5: e?.md5 ?? null, activity_seq: seq ?? null, run_id: RUN_ID });
   const [e1, e2] = evidence;
   return [
     rec(iso(T0), "case_opened", null, "brief.md copied", undefined, 1),
@@ -453,10 +453,10 @@ export function buildFixtureCases(): Record<string, FixtureCase> {
     const cited: CitedEvent[] = ids.map((id) => {
       const r = byId.get(id);
       return r
-        ? { event_id: id, ts_utc: r.ts_utc, host: r.host, user: r.user, artifact: r.artifact, event_type: r.event_type, message: r.message, raw_ref: r.raw_ref, exists: true }
+        ? { event_id: id, ts_utc: r.ts_utc, host: r.host, user: r.user, artifact: r.artifact, event_type: r.event_type, message: r.message, raw_ref: r.raw_ref, source_file: r.source_file, exists: true }
         : { event_id: id, ts_utc: "", host: null, user: null, artifact: "", event_type: null, message: "", raw_ref: `missing:${id}`, exists: false };
     });
-    return { id: f.id, title: f.title, severity: f.severity, status: f.status, agent: f.agent, mitre: f.mitre, event_ids: ids, summary: f.summary, reason: f.reason, recorded_ts: activity.find((r) => r.kind === "finding_recorded" && recordFindingKey(r) === findingKey(f.id))?.ts_start ?? null, cited_events: cited };
+    return { id: f.id, title: f.title, severity: f.severity, status: f.status, agent: f.agent, mitre: f.mitre, event_ids: ids, summary: f.summary, reason: f.reason, confidence: f.severity === "high" ? "high" : "medium", recorded_ts: activity.find((r) => r.kind === "finding_recorded" && recordFindingKey(r) === findingKey(f.id))?.ts_start ?? null, cited_events: cited };
   });
 
   const qs = questions();

@@ -265,6 +265,10 @@ export interface Finding {
   /** Why the verifier rejected it (or what is missing). */
   reason: string | null;
   recorded_ts: string | null;
+  /** The agent's own confidence (the findings table stores low/medium/high text). */
+  confidence?: string | null;
+  /** Set when another agent or the verifier disputes the finding; absent when nobody does. */
+  contested?: boolean;
 }
 
 export interface CitedEvent {
@@ -276,6 +280,8 @@ export interface CitedEvent {
   event_type: string | null;
   message: string;
   raw_ref: string;
+  /** Case-relative file the event was parsed from (events.source_file); absent for older cases. */
+  source_file?: string | null;
   /** False when the verifier could not find this id in the case database. */
   exists: boolean;
 }
@@ -293,6 +299,8 @@ export interface TimelineRow {
   event_type: string | null;
   message: string;
   raw_ref: string;
+  /** Case-relative file the event was parsed from (events.source_file); absent for older cases. */
+  source_file?: string | null;
   /** Ids of the findings that cite this event. */
   cited_by: string[];
 }
@@ -323,6 +331,8 @@ export interface CustodyRecord {
   sha256: string | null;
   md5: string | null;
   activity_seq: number | null;
+  /** Run that wrote the record, when the server can tell (the run filter uses it). */
+  run_id?: string | null;
 }
 
 export type QuestionKind =

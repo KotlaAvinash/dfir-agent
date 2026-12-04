@@ -5,37 +5,10 @@ import { useLiveActivity } from "../live/useLiveActivity";
 import { useCase } from "../shell/CaseContext";
 import { PHASE_LABELS } from "../shell/model";
 import { LiveFeed, type OpenDrawer } from "./Feed";
+import { FindingBody } from "./shared/FindingBody";
 
 /** Most agent records kept in the feed list (newest first, the list scrolls). */
 const FEED_ROWS = 300;
-
-export function FindingBody({ finding }: { finding: Finding }) {
-  return (
-    <>
-      <p>
-        <span className={`sev ${finding.severity}`}>{finding.severity}</span> <span className="pill q">{finding.status}</span>
-      </p>
-      <p>{finding.summary}</p>
-      {finding.reason && <p className="hint">Verifier: {finding.reason}</p>}
-      <table>
-        <tbody>
-          <tr>
-            <th scope="row">Agent</th>
-            <td className="mono">{finding.agent}</td>
-          </tr>
-          <tr>
-            <th scope="row">MITRE</th>
-            <td className="mono">{finding.mitre.join(", ") || "none"}</td>
-          </tr>
-          <tr>
-            <th scope="row">Cited events</th>
-            <td className="mono">{finding.event_ids.join(", ") || "none"}</td>
-          </tr>
-        </tbody>
-      </table>
-    </>
-  );
-}
 
 const STATUS_PILL: Record<Finding["status"], string> = { verified: "ok", rejected: "bad", draft: "q" };
 

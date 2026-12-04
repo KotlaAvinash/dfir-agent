@@ -4,7 +4,7 @@ import { getActivity, getFileText, getFindings } from "../../api/client";
 import type { ActivityRecord, Finding, OutputFile } from "../../api/types";
 import { mergeRecords, recordFindingKey, verdictOf } from "../../live/records";
 import { useCase } from "../../shell/CaseContext";
-import { FindingBody } from "../LiveOverview";
+import { FindingBody } from "../shared/FindingBody";
 import { Empty, ErrorNote, Loading, OutputFilesTable, PhaseHeader, Section, StatusPill, toCaseRelative, useResource } from "./common";
 
 const isReportMd = (o: OutputFile) => /(^|[\\/])report\.md$/i.test(o.path);

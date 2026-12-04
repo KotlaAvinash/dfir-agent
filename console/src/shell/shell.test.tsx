@@ -13,10 +13,11 @@ vi.mock("../api/client", () => ({
   getSteps: vi.fn(),
   getAgents: vi.fn(),
   getFindings: vi.fn(),
+  getTimeline: vi.fn(),
 }));
 vi.mock("../api/sse", () => ({ subscribeActivity: vi.fn() }));
 
-import { getActivity, getAgents, getCase, getFindings, getSteps, listCases } from "../api/client";
+import { getActivity, getAgents, getCase, getFindings, getSteps, getTimeline, listCases } from "../api/client";
 import { subscribeActivity } from "../api/sse";
 import { App } from "../App";
 
@@ -54,6 +55,7 @@ beforeEach(() => {
   vi.mocked(getSteps).mockResolvedValue([]);
   vi.mocked(getAgents).mockResolvedValue([]);
   vi.mocked(getFindings).mockResolvedValue([]);
+  vi.mocked(getTimeline).mockResolvedValue({ rows: [], page: 1, page_size: 100, total: 0 });
   vi.mocked(subscribeActivity).mockImplementation((_id, _seq, onRecord, onState) => {
     push = onRecord;
     setConn = onState;

@@ -13,6 +13,12 @@ Custody views. Screens below are from the approved design prototype
 ([docs/design/console-prototype.html](docs/design/console-prototype.html)); design:
 [docs/design/2026-12-04-analyst-console-design.md](docs/design/2026-12-04-analyst-console-design.md).
 
+**Demo (48 s, sped up):** how a case runs from the terminal and what the analyst sees in the console.
+
+![DFIR Agent walkthrough](docs/media/dfir-demo.gif)
+
+Full-quality video: [docs/media/dfir-demo.mp4](docs/media/dfir-demo.mp4)
+
 ![Live overview](docs/images/console-overview.png)
 
 | | |

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>terminal</title>
+<style>
+body{margin:0;height:100vh;background:#0b0f14;display:flex;align-items:center;justify-content:center;font-family:"Segoe UI",system-ui,sans-serif}
+.win{width:1240px;height:780px;background:#0c1117;border:1px solid #223041;border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,.6);overflow:hidden;display:flex;flex-direction:column}
+.bar{height:38px;background:#141c25;display:flex;align-items:center;gap:8px;padding:0 14px;color:#7f93a6;font-size:13px}
+.dot{width:12px;height:12px;border-radius:50%}
+#t{flex:1;padding:18px 22px;font:16px/1.55 Consolas,"Cascadia Mono",monospace;color:#d7e1ea;white-space:pre-wrap;overflow:hidden}
+.p{color:#2ecc8a}.c{color:#ffffff}.ok{color:#2ecc8a}.st{color:#3aa0ff}.dim{color:#7f93a6}.y{color:#f2b43c}
+.cur{display:inline-block;width:9px;background:#d7e1ea;animation:b 1s steps(1) infinite}@keyframes b{50%{opacity:0}}
+</style></head><body>
+<div class="win"><div class="bar"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span>&nbsp; PowerShell — F:\dfir agent</div><div id="t"></div></div>
+<script>
+const L=[
+ ['cmd','dfir doctor --fix'],
+ ['out','python       OK  3.12.3\ndissect      OK  3.22\nduckdb       OK  2.0.1\nanthropic    OK  2.17\nhayabusa     OK  v4.5.1\nhayabusa_rules OK 4,120 rules','ok'],
+ ['cmd','dfir run --case hackathon-01 --brief brief.md D:\\evidence\\WS01-disk.E01'],
+ ['out','[case] cases\\hackathon-01','st'],
+ ['out','[deps] start','dim'],
+ ['out','[intake] E001 WS01-disk.E01 ewf (+3 segments) -> windows_disk','st'],
+ ['out','[pipeline] E001 hash done              sha256=9f2c…a1e0','ok'],
+ ['out','[pipeline] E001 dissect_evtx_extract done   142 .evtx files','ok'],
+ ['out','[pipeline] E001 dissect_windows done    388k events','ok'],
+ ['out','[pipeline] E001 hayabusa done           1,204 detections','ok'],
+ ['out','[lead] start  (claude-opus-5-5)','st'],
+ ['out','[lead] done after 38 step(s)','ok'],
+ ['out','[verify] 5 verified, 0 rejected','ok'],
+ ['out','[report] start','dim'],
+ ['out','F:\\dfir agent\\cases\\hackathon-01\\report\\report.md','y'],
+];
+const t=document.getElementById('t');let i=0;
+function prompt(){return '<span class="p">PS F:\\dfir agent&gt;</span> '}
+function next(){
+ if(i>=L.length){t.innerHTML+=prompt()+'<span class="cur">&nbsp;</span>';document.title='done';return}
+ const [k,s,c]=L[i++];
+ if(k==='cmd'){let j=0;t.innerHTML+=prompt();const span=document.createElement('span');span.className='c';t.appendChild(span);
+   const iv=setInterval(()=>{span.textContent+=s[j++];if(j>=s.length){clearInterval(iv);t.appendChild(document.createTextNode('\n'));setTimeout(next,350)}},28);}
+ else{const span=document.createElement('span');span.className=c||'';span.textContent=s+'\n';t.appendChild(span);setTimeout(next,s.startsWith('[lead] start')?900:260)}
+}
+setTimeout(next,500);
+</script></body></html>

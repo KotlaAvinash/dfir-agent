@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>card</title>
+<style>
+body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 30% 20%,#14263a,#0b0f14 60%);color:#d7e1ea;font-family:"Segoe UI",system-ui,sans-serif}
+.box{text-align:center;max-width:1000px;padding:40px}
+h1{font-size:64px;margin:0;letter-spacing:1px}h1 span{color:#3aa0ff}
+p{font-size:24px;color:#9fb2c4;margin:18px 0 0;line-height:1.5}
+.tag{display:inline-block;margin-top:28px;padding:6px 14px;border:1px solid #2c3e52;border-radius:999px;color:#f2b43c;font-size:16px}
+ul{list-style:none;padding:0;margin:26px auto 0;font-size:22px;color:#d7e1ea;text-align:left;display:inline-block}
+li{margin:8px 0}li b{color:#3aa0ff;font-family:Consolas,monospace;font-weight:600}
+</style></head><body><div class="box" id="box"></div>
+<script>
+const k=location.hash.slice(1);
+const C={
+ title:`<h1>DFIR<span>·</span>Agent</h1><p>Autonomous digital forensics: evidence in, cited report out.<br>Five forensic phases · parallel tools · AI investigators · full activity log</p><div class="tag">Walkthrough · console shown is the approved design prototype with illustrative data</div>`,
+ cli:`<h1>1 · Run a case</h1><p>One command. No prompts. The tool checks its dependencies,<br>identifies and hashes the evidence, parses it, investigates and writes the report.</p>`,
+ console:`<h1>2 · Watch it in the console</h1><p>Every phase, every tool and every agent — live.<br>Click a phase to open it in its own tab.</p>`,
+ end:`<h1>Everything is recorded</h1><ul>
+  <li><b>report/report.md</b> &nbsp;findings, each citing its evidence rows</li>
+  <li><b>report/findings.json · timeline.csv</b></li>
+  <li><b>activity.jsonl</b> &nbsp;every action: time, tool, command, inputs, outputs</li>
+  <li><b>logs/1-identification … 5-reporting/</b> &nbsp;detailed log per phase</li>
+  <li><b>custody.log · manifest.json</b> &nbsp;hashes and chain of custody</li></ul>`};
+document.getElementById('box').innerHTML=C[k]||C.title;
+</script></body></html>

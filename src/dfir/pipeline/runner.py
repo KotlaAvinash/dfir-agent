@@ -120,17 +120,35 @@ def _rmtree_force(path: Path) -> None:
         shutil.rmtree(path, onerror=lambda f, p, e: onerr(f, p, e))
 
 
-def forget_evidence(case: Case, evidence_id: str, label: str | None = None) -> None:
+def forget_evidence(case: Case, evidence_id: str, label: str | None = None) -> list[str]:
     """Drop an evidence item's step results so every step reruns (its file changed); also
-    deletes its extracted files (02_extracted/<label>, or the evidence id on old manifests)."""
-    ex = case.extracted_dir / (label or evidence_id)
-    if ex.is_dir():
-        _rmtree_force(ex)
+    removes its derived files (02_extracted, 03_parsed, 04_detections under <label>, or the
+    evidence id on old manifests). State is reset first; a folder that cannot be deleted (a locked
+    file) is renamed aside, else left, and reported in the returned notes. Never raises on that."""
     for name in ("steps", "artifacts"):
         state = case.load_state(name)
         if evidence_id in state:
             del state[evidence_id]
             case.save_state(name, state)
+    notes: list[str] = []
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for base in (case.extracted_dir, case.parsed_dir, case.detections_dir):
+        d = base / (label or evidence_id)
+        if not d.is_dir():
+            continue
+        try:
+            _rmtree_force(d)
+            continue
+        except OSError as e:
+            err = f"{type(e).__name__}: {e}"
+        aside = d.with_name(f"{d.name}.stale-{stamp}")
+        try:
+            os.replace(d, aside)
+            notes.append(f"stale folder {d} could not be removed ({err}); renamed to {aside.name}")
+        except OSError as e2:
+            notes.append(f"stale folder {d} could not be removed ({err}) or renamed "
+                         f"({type(e2).__name__}: {e2}); its contents are out of date")
+    return notes
 
 
 def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,

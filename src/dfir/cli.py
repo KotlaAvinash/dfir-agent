@@ -218,8 +218,12 @@ def run(
     try:
         the_case = Case.at(folder)
         the_case.meta()
+        # Written now so a folder that already has content is always resumable.
+        _write_case_json(the_case, case, evidence, investigator)
     except ValueError as e:  # LayoutError, corrupt case.json (JSONDecodeError)
         raise _fail(f"{folder}: {e}")
+    except OSError as e:  # permission denied, path too long, ...
+        raise _fail(f"cannot create the case folder {folder}: {type(e).__name__}: {e}")
     case_investigator = investigator
     custody = Custody(the_case.custody_path)
     limitations: list[str] = []
@@ -344,6 +348,32 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
                                         "filesystems": res.filesystems},
                                message=f"probe {it.path.name}: " + (res.error or f"{res.host} / {res.os}"))
         assign_labels(manifest)
+        if manifest.changed:  # before the save: the new size/mtime must not outlive a failed reset
+            con = open_store(the_case.db_path)
+            try:
+                for eid in manifest.changed:
+                    it = manifest.get(eid)
+                    chg_seq = activity.event(
+                        "preservation", "artifact_written", "system:intake", "evidence_changed",
+                        evidence_id=eid, status="done",
+                        message=f"{it.path.name} changed since last run",
+                        details={"new_size": it.size, "mtime_ns": it.mtime_ns})
+                    custody.record("evidence_changed", tool="dfir", args=[eid, it.path.name],
+                                   evidence_id=eid,
+                                   outputs=[f"size:{it.size}", f"mtime_ns:{it.mtime_ns}"],
+                                   activity_seq=chg_seq)
+                    notes = forget_evidence(the_case, eid, it.label)
+                    delete_evidence_rows(con, eid)
+                    for n in notes:
+                        limitations.append(n)
+                        _say(f"[intake] warning: {n}")
+                    activity.event("preservation", "artifact_written", "system:intake", "stale_removed",
+                                   evidence_id=eid, status="failed" if notes else "done",
+                                   message=f"derived files of {it.path.name} cleared",
+                                   details={"label": it.label, "notes": notes})
+                    _say(f"[intake] {eid} {it.path.name} changed since last run: re-hashing and re-parsing")
+            finally:
+                con.close()
         manifest.save(the_case.manifest_path)
         _write_register(the_case, manifest, activity, "identification", limitations)
         man_seq = activity.event("identification", "artifact_written", "system:intake", "manifest",
@@ -366,25 +396,6 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             "routed": sum(1 for i in manifest.items if i.playbook is not None),
             "unsupported": sum(1 for i in manifest.items if i.status == "unsupported"),
             "encrypted": sum(1 for i in manifest.items if i.encrypted or i.status == "encrypted")})
-        if manifest.changed:
-            con = open_store(the_case.db_path)
-            try:
-                for eid in manifest.changed:
-                    it = manifest.get(eid)
-                    chg_seq = activity.event(
-                        "preservation", "artifact_written", "system:intake", "evidence_changed",
-                        evidence_id=eid, status="done",
-                        message=f"{it.path.name} changed since last run",
-                        details={"new_size": it.size, "mtime_ns": it.mtime_ns})
-                    custody.record("evidence_changed", tool="dfir", args=[eid, it.path.name],
-                                   evidence_id=eid,
-                                   outputs=[f"size:{it.size}", f"mtime_ns:{it.mtime_ns}"],
-                                   activity_seq=chg_seq)
-                    forget_evidence(the_case, eid, it.label)
-                    delete_evidence_rows(con, eid)
-                    _say(f"[intake] {eid} {it.path.name} changed since last run: re-hashing and re-parsing")
-            finally:
-                con.close()
         custody.record("intake", tool="dfir", args=[str(p) for p in evidence],
                        outputs=[str(the_case.manifest_path)], activity_seq=man_seq)
         for it in manifest.items:

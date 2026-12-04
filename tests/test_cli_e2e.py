@@ -575,3 +575,62 @@ def test_readme_shows_failed_phase_after_stage_failure(env, monkeypatch):
     assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
     readme = (tmp_path / "cases" / "t 1" / "CASE_README.md").read_text(encoding="utf-8")
     assert "| examination | failed |" in readme
+
+
+def test_locked_extracted_dir_does_not_abort_intake_or_keep_stale_results(env, monkeypatch):
+    # C1: a changed file whose extracted folder cannot be deleted must still be re-parsed.
+    tmp_path, ev, brief, cfg = env
+    monkeypatch.setattr(runner, "load_playbook",
+                        lambda name: Playbook(name, [PlaybookStep("hash", "hash"),
+                                                     PlaybookStep("ok", "ok_parser")]))
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
+    case_dir = tmp_path / "cases" / "t 1"
+    label = json.loads((case_dir / "_system" / "manifest.json").read_text(encoding="utf-8"))["items"][0]["label"]
+    (case_dir / "02_extracted" / label).mkdir(parents=True, exist_ok=True)
+    (case_dir / "02_extracted" / label / "x.bin").write_bytes(b"1")
+    st = ev.stat().st_mtime_ns
+    ev.write_bytes(b"\x00" * 510 + b"\x55\xaa" + b"\x01" * 1024)
+    os.utime(ev, ns=(st + 10**9, st + 10**9))
+
+    def locked(path):
+        raise PermissionError("locked")
+    monkeypatch.setattr(runner, "_rmtree_force", locked)
+    res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
+    assert res.exit_code == 0, res.output
+    recs = [json.loads(l) for l in (case_dir / "01_evidence" / "custody.log").read_text(encoding="utf-8").splitlines()]
+    assert len([r for r in recs if r["action"] == "parse"]) == 4  # steps reran, no stale reuse
+    assert "stage intake failed" not in res.output
+    m = json.loads((case_dir / "_system" / "manifest.json").read_text(encoding="utf-8"))
+    assert m["items"]
+    assert "could not be removed" in (case_dir / "07_reports" / "final" / "report.md").read_text(encoding="utf-8")
+
+
+def test_case_json_exists_even_if_brief_copy_fails(env, monkeypatch):
+    # I3: the folder must stay resumable when the case stage dies early.
+    from dfir.case import Case
+    tmp_path, ev, brief, cfg = env
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+
+    def boom(self, text):
+        raise OSError("disk full")
+    monkeypatch.setattr(Case, "set_brief", boom)
+    _run(cfg, "--case-dir", "cases/t 1", "--brief", str(brief), str(ev))
+    assert (tmp_path / "cases" / "t 1" / "case.json").is_file()
+    monkeypatch.undo()
+    # (resume check) a plain re-run is accepted, not refused as foreign
+    from dfir.case_folder import check_case_folder
+    assert check_case_folder(tmp_path / "cases" / "t 1", [ev], None, 0).resume
+
+
+def test_case_at_oserror_is_clean_exit_2(env, monkeypatch):
+    # M8
+    from dfir.case import Case
+    tmp_path, ev, brief, cfg = env
+
+    def deny(path):
+        raise PermissionError("denied")
+    monkeypatch.setattr(Case, "at", classmethod(lambda cls, path: deny(path)))
+    res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
+    assert res.exit_code == 2, res.output
+    assert "cannot create the case folder" in res.output

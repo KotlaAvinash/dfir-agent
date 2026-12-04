@@ -155,7 +155,9 @@ The executables live in the venv: `.venv\Scripts\dfir.exe` (activate with
 
 - `--case-dir` — the case folder itself (created if missing). **Required for unattended runs**
   (no terminal, scheduled tasks): without it a non-interactive run exits 2. `--case` +
-  `--cases-dir` is a shorthand for `<cases-dir>\<case>`.
+  `--cases-dir` is a shorthand for `<cases-dir>\<case>`. `--case` without `--cases-dir` uses
+  `cases_root` from settings, which defaults to `dfir-cases` next to this repository (the repo's
+  parent folder), **not** `.\cases` as in earlier versions.
 - In an interactive terminal, with no location given, the run asks for the case name, then
   `Where should this case be saved?` (suggested from `cases_root` in settings), then the
   investigator (optional).

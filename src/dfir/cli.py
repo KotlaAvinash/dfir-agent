@@ -49,7 +49,8 @@ app = typer.Typer(add_completion=False, no_args_is_help=True,
 
 def make_router(config_dir: Path) -> Router:
     """Model router for the run (tests monkeypatch this to inject fake models)."""
-    return Router(Path(config_dir) / "models.yaml")
+    retries = load_settings(Path(config_dir) / "settings.yaml").llm_max_retries
+    return Router(Path(config_dir) / "models.yaml", max_retries=retries)
 
 
 def _say(msg: str) -> None:

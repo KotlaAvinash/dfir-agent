@@ -53,6 +53,7 @@ class Settings:
     tool_output_chars: int = 20000
     agent_max_steps: int = 60
     step_timeout_s: int = 7200
+    llm_max_retries: int = 5
     cases_root: Path | None = None
     probe_timeout_s: int = 120
     triage_targets: list[str] = field(default_factory=lambda: list(DEFAULT_TRIAGE_TARGETS))

@@ -33,6 +33,17 @@ class Turn:
     usage: dict = field(default_factory=dict)
 
 
+@dataclass
+class Exchange:
+    """One completed step in neutral form: what was sent and the turn that came back.
+
+    Used to replay a conversation on a different model (provider-specific blocks such as
+    thinking are deliberately not part of it)."""
+    user_text: str | None
+    tool_results: list[ToolResult] | None
+    turn: Turn
+
+
 class ModelError(Exception):
     """A model call failed after the SDK's own retries."""
 
@@ -40,6 +51,8 @@ class ModelError(Exception):
 class Conversation(Protocol):
     def step(self, user_text: str | None = None,
              tool_results: list[ToolResult] | None = None) -> Turn: ...
+
+    def seed(self, exchanges: list[Exchange]) -> None: ...
 
 
 class ChatModel(Protocol):

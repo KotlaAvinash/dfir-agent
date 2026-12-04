@@ -6,6 +6,7 @@ sql_row_cap: 200
 tool_output_chars: 20000
 agent_max_steps: 60
 step_timeout_s: 7200
+llm_max_retries: 5   # SDK-level retries (429/5xx/connection) per model call
 # cases_root: D:/dfir-cases   # default: dfir-cases next to the dfir checkout
 # Files copied out of Windows images into 02_extracted (globs relative to the system volume;
 # {a,b} sets are expanded by the parser). Over-cap files are skipped and noted in _index.csv.

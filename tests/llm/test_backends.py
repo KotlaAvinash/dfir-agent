@@ -51,7 +51,9 @@ def test_anthropic_request_shape():
     for banned in ("temperature", "top_p", "top_k", "tool_choice"):
         assert banned not in req
     assert t.stop == "tool_use" and t.tool_calls[0].arguments == {"query": "select 1"}
-    assert t.tool_calls[0].id == "tu_1" and t.usage == {"input_tokens": 5, "output_tokens": 7}
+    assert t.tool_calls[0].id == "tu_1"
+    assert t.usage == {"input_tokens": 5, "output_tokens": 7,
+                       "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
 
 
 def test_anthropic_history_keeps_assistant_content_verbatim():
@@ -99,7 +101,7 @@ def test_anthropic_pause_turn_auto_resends():
     assert len(stub.requests) == 2
     assert stub.requests[1]["messages"][-1] == {"role": "assistant", "content": p.content}
     assert t.stop == "end" and t.text == "part1 part2"
-    assert t.usage == {"input_tokens": 4, "output_tokens": 6}
+    assert t.usage["input_tokens"] == 4 and t.usage["output_tokens"] == 6
 
 
 def test_anthropic_string_input_is_parsed():
@@ -220,3 +222,88 @@ def test_anthropic_context_window_exceeded_maps_to_max_tokens():
     stub = StubAnthropic([canned("model_context_window_exceeded", text="partial")])
     t = AnthropicModel("m", client=stub).start("s", []).step(user_text="1")
     assert t.stop == "max_tokens" and t.text == "partial"
+
+
+# ---------------- H1 task 2: caching, context editing, truncation ----------------
+
+def test_request_has_cache_control_and_context_editing_and_betas():
+    stub = StubAnthropic([canned(text="x")])
+    AnthropicModel("m", client=stub).start("s", [SQL_SPEC]).step(user_text="go")
+    req = stub.requests[0]
+    assert req["cache_control"] == {"type": "ephemeral"}
+    assert req["context_management"] == {"edits": [{"type": "clear_tool_uses_20250919"}]}
+    assert req["betas"] == ["server-side-fallback-2026-07-01", "context-management-2025-06-27"]
+    assert req["fallbacks"] == "default"
+
+
+def test_requests_prefix_stable_across_turns():
+    r1 = canned(stop_reason="tool_use", text="a", tool=("sql", {"query": "q"}))
+    stub = StubAnthropic([r1, canned(text="b")])
+    spec = ToolSpec("sql", "d", {"type": "object", "properties": {"z": {}, "a": {}}})
+    conv = AnthropicModel("m", client=stub).start("sys", [spec])
+    conv.step(user_text="go")
+    conv.step(tool_results=[ToolResult("tu_1", "ok")])
+    a, b = stub.requests
+    for k in a:
+        if k != "messages":
+            assert json.dumps(a[k], sort_keys=False, default=str) == json.dumps(b[k], sort_keys=False, default=str), k
+    assert b["messages"][:len(a["messages"])] == a["messages"]
+    assert len(b["messages"]) == len(a["messages"]) + 2
+    # tool schema serialised with sorted keys
+    assert list(a["tools"][0]["input_schema"]["properties"]) == ["a", "z"]
+
+
+def test_usage_cache_tokens_logged():
+    resp = canned(text="x")
+    resp.usage.cache_read_input_tokens = 40
+    resp.usage.cache_creation_input_tokens = 9
+    t = AnthropicModel("m", client=StubAnthropic([resp])).start("s", []).step(user_text="go")
+    assert t.usage["cache_read_input_tokens"] == 40 and t.usage["cache_creation_input_tokens"] == 9
+
+
+def test_max_tokens_tool_use_gets_not_executed_results_then_note():
+    r1 = canned("max_tokens", text="cut", tool=("sql", {"query": "q"}))
+    stub = StubAnthropic([r1, canned(text="ok")])
+    conv = AnthropicModel("m", client=stub).start("s", [SQL_SPEC])
+    t = conv.step(user_text="go")
+    assert t.stop == "max_tokens" and t.tool_calls == []
+    conv.step(user_text="shorter")
+    last = stub.requests[1]["messages"][-1]
+    assert last["role"] == "user"
+    assert last["content"][0]["type"] == "tool_result" and last["content"][0]["tool_use_id"] == "tu_1"
+    assert last["content"][0]["is_error"] is True
+    assert last["content"][-1] == {"type": "text", "text": "shorter"}
+
+
+def test_client_max_retries_from_constructor(monkeypatch):
+    seen = {}
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: seen.update(kw) or object())
+    AnthropicModel("m", max_retries=5).client
+    assert seen["max_retries"] == 5
+
+
+def test_seed_rebuilds_history_without_thinking():
+    from dfir.llm.types import Exchange, ToolCall
+    stub = StubAnthropic([canned(text="ok")])
+    conv = AnthropicModel("m", client=stub).start("s", [SQL_SPEC])
+    conv.seed([Exchange("go", None, Turn("hi", [ToolCall("tu_1", "sql", {"query": "q"})], "tool_use", {})),
+               Exchange(None, [ToolResult("tu_1", "rows")], Turn("done", [], "end", {}))])
+    conv.step(user_text="more")
+    msgs = stub.requests[0]["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant", "user"]
+    assert msgs[1]["content"] == [{"type": "text", "text": "hi"},
+                                  {"type": "tool_use", "id": "tu_1", "name": "sql", "input": {"query": "q"}}]
+    assert msgs[2]["content"][0]["type"] == "tool_result"
+
+
+def test_openai_seed_and_max_tokens_orphans():
+    from dfir.llm.types import Exchange, ToolCall
+    stub = StubOpenAI([oai_resp("ok")])
+    conv = OpenAICompatModel("m", "u", "k", client=stub).start("s", [SQL_SPEC])
+    conv.seed([Exchange("go", None, Turn("hi", [ToolCall("c1", "sql", {"query": "q"})], "tool_use", {}))])
+    conv.step(user_text="next")
+    msgs = stub.requests[0]["messages"]
+    assert msgs[2]["tool_calls"][0]["id"] == "c1"
+    assert msgs[3]["role"] == "tool" and msgs[3]["tool_call_id"] == "c1"
+    assert msgs[4] == {"role": "user", "content": "next"}

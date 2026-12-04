@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
 from pathlib import Path
@@ -8,7 +9,9 @@ import yaml
 
 from .anthropic_backend import AnthropicModel
 from .openai_backend import OpenAICompatModel
-from .types import ModelError, ToolResult, ToolSpec, Turn
+from .types import Exchange, ModelError, ToolResult, ToolSpec, Turn
+
+log = logging.getLogger(__name__)
 
 _VAR = re.compile(r"\$\{([^}]+)\}")
 
@@ -39,35 +42,67 @@ def _resolve(entry: dict) -> dict:
 
 
 DEFAULT_FACTORIES = {
-    "anthropic": lambda cfg: AnthropicModel(cfg["model"], effort=cfg.get("effort", "high")),
+    "anthropic": lambda cfg: AnthropicModel(cfg["model"], effort=cfg.get("effort", "high"),
+                                            max_retries=cfg.get("max_retries", 5)),
     "openai_compat": lambda cfg: OpenAICompatModel(
         cfg["model"], base_url=cfg["base_url"], api_key=cfg["api_key"],
-        tool_mode=cfg.get("tool_mode", "native")),
+        tool_mode=cfg.get("tool_mode", "native"), max_retries=cfg.get("max_retries", 5)),
 }
 
 
 class FallbackConversation:
+    """Binds to the first usable model on the first turn. After that, one non-retryable failure
+    (the SDK has already retried) switches to the next configured model, replaying the neutral
+    history; later failures propagate."""
+
     def __init__(self, role: str, entries: list[dict], factories: dict,
-                 system: str, tools: list[ToolSpec]):
+                 system: str, tools: list[ToolSpec], max_retries: int = 5):
         self.role, self._entries, self._factories = role, entries, factories
-        self._system, self._tools = system, tools
+        self._system, self._tools, self._max_retries = system, tools, max_retries
         self._bound = None
+        self._index = -1
+        self._switched = False
+        self._exchanges: list[Exchange] = []
+        self._notes: list[str] = []
         self.model_name: str | None = None
+
+    def drain_notes(self) -> list[str]:
+        notes, self._notes = self._notes, []
+        return notes
+
+    def _open(self, entry: dict):
+        provider = entry.get("provider", "?")
+        cfg = _resolve(entry)
+        cfg.setdefault("max_retries", self._max_retries)
+        factory = self._factories.get(provider)
+        if factory is None:
+            raise ModelError(f"unknown provider {provider!r}")
+        model = factory(cfg)
+        return model, model.start(self._system, self._tools)
+
+    def _bind(self, idx: int, model, conv) -> None:
+        self._bound, self._index = conv, idx
+        self.model_name = getattr(model, "name", self._entries[idx].get("provider", "?"))
+
+    def _record(self, user_text, tool_results, turn: Turn) -> Turn:
+        self._exchanges.append(Exchange(user_text, tool_results, turn))
+        return turn
 
     def step(self, user_text: str | None = None,
              tool_results: list[ToolResult] | None = None) -> Turn:
         if self._bound is not None:
-            return self._bound.step(user_text=user_text, tool_results=tool_results)
+            try:
+                turn = self._bound.step(user_text=user_text, tool_results=tool_results)
+            except ModelError as e:
+                if self._switched:
+                    raise
+                return self._switch(e, user_text, tool_results)
+            return self._record(user_text, tool_results, turn)
         errors: list[str] = []
-        for entry in self._entries:
+        for idx, entry in enumerate(self._entries):
             provider = entry.get("provider", "?")
             try:
-                cfg = _resolve(entry)
-                factory = self._factories.get(provider)
-                if factory is None:
-                    raise ModelError(f"unknown provider {provider!r}")
-                model = factory(cfg)
-                conv = model.start(self._system, self._tools)
+                model, conv = self._open(entry)
                 turn = conv.step(user_text=user_text, tool_results=tool_results)
             except _Missing as e:
                 errors.append(f"{provider}: skipped ({e})")
@@ -75,28 +110,56 @@ class FallbackConversation:
             except ModelError as e:
                 errors.append(f"{provider}: {e}")
                 continue
-            self._bound = conv
-            self.model_name = getattr(model, "name", provider)
-            return turn
+            self._bind(idx, model, conv)
+            return self._record(user_text, tool_results, turn)
         raise ModelError(f"all providers failed for role {self.role!r}: " + "; ".join(errors))
+
+    def _switch(self, cause: ModelError, user_text, tool_results) -> Turn:
+        self._switched = True  # at most one switch per run, whether or not it succeeds
+        old = self.model_name
+        errors = [f"{old}: {cause}"]
+        for idx in range(self._index + 1, len(self._entries)):
+            entry = self._entries[idx]
+            provider = entry.get("provider", "?")
+            try:
+                model, conv = self._open(entry)
+                conv.seed(list(self._exchanges))
+                turn = conv.step(user_text=user_text, tool_results=tool_results)
+            except _Missing as e:
+                errors.append(f"{provider}: skipped ({e})")
+                continue
+            except ModelError as e:
+                errors.append(f"{provider}: {e}")
+                break
+            self._bind(idx, model, conv)
+            note = (f"model switched mid-run from {old} to {self.model_name} after: {cause}. "
+                    "History replayed from neutral transcript; thinking blocks dropped.")
+            self._notes.append(note)
+            log.warning(note)
+            return self._record(user_text, tool_results, turn)
+        raise ModelError(f"model failed mid-run and no fallback worked for role {self.role!r}: "
+                         + "; ".join(errors)) from cause
 
 
 class FallbackModel:
-    def __init__(self, role: str, entries: list[dict], factories: dict):
+    def __init__(self, role: str, entries: list[dict], factories: dict, max_retries: int = 5):
         self.role, self._entries, self._factories = role, entries, factories
+        self.max_retries = max_retries
         self.name = f"fallback:{role}"
 
     def start(self, system: str, tools: list[ToolSpec]) -> FallbackConversation:
-        return FallbackConversation(self.role, self._entries, self._factories, system, tools)
+        return FallbackConversation(self.role, self._entries, self._factories, system, tools,
+                                    self.max_retries)
 
 
 class Router:
-    def __init__(self, models_yaml: Path, factories: dict | None = None):
+    def __init__(self, models_yaml: Path, factories: dict | None = None, max_retries: int = 5):
         data = yaml.safe_load(Path(models_yaml).read_text(encoding="utf-8")) or {}
         self.roles: dict[str, list[dict]] = data.get("roles", {})
         self.factories = dict(DEFAULT_FACTORIES) if factories is None else factories
+        self.max_retries = max_retries
 
     def for_role(self, role: str) -> FallbackModel:
         if role not in self.roles:
             raise ModelError(f"no models configured for role {role!r}")
-        return FallbackModel(role, self.roles[role], self.factories)
+        return FallbackModel(role, self.roles[role], self.factories, self.max_retries)

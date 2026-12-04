@@ -100,6 +100,42 @@ The console is built on that log, so the two are designed together.
 - **Export.** At run end, the report stage writes `report/activity_log.csv` (flattened, one row per output file) and `report/activity_log.md` (a chronological table per phase). Both are atomic writes, and both are themselves logged as `artifact_written`.
 - **Phase state is derived from the log,** not stored separately. `phase_started` and `phase_finished` records bound each phase. Phases may overlap, for example Analysis starting while slow Examination steps still run.
 
+### 5.1a Per-phase logs
+
+Alongside the master `activity.jsonl`, every phase gets its own detailed log folder, written live as the phase runs:
+
+```
+cases/<case>/logs/
+  1-identification/   phase.log  phase.jsonl
+  2-preservation/     phase.log  phase.jsonl
+  3-examination/      phase.log  phase.jsonl  tools/<evidence>-<step>-<run_id>.log
+  4-analysis/         phase.log  phase.jsonl  agents/<agent>-<run_id>.log
+  5-reporting/        phase.log  phase.jsonl
+```
+
+- **`phase.jsonl`** holds exactly that phase's activity records, in the same schema, written by the same `ActivityLog` call, which routes each record to the master log and to its phase log.
+- **`phase.log`** is the human-readable detailed log. Each action is a multi-line block:
+  - header: `[2026-12-04T10:12:30Z → 10:13:11Z | 41s] examination · tool:hayabusa 4.5.1 · scan_evtx · E001 · done`
+  - the full command line;
+  - every input, with path and SHA-256;
+  - every output, with full path, folder, file name, format, size, SHA-256 and rows;
+  - notes and errors;
+  - the last 50 lines of the tool's own console output.
+  - Phase start and end blocks summarise the phase: counts, duration, failures.
+- **What each phase's log adds beyond the master record:**
+
+| Phase | Extra detail |
+|---|---|
+| ① Identification | For every file: signature bytes matched, kind decided, OS/FS detected, playbook chosen and why, skipped or unsupported reasons |
+| ② Preservation | Per item: bytes hashed, duration, SHA-256 and MD5, segments included, changed-evidence detection with old and new size and mtime |
+| ③ Examination | `tools/*.log` keeps the **complete** stdout and stderr of every tool run. For Dissect, every plugin with its records written or skip reason. Rows loaded into the database per step. |
+| ④ Analysis | `agents/*.log` keeps every step of every agent: model, the assistant text, each tool call with full arguments, the result (truncated as the agent saw it), token usage, findings recorded, the stop reason. This is the readable twin of `agents/*.jsonl`. |
+| ⑤ Reporting | Per finding: verifier decision and reason (which event ids were missing). Every report file written with path, format and hash. Any locked-file fallbacks. |
+
+- **Consistency.** Every phase log file, and every tool and agent log, is itself registered as an output in the activity log. The completeness test covers them.
+- **In the console.** Every phase tab has a **Phase log** panel. It streams `phase.log` live with a level and evidence filter, and has buttons to open or download the phase's log files. Tool rows and agent cards link straight to their own `tools/…` or `agents/…` log.
+- **At run end** the report folder also gets `report/phase_logs.zip`, all five phase folders zipped and hashed, for handing over.
+
 **Mapping of existing stages to phases**
 
 | Phase | What it covers |
@@ -194,7 +230,7 @@ The console is built on that log, so the two are designed together.
 - New dependencies: fastapi, uvicorn, pywebview. These are pinned and added to the dependency registry. pywebview needs the Edge WebView2 runtime, which is present on Windows 10/11 and Server 2022; the doctor checks for it.
 
 ## 6. Build order
-1. **Activity log end to end.**
+1. **Activity log and per-phase logs end to end.**
    - `ActivityLog`, the schema and the phase mapping.
    - Instrument intake, runner, parsers (`outputs`), agent loop, verifier and report.
    - CSV and Markdown export, and `activity_seq` in custody.

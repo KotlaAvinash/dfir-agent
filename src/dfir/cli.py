@@ -15,7 +15,9 @@ from typing import Callable, Optional
 import typer
 
 from dfir import deps
-from dfir.activity import ActivityLog, Action, describe_file, new_run_id
+from dfir.activity import PHASE_DIRS, ActivityLog, Action, describe_file, new_run_id
+from dfir.activity_export import (export_csv, export_md, inventory_undeclared, logged_paths,
+                                  read_activity, zip_phase_logs)
 from dfir.agents.lead import run_lead
 from dfir.agents.loop import AgentResult
 from dfir.case import Case
@@ -304,6 +306,9 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
 
     begin("examination")
     records: list[StepRecord] = stage("pipeline", pipeline, default=None) or []
+    if the_case.db_path.exists():  # logged once the pipeline connection is closed, so it can be hashed
+        activity.event("examination", "artifact_written", "system:store", "db",
+                       outputs=[describe_file(the_case.db_path, "duckdb")])
     end("examination", "failed" if "pipeline" in failed_stages else "done",
         details={"steps": len(records)})
     end("preservation", "failed" if "hash" in failed_stages else "done")
@@ -366,8 +371,64 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
                        activity_seq=report_seqs.get(report_md))
     except Exception:  # noqa: BLE001
         pass
+    _write_activity_exports(the_case, activity)
     end("reporting")
+    _log_inventory(the_case, activity)
     typer.echo(str(report_md.resolve()))
+
+
+def _write_activity_exports(the_case: Case, activity: ActivityLog) -> None:
+    """Reporting-phase tail: declare state files, write the three activity exports and declare
+    every log file. Never raises (logging must not abort a run)."""
+    state = sorted(p for p in the_case.state_dir.glob("*.json") if p.is_file())
+    if state:
+        activity.event("reporting", "artifact_written", _ACTOR, "state",
+                       outputs=[describe_file(p, "json") for p in state], message="case state files")
+    rdir = the_case.report_dir
+    exports = [("activity_log.csv", "csv", export_csv), ("activity_log.md", "md", export_md),
+               ("phase_logs.zip", "zip", zip_phase_logs)]  # zip last: it holds the other two's records
+    for name, fmt, fn in exports:
+        out = rdir / name
+        try:
+            n = fn(the_case.dir, out)
+        except Exception as e:  # noqa: BLE001
+            _say(f"[report] {name} FAILED: {type(e).__name__}: {e}")
+            activity.event("reporting", "stage_failed", _ACTOR, "export", status="failed",
+                           error=f"{name}: {type(e).__name__}: {e}")
+            continue
+        activity.event("reporting", "artifact_written", "system:report", "export",
+                       outputs=[describe_file(out, fmt, rows=n if isinstance(n, int) else None)])
+    try:
+        logs: list = []
+        for d in PHASE_DIRS.values():
+            pdir = the_case.dir / "logs" / d
+            for name, fmt in (("phase.log", "text"), ("phase.jsonl", "jsonl")):
+                if (pdir / name).is_file():
+                    logs.append(describe_file(pdir / name, fmt))
+        for sub in ("3-examination/tools", "4-analysis/agents"):
+            logs += [describe_file(p, "text") for p in sorted((the_case.dir / "logs" / sub).glob("*.log"))
+                     if p.is_file()]
+        if the_case.custody_path.is_file():
+            logs.append(describe_file(the_case.custody_path, "jsonl"))
+    except Exception as e:  # noqa: BLE001
+        activity._fail(e)
+        return
+    activity.event("reporting", "artifact_written", _ACTOR, "logs", outputs=logs,
+                   message="phase, tool and agent logs and the custody log",
+                   details={"note": "custody.log continues after this record"})
+
+
+def _log_inventory(the_case: Case, activity: ActivityLog) -> None:
+    """Last record before run_finished: any case file no record declares (should be none)."""
+    try:
+        found = inventory_undeclared(the_case.dir, logged_paths(read_activity(the_case.dir)))
+    except Exception as e:  # noqa: BLE001
+        activity._fail(e)
+        return
+    if found:
+        _say(f"[report] {len(found)} undeclared file(s) in the case directory (see activity log)")
+        activity.event("system", "artifact_written", _ACTOR, "inventory", outputs=found,
+                       message=f"{len(found)} undeclared file(s)", details={"undeclared": True})
 
 
 @app.command()

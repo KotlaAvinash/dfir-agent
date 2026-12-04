@@ -59,12 +59,18 @@ def _child(conn, parser_name: str, module: str, item: EvidenceItem, ctx: StepCon
 
 
 def _hash_outputs(out: StepOutput) -> None:
-    """Fill size/sha256 of declared outputs here, in the step process (never in the parent)."""
+    """Fill size/sha256 of declared outputs here, in the step process (never in the parent).
+    The rows file is JSONL by the StepOutput contract, so it is declared even if the parser didn't."""
     filled: list[OutputFile] = []
     for o in getattr(out, "outputs", None) or []:
         if isinstance(o, OutputFile) and not o.sha256:
             o = describe_file(Path(o.path), o.format, o.rows)
         filled.append(o)
+    rows_file = getattr(out, "rows_file", None)
+    if rows_file and Path(rows_file).is_file():
+        rp = str(Path(rows_file).resolve())
+        if not any(isinstance(o, OutputFile) and o.path == rp for o in filled):
+            filled.append(describe_file(Path(rows_file), "jsonl"))
     out.outputs = filled
 
 
@@ -130,6 +136,10 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 records[key] = StepRecord(item.evidence_id, st.id, prev["status"],
                                           list(prev.get("notes", [])))
                 arts[key] = art_state.get(item.evidence_id, {}).get(st.id, {})
+                if activity is not None:  # the new run's view shows every step, reused ones too
+                    activity.event("preservation" if st.parser == "hash" else "examination",
+                                   "step_finished", f"tool:{st.parser}", st.id, status=prev["status"],
+                                   evidence_id=item.evidence_id, message="reused from earlier run")
             else:
                 todo[key] = (item, st)
 
@@ -347,9 +357,6 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                     conn.close()
                     fail_unrun(key, item, st,
                                f"worker failed to start within {_STARTUP_GUARD_S}s", started_utc)
-        if activity is not None:
-            activity.event("examination", "artifact_written", "system:store", "db",
-                           outputs=[describe_file(case.db_path, "duckdb")])
     finally:
         for r in running:  # abnormal exit: never leave children behind
             _stop(r[3])

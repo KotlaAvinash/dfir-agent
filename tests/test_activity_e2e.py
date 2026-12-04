@@ -141,3 +141,73 @@ def test_log_write_failure_adds_one_limitation(env, monkeypatch):
     lims = (tmp_path / "cases" / "t 1" / "report" / "report.md").read_text(
         encoding="utf-8").split("## Limitations", 1)[1]
     assert lims.count("activity log write failed: disk full") == 1
+
+
+def test_every_case_file_is_declared(run_cli_fake):
+    case_dir, _ = run_cli_fake
+    recs = load_activity(case_dir)
+    assert not [r for r in recs if r["action"] == "inventory"], "undeclared files: see inventory record"
+    logged = {o["path"] for r in recs for o in (r["outputs"] or [])}
+    for p in case_dir.rglob("*"):
+        if p.is_file() and p.name not in {"activity.jsonl"} and p.name not in {"phase.log", "phase.jsonl"} \
+           and not p.name.endswith(".duckdb.wal"):
+            assert str(p.resolve()) in logged, f"not in activity log: {p}"
+    for name in ["activity_log.csv", "activity_log.md", "phase_logs.zip"]:
+        assert (case_dir / "report" / name).exists()
+    exports = {r["outputs"][0]["file"]: r for r in recs if r["kind"] == "artifact_written"
+               and r["outputs"] and r["outputs"][0]["file"] in
+               {"activity_log.csv", "activity_log.md", "phase_logs.zip"}}
+    assert {k: v["outputs"][0]["format"] for k, v in exports.items()} == {
+        "activity_log.csv": "csv", "activity_log.md": "md", "phase_logs.zip": "zip"}
+    assert all(v["outputs"][0]["sha256"] and v["phase"] == "reporting" for v in exports.values())
+    logs = [r for r in recs if r["action"] == "logs"]
+    assert len(logs) == 1
+    files = {o["file"] for o in logs[0]["outputs"]}
+    assert {"phase.log", "phase.jsonl", "custody.log"} <= files
+    assert sum(o["file"] == "phase.log" for o in logs[0]["outputs"]) == 5
+    assert any(o["file"].startswith("lead-") for o in logs[0]["outputs"])
+    assert logs[0]["details"]["note"] == "custody.log continues after this record"
+    db = [r for r in recs if r["kind"] == "artifact_written" and r["action"] == "db"]
+    assert len(db) == 1 and db[0]["outputs"][0]["sha256"] and db[0]["outputs"][0]["format"] == "duckdb"
+    state = [r for r in recs if r["action"] == "state"]
+    assert len(state) == 1 and {o["file"] for o in state[0]["outputs"]} >= {"steps.json", "lead.json"}
+    assert recs[-1]["kind"] == "run_finished"
+    for ph in ["1-identification", "2-preservation", "3-examination", "4-analysis", "5-reporting"]:
+        assert (case_dir / "logs" / ph / "phase.log").is_file()
+
+
+def test_inventory_record_for_stray_file(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    case_dir = tmp_path / "cases" / "t 1"
+    case_dir.mkdir(parents=True)
+    (case_dir / "stray.bin").write_bytes(b"x")
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    recs = load_activity(case_dir)
+    inv = [r for r in recs if r["action"] == "inventory"]
+    assert len(inv) == 1 and inv[0]["details"] == {"undeclared": True}
+    assert [o["file"] for o in inv[0]["outputs"]] == ["stray.bin"] and inv[0]["outputs"][0]["undeclared"]
+    assert recs[-2] is inv[0] and recs[-1]["kind"] == "run_finished"
+
+
+def test_rerun_appends_phase_logs_with_run_header(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    case_dir = tmp_path / "cases" / "t 1"
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    first = {ph: (ph / "phase.log").read_text(encoding="utf-8") for ph in (case_dir / "logs").iterdir()}
+    assert len(first) == 5
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    recs = load_activity(case_dir)
+    run_ids = [r["run_id"] for r in recs if r["kind"] == "run_started"]
+    for ph, before in first.items():
+        text = (ph / "phase.log").read_text(encoding="utf-8")
+        assert text.startswith(before), ph
+        heads = [ln for ln in text.splitlines() if ln.startswith("===== run ")]
+        assert [h.split()[2] for h in heads] == run_ids, ph
+    reused = [r for r in recs if r["run_id"] == run_ids[1] and r["kind"] == "step_finished"
+              and r["action"] == "ok"]
+    assert len(reused) == 1 and reused[0]["status"] == "done"
+    assert reused[0]["message"] == "reused from earlier run" and reused[0]["evidence_id"] == "E001"
+    assert reused[0]["phase"] == "examination" and reused[0]["actor"] == "tool:ok_parser"
+    assert not [r for r in recs if r["action"] == "inventory"]

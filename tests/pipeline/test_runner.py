@@ -266,8 +266,8 @@ def test_step_records_outputs_and_tool_log(env):
     assert any(o["path"] == str(tl.resolve()) and o["sha256"] for o in fin["outputs"])
     phase_log = (case.dir / "logs/3-examination/phase.log").read_text(encoding="utf-8")
     assert "tail:" in phase_log and "finished ok" in phase_log
-    db = [r for r in recs if r["kind"] == "artifact_written" and r["actor"] == "system:store"]
-    assert db and db[0]["phase"] == "examination" and db[0]["outputs"][0]["format"] == "duckdb"
+    # case.duckdb is logged by the CLI once the pipeline connection is closed (hashable on Windows)
+    assert not [r for r in recs if r["kind"] == "artifact_written" and r["actor"] == "system:store"]
     parse = [l for l in _custody(case) if l["action"] == "parse"][0]
     assert parse["activity_seq"] == fin["seq"]
 

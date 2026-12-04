@@ -42,9 +42,13 @@ class OutputFile:
     size_bytes: int | None
     sha256: str | None
     rows: int | None = None
+    undeclared: bool = False  # inventory fallback only: format guessed from the extension
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        if d.pop("undeclared"):
+            d["undeclared"] = True
+        return d
 
 
 def describe_file(path: Path, format: str, rows: int | None = None) -> OutputFile:
@@ -215,6 +219,8 @@ class ActivityLog:
         self.last_seq = 0
         self._on_error = on_error or (lambda m: print(m, file=sys.stderr))
         self._lock = threading.RLock()
+        self._started = _ts(_now())
+        self._headed: set[str] = set()  # phases whose phase.log already has this run's header
         self.master_path = self.case_dir / "activity.jsonl"
         self._recover()
 
@@ -302,6 +308,9 @@ class ActivityLog:
             phase = rec["phase"]
             if phase in PHASE_DIRS:
                 pdir = self.case_dir / "logs" / PHASE_DIRS[phase]
+                if phase not in self._headed:  # each run's blocks sit under its own header
+                    self._headed.add(phase)
+                    self._try(pdir / "phase.log", f"===== run {self.run_id} started {self._started} =====\n")
                 self._try(pdir / "phase.jsonl", line)
                 self._try(pdir / "phase.log", block)
             return seq
@@ -331,13 +340,9 @@ class ActivityLog:
         for d in PHASE_DIRS.values():
             for name in ("phase.jsonl", "phase.log"):
                 self._ensure_newline(self.case_dir / "logs" / d / name)
-        # Run header first, so interrupted blocks recovered below sit under this run's section
-        # (their records keep the original run_id).
-        header = f"===== run {self.run_id} started {_ts(_now())} =====\n"
-        for d in PHASE_DIRS.values():
-            p = self.case_dir / "logs" / d / "phase.log"
-            if p.exists():
-                self._try(p, header)
+        # The run header is written lazily before this run's first block in each phase.log, so
+        # interrupted blocks recovered below sit under this run's section (their records keep
+        # the original run_id).
         for s in open_starts.values():
             t1 = _now()
             t0 = _parse_ts(s.get("ts_start") or "")

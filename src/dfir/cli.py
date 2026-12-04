@@ -130,20 +130,27 @@ def run(
     activity = ActivityLog(the_case.dir, new_run_id(_existing_run_ids(the_case.dir / "activity.jsonl")),
                            on_error=on_log_error)
     exit_code = 0
+    interrupted: str | None = None
     phases: dict[str, Action] = {}
     try:
         _execute(evidence, case, brief_text, config, settings, the_case, custody, activity, limitations, phases)
     except typer.Exit as e:
         exit_code = e.exit_code
         raise
-    except BaseException:
+    except KeyboardInterrupt:
+        exit_code, interrupted = 130, "KeyboardInterrupt"
+        raise
+    except BaseException as e:
         exit_code = 1
+        if not isinstance(e, Exception):  # SystemExit / GeneratorExit: stopped, not failed
+            interrupted = type(e).__name__
         raise
     finally:
+        status = "interrupted" if interrupted else "failed" if exit_code else "done"
         for name, act in list(phases.items()):  # a phase left open by an early exit
-            act.finish("failed" if exit_code else "done")
-        activity.event("system", "run_finished", _ACTOR, "run", status="failed" if exit_code else "done",
-                       details={"exit_code": exit_code})
+            act.finish(status, error=interrupted)
+        activity.event("system", "run_finished", _ACTOR, "run", status=status,
+                       error=interrupted, details={"exit_code": exit_code})
 
 
 def _execute(evidence, case, brief_text, config, settings, the_case, custody, activity, limitations,
@@ -206,7 +213,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
         existing = Manifest.load(the_case.manifest_path) if the_case.manifest_path.exists() else None
         manifest = build_manifest(list(evidence), existing=existing)
         manifest.save(the_case.manifest_path)
-        man_seq = activity.event("identification", "artifact_written", "system:intake", "manifest_saved",
+        man_seq = activity.event("identification", "artifact_written", "system:intake", "manifest",
                                  outputs=[describe_file(the_case.manifest_path, "json")],
                                  message="evidence manifest saved")
         for it in manifest.items:
@@ -276,6 +283,9 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
                 limitations.append(msg)
                 act.finish("failed", error=f"{type(e).__name__}: {e}")
                 continue
+            except BaseException as e:  # Ctrl-C: every start gets a finish
+                act.finish("interrupted", error=type(e).__name__)
+                raise
             hash_seq = act.finish("done", details={"bytes": it.size, "sha256": sha256, "md5": md5,
                                                    "segments": len(files)})
             it.sha256, it.md5 = sha256, md5
@@ -289,6 +299,9 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             _say(f"[hash] {it.evidence_id} {it.path.name} sha256={sha256}")
         if changed:
             manifest.save(the_case.manifest_path)
+            activity.event("preservation", "artifact_written", "system:intake", "manifest",
+                           outputs=[describe_file(the_case.manifest_path, "json")],
+                           message="manifest updated with intake hashes")
 
     begin("preservation")  # stays open: the pipeline's hash steps log under it too
     stage("hash", hash_unplaybooked)
@@ -315,7 +328,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
         con = open_agent_store(the_case.db_path)
     except Exception as e:  # noqa: BLE001
         _say(f"error: cannot open case store: {type(e).__name__}: {e}")
-        _log_db(the_case, activity)
+        _log_db(the_case, activity, phases)
         raise typer.Exit(1)
     try:
         def lead() -> AgentResult:
@@ -361,7 +374,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
         try:
             con.close()
         finally:
-            _log_db(the_case, activity)  # final DB state, also when lead/verify/report failed
+            _log_db(the_case, activity, phases)  # final DB state, also when lead/verify/report failed
 
     report_md = next((p for p in paths if p.suffix == ".md"), None)
     if report_md is None:
@@ -378,12 +391,13 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
     typer.echo(str(report_md.resolve()))
 
 
-def _log_db(the_case: Case, activity: ActivityLog) -> None:
+def _log_db(the_case: Case, activity: ActivityLog, phases: dict) -> None:
     """Declare case.duckdb once every connection is closed (an open DB can't be hashed on
-    Windows, and lead/verify write to it after the pipeline)."""
+    Windows, and lead/verify write to it after the pipeline). Logged under reporting while
+    that phase is open, else under system (an early exit: no orphan reporting record)."""
     if the_case.db_path.exists():
-        activity.event("reporting", "artifact_written", "system:store", "db",
-                       outputs=[describe_file(the_case.db_path, "duckdb")])
+        activity.event("reporting" if "reporting" in phases else "system", "artifact_written",
+                       "system:store", "db", outputs=[describe_file(the_case.db_path, "duckdb")])
 
 
 def _write_activity_exports(the_case: Case, activity: ActivityLog) -> None:
@@ -405,26 +419,38 @@ def _write_activity_exports(the_case: Case, activity: ActivityLog) -> None:
             activity.event("reporting", "stage_failed", _ACTOR, "export", status="failed",
                            error=f"{name}: {type(e).__name__}: {e}")
             continue
-        activity.event("reporting", "artifact_written", "system:report", "export",
-                       outputs=[describe_file(out, fmt, rows=n if isinstance(n, int) else None)])
+        f = describe_file(out, fmt, rows=n if isinstance(n, int) else None)
+        f.point_in_time = True
+        activity.event("reporting", "artifact_written", "system:report", "export", outputs=[f],
+                       details={"point_in_time": True,
+                                "note": "snapshot of the activity log as of this record; the log "
+                                        "continues after it"})
     try:
         logs: list = []
-        for d in PHASE_DIRS.values():
+        for ph, d in PHASE_DIRS.items():
             pdir = the_case.dir / "logs" / d
             for name, fmt in (("phase.log", "text"), ("phase.jsonl", "jsonl")):
                 if (pdir / name).is_file():
-                    logs.append(describe_file(pdir / name, fmt))
+                    f = describe_file(pdir / name, fmt)
+                    f.point_in_time = ph == "reporting"  # this record itself is appended to it
+                    logs.append(f)
         for sub in ("3-examination/tools", "4-analysis/agents"):
             logs += [describe_file(p, "text") for p in sorted((the_case.dir / "logs" / sub).glob("*.log"))
                      if p.is_file()]
         if the_case.custody_path.is_file():
-            logs.append(describe_file(the_case.custody_path, "jsonl"))
+            f = describe_file(the_case.custody_path, "jsonl")
+            f.point_in_time = True
+            logs.append(f)
     except Exception as e:  # noqa: BLE001
         activity.report_failure(e)
         return
     activity.event("reporting", "artifact_written", _ACTOR, "logs", outputs=logs,
                    message="phase, tool and agent logs and the custody log",
-                   details={"note": "custody.log continues after this record"})
+                   details={"point_in_time": True,
+                            "note": "point-in-time: logs/5-reporting/phase.log and phase.jsonl get "
+                                    "this run's later reporting records and custody.log continues "
+                                    "on later runs, so their size/sha256 describe them as of this "
+                                    "record"})
 
 
 def _log_inventory(the_case: Case, activity: ActivityLog) -> None:

@@ -166,7 +166,10 @@ def test_every_case_file_is_declared(run_cli_fake):
     assert {"phase.log", "phase.jsonl", "custody.log"} <= files
     assert sum(o["file"] == "phase.log" for o in logs[0]["outputs"]) == 5
     assert any(o["file"].startswith("lead-") for o in logs[0]["outputs"])
-    assert logs[0]["details"]["note"] == "custody.log continues after this record"
+    assert logs[0]["details"]["point_in_time"] is True and "custody.log" in logs[0]["details"]["note"]
+    pit = {o["file"] for o in logs[0]["outputs"] if o.get("point_in_time")}
+    assert sorted(o["file"] for o in logs[0]["outputs"] if o.get("point_in_time")) == [
+        "custody.log", "phase.jsonl", "phase.log"] and pit
     db = [r for r in recs if r["kind"] == "artifact_written" and r["action"] == "db"]
     assert len(db) == 1 and db[0]["outputs"][0]["format"] == "duckdb" and db[0]["phase"] == "reporting"
     dbf = case_dir / "case.duckdb"  # hashed after the last connection closed: describes the final file
@@ -230,3 +233,85 @@ def test_db_declared_when_report_fails(env, monkeypatch):
     db = [r for r in load_activity(case_dir) if r["action"] == "db"]
     assert len(db) == 1 and db[0]["outputs"][0]["sha256"] == hashlib.sha256(
         (case_dir / "case.duckdb").read_bytes()).hexdigest()
+
+
+# --- final review fixes ------------------------------------------------------------------
+
+def _open_starts(recs):
+    ends = {r["action_id"] for r in recs if r["action_id"] != r["seq"]}
+    return [r for r in recs if r["status"] == "started" and r["seq"] not in ends]
+
+
+# Files whose content legitimately continues after the record that declares them (M1). They
+# are flagged ``point_in_time`` in that record; every other logged file must still match.
+POINT_IN_TIME = {"logs/5-reporting/phase.log", "logs/5-reporting/phase.jsonl", "custody.log",
+                 "report/activity_log.csv", "report/activity_log.md", "report/phase_logs.zip"}
+
+
+def test_latest_logged_hash_matches_every_file(env, monkeypatch):
+    """I1/M1: for every logged output, the latest logged sha256 is the file's current sha256,
+    except the documented point-in-time files. Exercises all three manifest saves (intake,
+    the pipeline hash step, hashing an item without playbook) over two runs."""
+    from dfir.pipeline import runner
+    from dfir.pipeline.playbooks import Playbook, PlaybookStep
+    tmp_path, ev, brief, cfg = env
+    monkeypatch.setattr(runner, "load_playbook", lambda name: Playbook(
+        name, [PlaybookStep("hash", "hash"), PlaybookStep("ok", "ok_parser")]))
+    txt = tmp_path / "evidence dir" / "notes.txt"
+    txt.write_text("just some text\n", encoding="utf-8")
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    case_dir = tmp_path / "cases" / "t 1"
+    for _ in range(2):
+        assert _run(cfg, "--case", "t 1", "--brief", str(brief), str(ev), str(txt)).exit_code == 0
+        recs = load_activity(case_dir)
+        latest: dict = {}
+        for r in recs:
+            for o in r["outputs"] or []:
+                latest[o["path"]] = o
+        flagged = {p for p, o in latest.items() if o.get("point_in_time")}
+        assert {str((case_dir / f).resolve()) for f in POINT_IN_TIME} == flagged
+        for path, o in latest.items():
+            if path in flagged:
+                continue
+            assert o["sha256"] == hashlib.sha256(open(path, "rb").read()).hexdigest(), path
+        man = [r for r in recs if r["action"] == "manifest" and r["kind"] == "artifact_written"]
+        assert {r["phase"] for r in man} == {"identification", "preservation"}
+    pit = [r for r in recs if any(o.get("point_in_time") for o in r["outputs"] or [])]
+    assert pit and all(r["details"].get("point_in_time") for r in pit)
+
+
+def test_keyboard_interrupt_closes_open_phases_as_interrupted(env, monkeypatch):
+    """I2: Ctrl-C finishes still-open phases as interrupted (not failed); no open starts."""
+    tmp_path, ev, brief, cfg = env
+
+    def ctrl_c(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli, "run_pipeline", ctrl_c)
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case", "t 1", str(ev))
+    assert res.exit_code != 0
+    recs = load_activity(tmp_path / "cases" / "t 1")
+    assert not _open_starts(recs)
+    fin = {r["phase"]: r["status"] for r in recs if r["kind"] == "phase_finished"}
+    assert fin["identification"] == "done"
+    assert fin["preservation"] == "interrupted" and fin["examination"] == "interrupted"
+    assert recs[-1]["kind"] == "run_finished" and recs[-1]["status"] == "interrupted"
+
+
+def test_interrupt_during_lead_has_no_orphan_reporting_records(env, monkeypatch):
+    """M3: the DB record written on the way out goes under 'system' when reporting never began."""
+    tmp_path, ev, brief, cfg = env
+
+    def ctrl_c(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli, "run_lead", ctrl_c)
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code != 0
+    case_dir = tmp_path / "cases" / "t 1"
+    recs = load_activity(case_dir)
+    assert not _open_starts(recs)
+    assert not [r for r in recs if r["phase"] == "reporting"]
+    assert not (case_dir / "logs" / "5-reporting").exists()
+    db = [r for r in recs if r["action"] == "db"]
+    assert len(db) == 1 and db[0]["phase"] == "system"
+    assert {r["phase"]: r["status"] for r in recs if r["kind"] == "phase_finished"}["analysis"] == "interrupted"

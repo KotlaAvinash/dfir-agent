@@ -132,8 +132,10 @@ class FallbackConversation:
                 errors.append(f"{provider}: {e}")
                 break
             self._bind(idx, model, conv)
+            same = old == self.model_name
             note = (f"model switched mid-run from {old} to {self.model_name} after: {cause}. "
-                    "History replayed from neutral transcript; thinking blocks dropped.")
+                    + ("Same model id: history replayed with thinking blocks preserved." if same else
+                       "History replayed from neutral transcript; thinking blocks dropped."))
             self._notes.append(note)
             log.warning(note)
             return self._record(user_text, tool_results, turn)

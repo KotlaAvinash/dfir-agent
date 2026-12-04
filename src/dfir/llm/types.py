@@ -31,6 +31,8 @@ class Turn:
     tool_calls: list[ToolCall] = field(default_factory=list)
     stop: str = "end"  # "end" | "tool_use" | "max_tokens" | "refusal"
     usage: dict = field(default_factory=dict)
+    # backend-private replay data ({"model": id, "messages": [...]}); only reused for the same model id
+    raw: dict | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass

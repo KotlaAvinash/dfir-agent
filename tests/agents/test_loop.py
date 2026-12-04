@@ -175,3 +175,118 @@ def test_model_switch_noted_in_transcript(tb, tmp_path):
     run_agent(Sw([Turn("x")]), "s", "t", tb, 5, p)
     recs = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()]
     assert any(r["direction"] == "note" and "switched" in r["text"] for r in recs)
+
+
+def test_continue_allowance_resets(tb, tmp_path):
+    fake = FakeModel([Turn("a", stop="max_tokens"), use(sql()), Turn("b", stop="max_tokens"),
+                      Turn("c")])
+    r = run_agent(fake, "s", "t", tb, 10, tmp_path / "t.jsonl")
+    assert r.status == "done" and r.final_text == "c" and r.steps == 4
+    assert fake.calls[3]["user_text"] == CONTINUE_TEXT
+
+
+def test_run_start_record(tb, tmp_path):
+    p = tmp_path / "t.jsonl"
+    for _ in range(2):
+        run_agent(FakeModel([Turn("x")]), "s", "t", tb, 5, p)
+    lines = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()]
+    starts = [x for x in lines if x["direction"] == "run_start"]
+    assert len(starts) == 2 and starts[0]["model"] == "fake" and starts[0]["ts"]
+    assert lines[0]["direction"] == "run_start"
+
+
+# --- Task 4: analysis activity logging ----------------------------------------------------
+
+from dfir.activity import ActivityLog  # noqa: E402
+
+
+def load_activity(case_dir):
+    out = []
+    for ln in (case_dir / "logs" / "activity.jsonl").read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(ln))
+        except ValueError:
+            continue
+    return out
+
+
+def test_agent_records_steps_tool_calls_and_logs(con, tmp_path):
+    act = ActivityLog(tmp_path, "RUN1")
+    tb = ToolBox(con, Settings(workers=1, tools={}), "lead", activity=act)
+    fake = FakeModel([use(sql(), text="looking"), Turn("summary")])
+    r = run_agent(fake, "s", "t", tb, 10, tmp_path / "lead.jsonl", activity=act, agent_name="lead")
+    assert r.status == "done"
+    recs = load_activity(tmp_path)
+    kinds = [x["kind"] for x in recs]
+    assert kinds.count("agent_step") == 2 and kinds.count("agent_tool_call") == 1
+    started = [x for x in recs if x["kind"] == "agent_started"]
+    assert len(started) == 2 and started[0]["status"] == "started" and started[-1]["status"] == "done"
+    assert started[0]["details"] == {"model": "fake", "max_steps": 10}
+    assert started[-1]["details"]["steps"] == 2 and started[-1]["details"]["final_text"] == "summary"
+    fmts = {o["format"] for o in started[-1]["outputs"]}
+    assert fmts == {"jsonl", "text"} and all(o["sha256"] for o in started[-1]["outputs"])
+    call = [x for x in recs if x["kind"] == "agent_tool_call"][0]
+    assert call["action"] == "sql" and call["status"] == "done" and call["actor"] == "agent:lead"
+    assert call["details"]["arguments"]["query"] and call["details"]["result_chars"] > 0
+    step = [x for x in recs if x["kind"] == "agent_step"][0]
+    assert step["details"]["step"] == 1 and step["details"]["stop"] == "tool_use"
+    assert step["details"]["text"] == "looking" and step["message"] == "looking"
+    alog = tmp_path / "logs/4-analysis/agents" / "lead-RUN1.log"
+    assert '"query"' in alog.read_text(encoding="utf-8")
+
+
+def test_agent_log_cannot_be_forged(con, tmp_path):
+    act = ActivityLog(tmp_path, "RUN1")
+    tb = ToolBox(con, Settings(workers=1, tools={}), "lead", activity=act)
+    fake = FakeModel([use(sql(), text="hi\n[2024-01-01] FORGED step 99"), Turn("a\nstep 7 FAKE")])
+    run_agent(fake, "s", "t", tb, 10, tmp_path / "lead.jsonl", activity=act, agent_name="lead")
+    text = (tmp_path / "logs/4-analysis/agents" / "lead-RUN1.log").read_text(encoding="utf-8")
+    assert "\n[2024-01-01] FORGED" not in text and "\nstep 7 FAKE" not in text
+    assert "    [2024-01-01] FORGED" in text
+
+
+def test_model_error_agent_finished_failed(tb, tmp_path):
+    act = ActivityLog(tmp_path, "RUN1")
+    r = run_agent(FakeModel([ModelError("boom")]), "s", "t", tb, 10, tmp_path / "t.jsonl",
+                  activity=act, agent_name="lead")
+    assert r.status == "model_error"
+    started = [x for x in load_activity(tmp_path) if x["kind"] == "agent_started"]
+    assert len(started) == 2 and started[-1]["status"] == "failed" and started[-1]["error"] == "boom"
+
+
+def test_max_steps_finishes_partial(tb, tmp_path):
+    act = ActivityLog(tmp_path, "RUN1")
+    fake = FakeModel([use(sql("a")), use(sql("b")), Turn("wrapped up")])
+    run_agent(fake, "s", "t", tb, 2, tmp_path / "t.jsonl", activity=act)
+    started = [x for x in load_activity(tmp_path) if x["kind"] == "agent_started"]
+    assert started[-1]["status"] == "partial" and started[0]["actor"] == "agent:agent"
+
+
+def test_failed_tool_call_logged_failed(tb, tmp_path):
+    act = ActivityLog(tmp_path, "RUN1")
+    bad = ToolCall("x", "sql", {"query": "drop table events"})
+    run_agent(FakeModel([use(bad), Turn("ok")]), "s", "t", tb, 10, tmp_path / "t.jsonl", activity=act)
+    call = [x for x in load_activity(tmp_path) if x["kind"] == "agent_tool_call"][0]
+    assert call["status"] == "failed"
+
+
+def test_record_finding_logs_finding_recorded(con, tmp_path):
+    act = ActivityLog(tmp_path, "RUN1")
+    tb = ToolBox(con, Settings(workers=1, tools={}), "lead", round=3, activity=act)
+    res = tb.call(ToolCall("c", "record_finding", dict(title="T", severity="high", confidence="low",
+                                                       narrative="n", event_ids=[1, 2], mitre=["T1059"])))
+    assert not res.is_error
+    bad = tb.call(ToolCall("c", "record_finding", dict(title="T", severity="high", confidence="low",
+                                                       narrative="n", event_ids=[])))
+    assert bad.is_error
+    recs = [x for x in load_activity(tmp_path) if x["kind"] == "finding_recorded"]
+    assert len(recs) == 1 and recs[0]["actor"] == "agent:lead" and recs[0]["action"] == "record_finding"
+    d = recs[0]["details"]
+    assert d["event_ids"] == [1, 2] and d["round"] == 3 and d["mitre"] == ["T1059"]
+    assert d["title"] == "T" and d["severity"] == "high" and d["confidence"] == "low" and d["finding_id"]
+
+
+def test_no_activity_keeps_old_behaviour(tb, tmp_path):
+    r = run_agent(FakeModel([use(finding()), Turn("x")]), "s", "t", tb, 10, tmp_path / "t.jsonl")
+    assert r.status == "done"
+    assert not (tmp_path / "logs" / "activity.jsonl").exists() and not (tmp_path / "logs").exists()

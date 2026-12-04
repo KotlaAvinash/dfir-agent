@@ -107,3 +107,13 @@ def test_midrun_failure_switches_model_once(ypath, altenv):
     assert conv.drain_notes() == []
     with pytest.raises(ModelError, match="down too"):  # only one switch per run
         conv.step(user_text="again")
+
+
+def test_switch_note_same_model_keeps_thinking(ypath, altenv):
+    a = FakeModel([OK(), ModelError("down")])
+    b = FakeModel([OK()])
+    conv = Router(ypath, factories={"a": lambda c: a, "b": lambda c: b}).for_role("lead").start("s", [])
+    conv.step(user_text="1")
+    conv.step(user_text="2")
+    (note,) = conv.drain_notes()
+    assert "preserved" in note and "dropped" not in note

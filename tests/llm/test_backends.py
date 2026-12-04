@@ -307,3 +307,32 @@ def test_openai_seed_and_max_tokens_orphans():
     assert msgs[2]["tool_calls"][0]["id"] == "c1"
     assert msgs[3]["role"] == "tool" and msgs[3]["tool_call_id"] == "c1"
     assert msgs[4] == {"role": "user", "content": "next"}
+
+
+def test_seed_never_emits_empty_text_block():
+    from dfir.llm.types import Exchange
+    stub = StubAnthropic([canned(text="ok")])
+    conv = AnthropicModel("m", client=stub).start("s", [])
+    conv.seed([Exchange("go", None, Turn("", [], "end", {}))])
+    conv.step(user_text="more")
+    for m in stub.requests[0]["messages"]:
+        for b in m["content"]:
+            assert not (b["type"] == "text" and not b["text"])
+
+
+def test_seed_keeps_thinking_for_same_model_only():
+    r1 = canned(stop_reason="tool_use", text="a", tool=("sql", {"query": "q"}))
+    src = AnthropicModel("m1", client=StubAnthropic([r1])).start("s", [SQL_SPEC])
+    turn = src.step(user_text="go")
+    from dfir.llm.types import Exchange
+    ex = [Exchange("go", None, turn)]
+    same = StubAnthropic([canned(text="x")])
+    c = AnthropicModel("m1", client=same).start("s", [SQL_SPEC])
+    c.seed(ex)
+    c.step(tool_results=[ToolResult("tu_1", "r")])
+    assert same.requests[0]["messages"][1]["content"] is r1.content
+    other = StubAnthropic([canned(text="x")])
+    c2 = AnthropicModel("m2", client=other).start("s", [SQL_SPEC])
+    c2.seed(ex)
+    c2.step(tool_results=[ToolResult("tu_1", "r")])
+    assert all(b["type"] != "thinking" for b in other.requests[0]["messages"][1]["content"])

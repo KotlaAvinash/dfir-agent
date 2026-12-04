@@ -46,12 +46,20 @@ class AnthropicConversation:
         """Rebuild history from neutral exchanges (no thinking blocks; tool_use/text only)."""
         for ex in exchanges:
             self._append_user(ex.user_text, ex.tool_results)
+            raw = ex.turn.raw
+            if raw and raw.get("model") == self._m.model and raw.get("messages"):
+                # same model id: keep the original blocks (thinking included)
+                for content in raw["messages"]:
+                    self.history.append({"role": "assistant", "content": content})
+                continue
             content: list[dict] = []
             if ex.turn.text:
                 content.append({"type": "text", "text": ex.turn.text})
             for c in ex.turn.tool_calls:
                 content.append({"type": "tool_use", "id": c.id, "name": c.name, "input": c.arguments})
-            self.history.append({"role": "assistant", "content": content or [{"type": "text", "text": ""}]})
+            if not content:  # the API rejects empty text blocks; use a placeholder
+                content = [{"type": "text", "text": "(no output)"}]
+            self.history.append({"role": "assistant", "content": content})
 
     def _unanswered_tool_ids(self) -> list[str]:
         if not self.history or self.history[-1]["role"] != "assistant":
@@ -79,6 +87,7 @@ class AnthropicConversation:
     def step(self, user_text: str | None = None,
              tool_results: list[ToolResult] | None = None) -> Turn:
         self._append_user(user_text, tool_results)
+        start = len(self.history)
         in_tok = out_tok = cache_read = cache_create = 0
         text_parts: list[str] = []
         for _ in range(_MAX_PAUSES):
@@ -110,10 +119,12 @@ class AnthropicConversation:
                         except ValueError:
                             args = {"_raw": args}
                     calls.append(ToolCall(b.id, b.name, args))
+        raw = {"model": self._m.model,
+               "messages": [m["content"] for m in self.history[start:] if m["role"] == "assistant"]}
         return Turn("".join(text_parts), calls, stop,
                     {"input_tokens": in_tok, "output_tokens": out_tok,
                      "cache_read_input_tokens": cache_read,
-                     "cache_creation_input_tokens": cache_create})
+                     "cache_creation_input_tokens": cache_create}, raw)
 
 
 class AnthropicModel:

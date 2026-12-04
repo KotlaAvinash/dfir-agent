@@ -120,3 +120,42 @@ def test_large_log_prev_line_read_is_tail_only(tmp_path):
     c.record("a", blob=big)
     c.record("b", blob=big)
     assert verify_custody(p).ok
+
+
+def test_partial_line_after_crash_stands_alone_and_chain_continues(tmp_path):
+    p = tmp_path / "custody.jsonl"
+    c = Custody(p)
+    c.record("a")
+    with p.open("ab") as f:
+        f.write(b'{"action": "crash')  # no trailing newline
+    c.record("b")
+    c.record("c")
+    raw = _lines(p)
+    assert len(raw) == 4
+    assert json.loads(raw[2])["prev_sha256"] == hashlib.sha256(raw[1]).hexdigest()
+    res = verify_custody(p)
+    assert not res.ok and res.first_bad_line == 2 and "JSON" in res.reason
+    assert res.lines == 4
+
+
+def test_later_break_still_reported_after_partial(tmp_path):
+    p = tmp_path / "custody.jsonl"
+    c = Custody(p)
+    c.record("a")
+    c.record("b")
+    c.record("c")
+    raw = _lines(p)
+    raw[1] = b"garbage"
+    p.write_bytes(b"\n".join(raw) + b"\n")
+    res = verify_custody(p)
+    assert res.first_bad_line == 2 and not res.ok
+
+
+def test_chained_flag(tmp_path):
+    p = tmp_path / "custody.jsonl"
+    p.write_text(json.dumps({"action": "old"}) + "\n", encoding="utf-8")
+    legacy = verify_custody(p)
+    assert legacy.ok and not legacy.chained
+    Custody(p).record("new")
+    assert verify_custody(p).chained
+    assert not verify_custody(tmp_path / "missing.jsonl").chained

@@ -44,6 +44,14 @@ def _last_line(path: Path) -> bytes | None:
         return _strip_eol(stripped) if stripped else None
 
 
+def _ends_with_newline(path: Path) -> bool:
+    with path.open("rb") as f:
+        if f.seek(0, os.SEEK_END) == 0:
+            return True
+        f.seek(-1, os.SEEK_END)
+        return f.read(1) == b"\n"
+
+
 class Custody:
     """Append-only, hash-chained, fsynced JSON-lines chain-of-custody log."""
 
@@ -81,6 +89,9 @@ class Custody:
             entry["prev_sha256"] = hashlib.sha256(prev).hexdigest() if prev is not None else ZERO_HASH
             data = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
             with self.path.open("ab") as f:
+                if prev is not None and not _ends_with_newline(self.path):
+                    # crash left a partial line: keep it standing alone, chain to its bytes
+                    data = b"\n" + data
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
@@ -92,32 +103,54 @@ class CustodyCheck:
     lines: int
     first_bad_line: int | None  # 1-based
     reason: str
+    chained: bool = False  # True if at least one line carries prev_sha256
 
 
 def verify_custody(path: Path) -> CustodyCheck:
-    """Verify the hash chain. Lines without ``prev_sha256`` are legacy and accepted
-    only as a prefix before the first chained line."""
+    """Verify the hash chain.
+
+    Lines without ``prev_sha256`` are legacy and accepted only as a prefix before
+    the first chained line. ``chained`` distinguishes a verified chain from a fully
+    legacy (unchained) log, which is ``ok`` but proves nothing.
+
+    The scan does NOT stop at the first problem: ``first_bad_line``/``reason`` describe
+    the first one, but every later link is still checked against the stored bytes of
+    its predecessor (so a crash-truncated line, which stands alone after the next
+    record, costs one bad line and the rest of the chain still verifies).
+
+    Known limitation: modifying, deleting or truncating only the final line (or the
+    whole tail) is undetectable, since no later line commits to it. Closing that needs
+    an external anchor (Plan H2 adds an end-of-run anchor).
+    """
     path = Path(path)
     if not path.exists():
         return CustodyCheck(True, 0, None, "no custody log")
     prev_hash = ZERO_HASH
     chained = False
     n = 0
+    bad: tuple[int, str] | None = None
     with path.open("rb") as f:
         for raw in f:
             n += 1
             line = _strip_eol(raw)
+            problem = None
             try:
                 obj = json.loads(line.decode("utf-8"))
+                if not isinstance(obj, dict):
+                    problem = "line is not a JSON object"
             except (ValueError, UnicodeDecodeError):
-                return CustodyCheck(False, n, n, "line is not valid JSON")
-            if not isinstance(obj, dict):
-                return CustodyCheck(False, n, n, "line is not a JSON object")
-            if "prev_sha256" in obj:
-                chained = True
-                if obj["prev_sha256"] != prev_hash:
-                    return CustodyCheck(False, n, n, "prev_sha256 does not match previous line (modified, deleted or reordered)")
-            elif chained:
-                return CustodyCheck(False, n, n, "unchained line after chained lines")
+                obj = None
+                problem = "line is not valid JSON"
+            if isinstance(obj, dict):
+                if "prev_sha256" in obj:
+                    chained = True
+                    if obj["prev_sha256"] != prev_hash:
+                        problem = problem or "prev_sha256 does not match previous line (modified, deleted or reordered)"
+                elif chained:
+                    problem = problem or "unchained line after chained lines"
+            if problem and bad is None:
+                bad = (n, problem)
             prev_hash = hashlib.sha256(line).hexdigest()
-    return CustodyCheck(True, n, None, "ok" if chained or n == 0 else "legacy log (no chain)")
+    if bad:
+        return CustodyCheck(False, n, bad[0], bad[1], chained)
+    return CustodyCheck(True, n, None, "ok" if chained or n == 0 else "legacy log (no chain)", chained)

@@ -11,6 +11,7 @@ import dfir
 GIB = 1 << 30
 REPO_WARNING = "case folder is inside the dfir repository"
 _PROBE = ".dfir-write-test"
+MAX_CASE_PATH = 100
 
 
 @dataclass
@@ -80,14 +81,21 @@ def check_case_folder(folder: Path, evidence: list[Path], repo_root: Path | None
             errors.append(f"case folder {folder} is not a directory")
         elif (Path(folder) / "case.json").is_file():
             resume = True
+        elif any((Path(folder) / old).exists() for old in ("manifest.json", "case.duckdb")):
+            errors.append(f"{folder} is a layout-1 case folder (manifest.json / case.duckdb at its top level); "
+                          "layout 2 is not compatible — start a new case folder")
         elif any(Path(folder).iterdir()):
             errors.append(f"{folder} is not a dfir case folder (not empty, no case.json)")
     if repo_root is not None and _inside(f, _norm(repo_root)):
         in_repo = True
         warnings.append(f"{REPO_WARNING} ({repo_root}); case data would sit next to the code")
+    if len(str(folder)) > MAX_CASE_PATH:
+        warnings.append(f"case folder path is {len(str(folder))} characters long (over {MAX_CASE_PATH}); "
+                        "deeply nested extracted files may be skipped as too long for Windows")
     anc = _existing_ancestor(Path(folder))
-    if errors or any(_inside(_norm(anc), e) for e in ev_norm):
+    if errors or any(_inside(_norm(anc), e) or _norm(anc) == e.parent for e in ev_norm):
         pass  # never write (even a probe file) into or next to evidence, or into a refused folder
+        # (Case.at fails loudly if the folder turns out not to be writable)
     else:
         try:
             _probe_writable(anc)

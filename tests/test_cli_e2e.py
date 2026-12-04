@@ -415,6 +415,7 @@ def test_layout1_case_exit_2(env):
     (old / "manifest.json").write_text("{}", encoding="utf-8")
     res = _run(cfg, "--case-dir", str(old), str(ev))
     assert res.exit_code == 2
+    assert "layout-1" in res.output
     assert not (old / "00_brief").exists()
 
 

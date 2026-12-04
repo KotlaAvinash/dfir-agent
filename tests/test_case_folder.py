@@ -121,8 +121,34 @@ def test_probe_never_runs_near_evidence_or_for_refused_folder(tmp_path, monkeypa
     (f / "a").write_text("x", encoding="utf-8")
     assert not _check(f).ok                           # refused by rule 5
     assert calls == []
-    assert _check(tmp_path / "fine", [ev]).ok
+    (tmp_path / "cases").mkdir()
+    assert _check(tmp_path / "cases" / "fine", [ev]).ok
     assert len(calls) == 1
+
+
+def test_no_probe_in_the_directory_holding_the_evidence(tmp_path, monkeypatch):
+    # M4: evidence in a directory, new case folder next to it: the nearest existing dir holds the evidence
+    calls = []
+    monkeypatch.setattr(case_folder, "_probe_writable", lambda p: calls.append(p))
+    ev = tmp_path / "ev" / "img.E01"
+    ev.parent.mkdir()
+    ev.write_bytes(b"x")
+    assert _check(tmp_path / "ev" / "newcase", [ev]).ok
+    assert calls == []
+
+
+def test_layout1_folder_gets_layout_message(tmp_path):
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "manifest.json").write_text("{}", encoding="utf-8")
+    res = _check(old)
+    assert not res.ok and "layout-1" in res.errors[0]
+
+
+def test_long_case_path_warns(tmp_path):
+    res = _check(tmp_path / ("d" * 60) / ("e" * 60))
+    assert any("characters long" in w for w in res.warnings)
+    assert not any("characters long" in w for w in _check(tmp_path / "short").warnings)
 
 
 def test_in_repo_flag(tmp_path):

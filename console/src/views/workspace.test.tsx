@@ -273,6 +273,18 @@ describe("Activity log", () => {
     });
   });
 
+  it("lists every run of the case, including one that has no agents", async () => {
+    const user = userEvent.setup();
+    detailPatch = { runs: ["R2", "R1"], run_id: "R2" };
+    await openWorkspace(/activity log/i);
+    await screen.findByRole("table", { name: "Activity log" });
+    const filters = screen.getByRole("form", { name: "Activity filters" });
+    expect(within(filters).getByLabelText("Run")).toHaveValue("R2");
+    await user.selectOptions(within(filters).getByLabelText("Run"), "R1");
+    await user.click(within(filters).getByRole("button", { name: /apply/i }));
+    await waitFor(() => expect(vi.mocked(getActivity).mock.calls.at(-1)![1]!.run_id).toBe("R1"));
+  });
+
   it("shows every output path with its format and copies the path", async () => {
     const user = userEvent.setup();
     vi.mocked(getActivity).mockResolvedValue({
@@ -362,8 +374,8 @@ describe("Findings", () => {
     const drawer = await screen.findByRole("complementary", { name: /details/i });
     expect(await within(drawer).findByText(/An encoded PowerShell script block ran/)).toBeInTheDocument();
     expect(await within(drawer).findByText(/Cited event rows/i)).toBeInTheDocument();
-    expect(drawer).toHaveTextContent(/does not exist/i);
-    expect(drawer).toHaveTextContent(/Cited event 99999 does not exist/);
+    expect(within(drawer).getByText("Event 99999 does not exist in the case database.")).toBeInTheDocument();
+    expect(within(drawer).getByText(/Verifier: Cited event 99999 does not exist/)).toBeInTheDocument();
   });
 
   it("shows cited event rows with raw_ref for a verified finding", async () => {
@@ -387,20 +399,29 @@ describe("Findings", () => {
 });
 
 describe("Agents", () => {
-  it("lists agents of every run and filters by run", async () => {
+  it("defaults to the latest run, can show all runs, and can select a run that has no agents", async () => {
     const user = userEvent.setup();
+    detailPatch = { runs: ["R-empty", "R-new", "R-old"], run_id: "R-empty" };
     const base = structuredClone(fx.agents);
     vi.mocked(getAgents).mockResolvedValue([
       ...base.map((a) => ({ ...a, run_id: "R-new" })),
       { ...base[0], name: "old-agent", run_id: "R-old" },
     ]);
     await openWorkspace(/^agents$/i);
+    expect(await screen.findByText(/no agents ran in this run/i)).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("Run"), "");
     const table = await screen.findByRole("table", { name: "Agents" });
-    expect(within(table).getByText("old-agent")).toBeInTheDocument();
     expect(within(table).getAllByRole("row")).toHaveLength(2 + base.length);
     await user.selectOptions(screen.getByLabelText("Run"), "R-old");
     expect(within(table).getAllByRole("row")).toHaveLength(2);
     expect(within(table).getByText("old-agent")).toBeInTheDocument();
+  });
+
+  it("shows every agent when the server tags none with a run", async () => {
+    vi.mocked(getAgents).mockResolvedValue(structuredClone(fx.agents).map((a) => ({ ...a, run_id: null })));
+    await openWorkspace(/^agents$/i);
+    const table = await screen.findByRole("table", { name: "Agents" });
+    expect(within(table).getAllByRole("row")).toHaveLength(1 + fx.agents.length);
   });
 
   it("opens an agent's trail in the drawer", async () => {
@@ -420,18 +441,28 @@ describe("Agents", () => {
 });
 
 describe("Custody", () => {
-  it("lists custody records and filters by run", async () => {
+  it("defaults to the latest run and filters by run", async () => {
     const user = userEvent.setup();
+    detailPatch = { runs: ["R-new", "R-old"], run_id: "R-new" };
     vi.mocked(getCustody).mockResolvedValue([
       ...structuredClone(fx.custody).map((c) => ({ ...c, run_id: "R-new" })),
       { ts: "2026-12-01T00:00:00.000Z", event: "hash", evidence_id: "E009", detail: "old run hash", sha256: "ab", md5: "cd", activity_seq: 3, run_id: "R-old" },
     ]);
     await openWorkspace(/^custody$/i);
     const table = await screen.findByRole("table", { name: "Custody" });
-    expect(within(table).getAllByRole("row")).toHaveLength(1 + fx.custody.length + 1);
+    expect(within(table).getAllByRole("row")).toHaveLength(1 + fx.custody.length);
+    expect(within(table).queryByText("old run hash")).toBeNull();
     await user.selectOptions(screen.getByLabelText("Run"), "R-old");
     expect(within(table).getAllByRole("row")).toHaveLength(2);
-    expect(within(table).getByText("old run hash")).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("Run"), "");
+    expect(within(table).getAllByRole("row")).toHaveLength(1 + fx.custody.length + 1);
+  });
+
+  it("shows every record when the server tags none with a run", async () => {
+    vi.mocked(getCustody).mockResolvedValue(structuredClone(fx.custody).map((c) => ({ ...c, run_id: undefined })));
+    await openWorkspace(/^custody$/i);
+    const table = await screen.findByRole("table", { name: "Custody" });
+    expect(within(table).getAllByRole("row")).toHaveLength(1 + fx.custody.length);
   });
 
   it("explains an empty custody log", async () => {

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { getActivity, getAgents } from "../api/client";
+import { getActivity } from "../api/client";
 import { PHASES, type ActivityKind, type ActivityPage, type ActivityParams, type ActivityPhase, type ActivityStatus } from "../api/types";
 import { useCase } from "../shell/CaseContext";
 import { RecordBody } from "../shell/RecordBody";
@@ -45,11 +45,9 @@ export function ActivityLog() {
   const cursor = cursors[cursors.length - 1];
 
   const hasLog = detail?.has_activity_log ?? false;
-  const latestRun = detail?.run_id ?? "";
+  const runs = detail?.runs ?? distinctRuns([detail?.run_id]);
+  const latestRun = runs[0] ?? "";
   const run = applied.run ?? latestRun;
-
-  const agents = useResource(() => getAgents(caseId), caseId, 0, hasLog);
-  const runs = distinctRuns([latestRun, ...(agents.data ?? []).map((a) => a.run_id)]);
 
   const params: ActivityParams = {
     phase: (applied.phase || undefined) as ActivityPhase | undefined,

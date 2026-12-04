@@ -7,11 +7,14 @@ import { distinctRuns, RunSelect } from "./shared/controls";
 
 /** Every agent of the case across runs; the run filter narrows it to one run. */
 export function Agents() {
-  const { caseId, view, openDrawer } = useCase();
+  const { caseId, detail, view, openDrawer } = useCase();
   const res = useResource(() => getAgents(caseId), caseId, `${view?.agentsActive ?? 0}|${view?.status ?? ""}`);
-  const [run, setRun] = useState("");
+  const [picked, setPicked] = useState<string | null>(null);
   const all = res.data ?? [];
-  const shown = run ? all.filter((a) => a.run_id === run) : all;
+  const runs = detail?.runs ?? distinctRuns([detail?.run_id, ...all.map((a) => a.run_id)]);
+  // latest run by default; an older server that tags no agent with a run shows everything
+  const run = picked ?? runs[0] ?? "";
+  const shown = run && all.some((a) => a.run_id) ? all.filter((a) => a.run_id === run) : all;
 
   return (
     <div className="panel-body">
@@ -20,7 +23,7 @@ export function Agents() {
         {() => (
           <>
             <div className="filters">
-              <RunSelect id="agents-run" value={run} runs={distinctRuns(all.map((a) => a.run_id))} onChange={setRun} />
+              <RunSelect id="agents-run" value={run} runs={runs} onChange={setPicked} />
             </div>
             {shown.length === 0 ? (
               <p className="hint">No agents ran in this run.</p>

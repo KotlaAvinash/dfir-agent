@@ -6,11 +6,14 @@ import { distinctRuns, RunSelect } from "./shared/controls";
 
 /** The custody log, in file order; the run filter keeps the records one run wrote. */
 export function Custody() {
-  const { caseId, view } = useCase();
+  const { caseId, detail, view } = useCase();
   const res = useResource(() => getCustody(caseId), caseId, `${view?.status ?? ""}|${view?.phases.map((p) => p.status).join(",") ?? ""}`);
-  const [run, setRun] = useState("");
+  const [picked, setPicked] = useState<string | null>(null);
   const all = res.data ?? [];
-  const shown = run ? all.filter((c) => c.run_id === run) : all;
+  const runs = detail?.runs ?? distinctRuns([detail?.run_id, ...all.map((c) => c.run_id)]);
+  // latest run by default; an older server that tags no record with a run shows everything
+  const run = picked ?? runs[0] ?? "";
+  const shown = run && all.some((c) => c.run_id) ? all.filter((c) => c.run_id === run) : all;
 
   return (
     <div className="panel-body">
@@ -19,7 +22,7 @@ export function Custody() {
         {() => (
           <>
             <div className="filters">
-              <RunSelect id="custody-run" value={run} runs={distinctRuns(all.map((c) => c.run_id))} onChange={setRun} />
+              <RunSelect id="custody-run" value={run} runs={runs} onChange={setPicked} />
             </div>
             {shown.length === 0 ? (
               <p className="hint">No custody records for this run.</p>

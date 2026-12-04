@@ -463,7 +463,7 @@ export function buildFixtureCases(): Record<string, FixtureCase> {
   const detail: CaseDetail = {
     id: FIXTURE_CASE_ID, status: "running", phase: "examination", started: iso(T0),
     evidence_count: evidence.length, finding_count: findings.length, event_count: timeline.length,
-    run_id: RUN_ID, has_activity_log: true, elapsed_s: Math.round((Date.parse(activity[activity.length - 1].ts_start) - T0) / 1000),
+    run_id: RUN_ID, runs: [RUN_ID], has_activity_log: true, elapsed_s: Math.round((Date.parse(activity[activity.length - 1].ts_start) - T0) / 1000),
     brief: "Triage WS01 after an alert about credential dumping. Establish what the intruder did and how they persisted.",
     phases: phasesFor(steps, agents, findings),
     agents_active: agents.filter((a) => a.status === "running").length,

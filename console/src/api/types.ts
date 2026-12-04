@@ -135,6 +135,8 @@ export interface CaseSummary {
 
 export interface CaseDetail extends CaseSummary {
   run_id: string | null;
+  /** Every run id of the case, newest first (Plan B). Absent on older servers. */
+  runs?: string[];
   /** False for cases that predate the console: no logs/activity.jsonl. */
   has_activity_log: boolean;
   elapsed_s: number | null;

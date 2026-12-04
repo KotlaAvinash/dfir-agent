@@ -26,6 +26,7 @@ from dfir.case_folder import (check_case_folder, default_case_folder, default_ca
                               repo_root)
 from dfir.custody import Custody
 from dfir.deps import fix_missing
+from dfir.export.readme import write_case_readme
 from dfir.export.parsed import (export_detections, export_parsed, export_timeline,
                                 write_parsed_index)
 from dfir.doctor import run_doctor
@@ -233,9 +234,10 @@ def run(
     exit_code = 0
     interrupted: str | None = None
     phases: dict[str, Action] = {}
+    phase_status: dict[str, str] = {}
     try:
         _execute(evidence, case, brief_text, config, settings, the_case, custody, activity, limitations, phases,
-                 case_investigator)
+                 case_investigator, phase_status)
     except typer.Exit as e:
         exit_code = e.exit_code
         raise
@@ -249,21 +251,30 @@ def run(
         raise
     finally:
         status = "interrupted" if interrupted else "failed" if exit_code else "done"
-        for name, act in list(phases.items()):  # a phase left open by an early exit
+        open_phases = list(phases.items())
+        for name, act in open_phases:  # a phase left open by an early exit
             act.finish(status, error=interrupted)
+            phase_status[name] = status
+        if open_phases:  # a clean run already refreshed it at the end of reporting
+            _refresh_readme(the_case, activity, phase_status)
         activity.event("system", "run_finished", _ACTOR, "run", status=status,
                        error=interrupted, details={"exit_code": exit_code})
 
 
 def _execute(evidence, case, brief_text, config, settings, the_case, custody, activity, limitations,
-             phases: dict, investigator: str | None = None) -> None:
+             phases: dict, investigator: str | None = None, phase_status: dict | None = None) -> None:
+    phase_status = phase_status if phase_status is not None else {}
+
     def begin(phase: str, **kw) -> None:
         phases[phase] = activity.start(phase, "phase_started", _ACTOR, phase, **kw)
+        phase_status[phase] = "running"
 
     def end(phase: str, status: str = "done", **kw) -> None:
         act = phases.pop(phase, None)
         if act is not None:
             act.finish(status, **kw)
+            phase_status[phase] = status
+            _refresh_readme(the_case, activity, phase_status)
 
     failed_stages: set[str] = set()
 
@@ -533,6 +544,23 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
     end("reporting")
     _log_inventory(the_case, activity)
     typer.echo(str(report_md.resolve()))
+
+
+def _refresh_readme(the_case: Case, activity: ActivityLog, phase_status: dict) -> None:
+    """Rewrite CASE_README.md and declare it (point-in-time: it is rewritten). Never raises."""
+    try:
+        manifest = Manifest.load(the_case.manifest_path) if the_case.manifest_path.is_file() else Manifest([])
+        out = write_case_readme(the_case, manifest, phase_status)
+        if out is None:
+            return
+        out.point_in_time = True
+        activity.event("system", "artifact_written", "system:readme", "case_readme", outputs=[out],
+                       message="CASE_README.md refreshed",
+                       details={"point_in_time": True,
+                                "note": "rewritten after every phase; size/sha256 describe it as of "
+                                        "this record"})
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _write_register(the_case: Case, manifest: Manifest, activity: ActivityLog, phase: str,

@@ -527,3 +527,25 @@ def test_register_failure_is_a_limitation(env, monkeypatch):
     assert res.exit_code == 0, res.output
     report = next((target / "07_reports" / "final").glob("report.md")).read_text(encoding="utf-8")
     assert "evidence register not written: PermissionError" in report
+
+
+def test_layout2_full_run(env, monkeypatch):
+    from dfir.cli import read_activity
+    tmp_path, ev, brief, cfg = env
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case-dir", "cases/t 1", "--brief", str(brief), str(ev))
+    assert res.exit_code == 0, res.output
+    case_dir = tmp_path / "cases" / "t 1"
+    for d in ("00_brief", "01_evidence", "02_extracted", "03_parsed", "04_detections", "05_timeline",
+              "06_analysis", "07_reports", "logs", "_system"):
+        assert (case_dir / d).is_dir(), d
+    for f in ("07_reports/final/report.md", "01_evidence/evidence_register.csv", "03_parsed/_index.csv",
+              "05_timeline/super-timeline.csv", "CASE_README.md", "logs/activity.jsonl"):
+        assert (case_dir / f).is_file(), f
+    readme = (case_dir / "CASE_README.md").read_text(encoding="utf-8")
+    assert all(f"| {p} | done |" in readme for p in
+               ("identification", "preservation", "examination", "analysis", "reporting"))
+    recs = list(read_activity(case_dir))
+    assert not [r for r in recs if r["action"] == "inventory"], "undeclared files"
+    declared = [o for r in recs for o in (r["outputs"] or []) if o["file"] == "CASE_README.md"]
+    assert declared and all(o.get("point_in_time") for o in declared)

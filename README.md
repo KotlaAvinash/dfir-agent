@@ -143,17 +143,25 @@ The executables live in the venv: `.venv\Scripts\dfir.exe` (activate with
 ## Run
 
 ```powershell
-# one image
-.\.venv\Scripts\dfir.exe run --case ws01-intrusion D:\evidence\WS01.E01
+# one image, saved to a case folder of your choice
+.\.venv\Scripts\dfir.exe run --case-dir D:\Cases\ws01-intrusion D:\evidence\WS01.E01
 
 # a directory of evidence plus an analyst brief (markdown; it drives the investigation)
-.\.venv\Scripts\dfir.exe run --case ws01-intrusion --brief .\brief.md D:\evidence\
+.\.venv\Scripts\dfir.exe run --case-dir D:\Cases\ws01-intrusion --brief .rief.md --investigator "A. Analyst" D:\evidence
+# shorthand: <cases-dir>\<case>, with a custom config
+.\.venv\Scripts\dfir.exe run --case c1 --cases-dir E:\cases --config .\config D:\evidence```
 
-# custom locations
-.\.venv\Scripts\dfir.exe run --case c1 --cases-dir E:\cases --config .\config D:\evidence\
-```
-
-- `--case-dir` — the case folder (created if missing); or `--case` + `--cases-dir` (default: `dfir-cases` next to the checkout). Without either, an interactive run asks; a non-interactive run exits 2.
+- `--case-dir` — the case folder itself (created if missing). **Required for unattended runs**
+  (no terminal, scheduled tasks): without it a non-interactive run exits 2. `--case` +
+  `--cases-dir` is a shorthand for `<cases-dir>\<case>`.
+- In an interactive terminal, with no location given, the run asks for the case name, then
+  `Where should this case be saved?` (suggested from `cases_root` in settings), then the
+  investigator (optional).
+- `--investigator` — recorded in `case.json` and `CASE_README.md`.
+- The folder is checked before anything is written: it must not be inside (or contain) the
+  evidence, should not be inside this repository, must be writable and have free space, and an
+  existing non-empty folder must already be a dfir case. **Cases created with the old layout are
+  refused** (exit 2); they are not migrated.
 - `--config` — directory with `settings.yaml` and `models.yaml`; defaults to the repo's `config\`
   (falls back to `.\config`).
 - Progress goes to stderr; stdout prints the report path. Exit code 0 whenever a report was
@@ -181,25 +189,37 @@ roles:
 the agent step budget and the default per-step timeout (playbook steps may override it;
 hashing has no timeout).
 
-## Outputs (`cases\<case>\`)
+## Outputs (the case folder)
 
-| Path | Content |
-|---|---|
-| `report\report.md` | executive summary, evidence table with hashes, verified findings with cited events, detection summary, limitations |
-| `report\findings.json` | verified findings with their events |
-| `report\timeline.csv` | cited events in time order |
-| `activity.jsonl` | **activity log** — one line per action across every run: start/end time (UTC), phase, tool or agent and version, exact command, inputs, and every output file with its path, folder, format, size, SHA-256 and row count |
-| `logs\1-identification\` … `logs\5-reporting\` | **per-phase logs**: `phase.log` (readable, detailed block per action) and `phase.jsonl`; `3-examination\tools\` holds each tool's full console output, `4-analysis\agents\` each agent's step-by-step reasoning log |
-| `report\activity_log.csv`, `report\activity_log.md`, `report\phase_logs.zip` | the activity log exported as a spreadsheet and a per-phase table, and all phase logs zipped for hand-over |
-| `custody.log` | append-only JSON-lines chain of custody (intake, hashes, every tool run with command line, version, timestamps, outputs); each line links to its activity record (`activity_seq`) |
-| `manifest.json` | evidence items: ids, kind, size, mtime, sha256/md5, status |
-| `agents\lead.jsonl` | full lead-agent transcript (model turns, tool calls and results) |
-| `case.duckdb` | the case store (events, detections, findings) |
-| `work\`, `state\` | tool outputs and resume state |
+```
+<case folder>  CASE_README.md              index: case, status per phase, evidence list, where things are, open
+                              questions; rewritten at every phase end
+  case.json                   case name, created (UTC), tool version, layout 2, investigator, inputs
+  00_briefrief.md
+  01_evidence    evidence_register.csv     id, label, host, kind, paths, size, sha256, md5, status, notes
+    custody.log               append-only chain of custody; each line links to its activity record
+  02_extracted\<label>\       files extracted from the image, original paths kept, with _index.csv
+  03_parsed\<label>\<category>\<artifact>.csv     parsed artifacts; 03_parsed\_index.csv lists them
+  04_detections\<label>\hayabusa.csv              detection-tool results
+  05_timeline\super-timeline.csv, by-host\<host>.csv
+  06_analysisgents\         agent transcripts (lead.jsonl)
+  07_reports    finaleport.md, findings.json, timeline.csv,
+          activity_log.csv, activity_log.md, phase_logs.zip
+  logsctivity.jsonl         activity log: one line per action across every run (start/end UTC,
+                              phase, tool or agent and version, command, inputs, every output file
+                              with path, format, size, SHA-256, row count)
+  logs-identification\ ... 5-reporting\   per-phase logs (phase.log, phase.jsonl);
+                              3-examination	ools\ holds each tool's console output,
+                              4-analysisgents\ each agent's reasoning log
+  _system\case.duckdb, manifest.json, state\, work\   tool scratch and resume state
+```
+
+Every evidence item gets a stable label used in folder names (`E001_<hostname>` for disk images,
+then letter prefixes by kind); a label is fixed once written to the evidence register.
 
 ## Re-running a case
 
-Running `dfir run` again with the same `--case` resumes: completed steps are not repeated,
+Running `dfir run` again with the same `--case-dir` (or `--case`) resumes: completed steps are not repeated,
 failed ones are retried. If an evidence file changed (size or modification time), its hashes
 are cleared, a custody `evidence_changed` record is written and it is re-hashed and re-parsed.
 Findings from earlier runs are kept and re-verified against the current data; the lead is

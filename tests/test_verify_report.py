@@ -209,3 +209,76 @@ def test_markdown_links_and_images_neutralised(case, con):
     assert not re.search(r"(?<!\\)\[[^\]]*(?<!\\)\]\(", md)  # no unescaped [text](url)
     assert "![" not in md and "](http" not in md.replace("\\](http", "")
     assert "beacon" in md and "evil.example" in md  # content kept, only neutralised
+
+
+# --- Task 4: reporting activity logging ---------------------------------------------------
+
+from dfir.activity import ActivityLog  # noqa: E402
+
+
+def _activity(case):
+    out = []
+    for ln in (case.dir / "activity.jsonl").read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(ln))
+        except ValueError:
+            continue
+    return out
+
+
+def test_verifier_logs_decisions(case, con):
+    _finding(con, "good", [1])
+    _finding(con, "bad", [1, 999999])
+    act = ActivityLog(case.dir, "RUN1")
+    verify_findings(con, act)
+    recs = [r for r in _activity(case) if r["kind"] == "finding_verified"]
+    assert len(recs) == 2 and all(r["actor"] == "system:verifier" and r["phase"] == "reporting" for r in recs)
+    good, bad = recs
+    assert good["status"] == "done" and good["details"]["decision"] == "verified"
+    assert good["details"]["missing_ids"] == [] and good["details"]["finding_id"]
+    assert bad["status"] == "failed" and bad["details"]["decision"] == "rejected"
+    assert bad["details"]["missing_ids"] == [999999] and "missing" in bad["details"]["verify_note"]
+
+
+def test_report_files_logged_with_formats(case, con):
+    _finding(con, "T", [1])
+    verify_findings(con)
+    act = ActivityLog(case.dir, "RUN1")
+    seqs = {}
+    paths = write_report(case, MANIFEST, [], DONE, con, activity=act, seqs=seqs)
+    recs = [r for r in _activity(case) if r["kind"] == "artifact_written"]
+    assert len(recs) == 3
+    fm = {r["outputs"][0]["file"]: r["outputs"][0] for r in recs}
+    assert fm["report.md"]["format"] == "md" and fm["findings.json"]["format"] == "json"
+    assert fm["timeline.csv"]["format"] == "csv" and all(o["sha256"] for o in fm.values())
+    assert all(r["actor"] == "system:report" and r["action"] == "write" for r in recs)
+    assert set(seqs) == set(paths) and all(isinstance(v, int) for v in seqs.values())
+
+
+def test_report_locked_fallback_logged(case, con, monkeypatch):
+    import os as _os
+    _finding(con, "T", [1])
+    verify_findings(con)
+    real = _os.replace
+
+    def fake(src, dst, *a, **k):
+        if str(dst).endswith("timeline.csv"):
+            raise PermissionError("locked")
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr("dfir.report.markdown.os.replace", fake)
+    monkeypatch.setattr("dfir.report.markdown.time.sleep", lambda s: None)
+    act = ActivityLog(case.dir, "RUN1")
+    write_report(case, MANIFEST, [], DONE, con, activity=act)
+    recs = [r for r in _activity(case) if r["kind"] == "artifact_written"]
+    fb = [r for r in recs if r["outputs"][0]["file"].startswith("timeline-")]
+    assert len(fb) == 1 and fb[0]["outputs"][0]["format"] == "csv"
+    assert fb[0]["details"]["fallback_from"].endswith("timeline.csv")
+    assert all(not (r.get("details") or {}).get("fallback_from") for r in recs if r not in fb)
+
+
+def test_no_activity_report_unchanged(case, con):
+    _finding(con, "T", [1])
+    assert verify_findings(con).verified == 1
+    assert len(write_report(case, MANIFEST, [], DONE, con)) == 3
+    assert not (case.dir / "activity.jsonl").exists()

@@ -65,6 +65,9 @@ def test_phases_and_identification_logged(run_cli_fake):
         assert "activity_seq" in line
     seqs = {r["seq"] for r in recs}
     assert all(l["activity_seq"] in seqs for l in lines)
+    rep = [l for l in lines if l["action"] == "report"][0]
+    owner = [r for r in recs if r["seq"] == rep["activity_seq"]][0]
+    assert owner["kind"] == "artifact_written" and owner["outputs"][0]["file"] == "report.md"
 
 
 def test_unsupported_item_hash_logged_under_preservation(env, monkeypatch):

@@ -83,10 +83,6 @@ def _existing_run_ids(path: Path) -> set[str]:
     return ids
 
 
-def _fmt_of(p: Path) -> str:
-    return {".md": "md", ".json": "json", ".csv": "csv", ".zip": "zip"}.get(p.suffix.lower(), p.suffix.lstrip(".") or "bin")
-
-
 @app.command()
 def run(
     evidence: list[Path] = typer.Argument(..., help="Evidence files or directories (read-only)."),
@@ -329,7 +325,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
                 return AgentResult("skipped", prev.get("final_text", ""), 0,
                                    "lead skipped: no new data since last run")
             rnd = 1 + (con.execute("SELECT coalesce(max(round), 0) FROM findings").fetchone()[0] or 0)
-            res = run_lead(the_case, manifest, records, con, make_router(config), settings, round=rnd)
+            res = run_lead(the_case, manifest, records, con, make_router(config), settings, round=rnd,
+                           activity=activity)
             the_case.save_state("lead", {"status": res.status, "fingerprint": fp, "round": rnd,
                                          "final_text": res.final_text})
             return res
@@ -343,13 +340,15 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
              + (f": {lead_res.error}" if lead_res.error else ""))
 
         begin("reporting")
-        summary = stage("verify", lambda: verify_findings(con))
+        summary = stage("verify", lambda: verify_findings(con, activity))
         if summary is not None:
             _say(f"[verify] {summary.verified} verified, {summary.rejected} rejected")
 
         _say("[report] start")
+        report_seqs: dict = {}
         try:
-            paths = write_report(the_case, manifest, records, lead_res, con, extra_limitations=limitations)
+            paths = write_report(the_case, manifest, records, lead_res, con, extra_limitations=limitations,
+                                 activity=activity, seqs=report_seqs)
         except Exception as e:  # noqa: BLE001
             _say(f"[report] FAILED: {type(e).__name__}: {e}")
             activity.event("reporting", "stage_failed", _ACTOR, "report", status="failed",
@@ -363,10 +362,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
         _say("[report] FAILED: report.md could not be written")
         raise typer.Exit(1)
     try:
-        rep_seq = activity.event("reporting", "artifact_written", _ACTOR, "report",
-                                 outputs=[describe_file(p, _fmt_of(p)) for p in paths],
-                                 message="report written")
-        custody.record("report", tool="dfir", outputs=[str(p) for p in paths], activity_seq=rep_seq)
+        custody.record("report", tool="dfir", outputs=[str(p) for p in paths],
+                       activity_seq=report_seqs.get(report_md))
     except Exception:  # noqa: BLE001
         pass
     end("reporting")

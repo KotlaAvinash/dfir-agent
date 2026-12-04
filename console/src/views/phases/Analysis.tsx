@@ -1,0 +1,220 @@
+import { useEffect, useMemo, useState } from "react";
+import { getActivity, getAgents, getTrail } from "../../api/client";
+import type { ActivityRecord, Agent, TrailEntry } from "../../api/types";
+import { agentFeed, mergeRecords } from "../../live/records";
+import { useCase } from "../../shell/CaseContext";
+import { LiveFeed } from "../Feed";
+import { NoLog, PhaseHeader, Section, StatusPill, useResource } from "./common";
+
+/** Most agent records kept in the feed list (newest first, the list scrolls). */
+const FEED_ROWS = 300;
+/** Records the first page of the feed asks for. */
+const FIRST_PAGE = 200;
+
+function TrailItem({ e }: { e: TrailEntry }) {
+  return (
+    <li className={e.is_error ? "trail err" : "trail"}>
+      <span className="ts">{e.ts.slice(11, 19)}</span>
+      <span className="pill q">{e.kind.replace("_", " ")}</span>
+      {e.tool && <span className="mono"> {e.tool}</span>}
+      <div className="wrap">{e.text}</div>
+      {e.args && <pre>{JSON.stringify(e.args, null, 2)}</pre>}
+    </li>
+  );
+}
+
+/** The reasoning trail and tool calls of one agent, paged with "load more". */
+export function TrailBody({ caseId, agent }: { caseId: string; agent: Agent }) {
+  const [entries, setEntries] = useState<TrailEntry[]>([]);
+  const [next, setNext] = useState<number | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = (after?: number) => {
+    setBusy(true);
+    setError(null);
+    return getTrail(caseId, agent.name, after).then(
+      (p) => {
+        setEntries((cur) => {
+          const have = new Set(cur.map((x) => x.index));
+          return cur.concat(p.entries.filter((x) => !have.has(x.index)));
+        });
+        setNext(p.next_after);
+        setLoaded(true);
+        setBusy(false);
+      },
+      (e: unknown) => {
+        setError(e instanceof Error ? e.message : "request failed");
+        setLoaded(true);
+        setBusy(false);
+      },
+    );
+  };
+
+  useEffect(() => {
+    void load();
+    // one first page per opened agent
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [caseId, agent.name]);
+
+  return (
+    <>
+      <table>
+        <tbody>
+          <tr>
+            <th scope="row">Role</th>
+            <td>{agent.role}</td>
+          </tr>
+          <tr>
+            <th scope="row">Model</th>
+            <td>{agent.model ?? "unknown"}</td>
+          </tr>
+          <tr>
+            <th scope="row">Status</th>
+            <td>{agent.status}</td>
+          </tr>
+          <tr>
+            <th scope="row">Steps</th>
+            <td>
+              {agent.steps_used}
+              {agent.step_budget !== null ? `/${agent.step_budget}` : ""}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <h3 className="hint">Reasoning trail and tool calls</h3>
+      {error && (
+        <p className="hint err" role="alert">
+          Could not load the trail: {error}
+        </p>
+      )}
+      {!loaded ? (
+        <p className="sub">Loading…</p>
+      ) : entries.length === 0 && !error ? (
+        <p className="hint">No reasoning trail recorded for this agent yet.</p>
+      ) : (
+        <ul className="trail-list" aria-label="Reasoning trail">
+          {entries.map((e) => (
+            <TrailItem key={e.index} e={e} />
+          ))}
+        </ul>
+      )}
+      {next !== null && (
+        <button type="button" className="feed-new" disabled={busy} onClick={() => void load(next)}>
+          Load more
+        </button>
+      )}
+    </>
+  );
+}
+
+export function Analysis() {
+  const { caseId, detail, view, liveRecords, openDrawer } = useCase();
+  const hasLog = detail?.has_activity_log ?? false;
+
+  const startedAgents = useMemo(() => liveRecords.reduce((n, r) => n + (r.kind === "agent_started" ? 1 : 0), 0), [liveRecords]);
+  const analysis = view?.phases.find((p) => p.phase === "analysis");
+  const agents = useResource(
+    () => getAgents(caseId),
+    caseId,
+    `${view?.agentsActive ?? 0}|${startedAgents}|${analysis?.status ?? ""}`,
+    hasLog,
+  );
+  const page = useResource(
+    () => getActivity(caseId, { after_seq: Math.max(0, (detail?.last_seq ?? 0) - FIRST_PAGE), limit: FIRST_PAGE }),
+    caseId,
+    0,
+    hasLog,
+  );
+  const records = useMemo(() => mergeRecords(page.data?.records ?? [], liveRecords), [page.data, liveRecords]);
+  const feed = useMemo(() => agentFeed(records, FEED_ROWS), [records]);
+
+  // the current action of an agent is the message of its latest record
+  const latest = useMemo(() => {
+    const m = new Map<string, ActivityRecord>();
+    for (const r of liveRecords) if (r.actor.startsWith("agent:")) m.set(r.actor.slice(6), r);
+    return m;
+  }, [liveRecords]);
+
+  if (!detail) {
+    return (
+      <div className="panel-body">
+        <PhaseHeader phase="analysis" />
+        <p className="sub">Loading…</p>
+      </div>
+    );
+  }
+  const hypotheses = detail.hypotheses ?? [];
+
+  return (
+    <div className="panel-body">
+      <PhaseHeader phase="analysis" />
+      {!hasLog ? (
+        <NoLog />
+      ) : (
+        <>
+          <Section what="the agents" res={agents} isEmpty={(d) => d.length === 0} empty="No agents have started yet.">
+            {(list) => (
+              <ul className="agents" aria-label="Agents">
+                {list.map((a) => {
+                  const current = latest.get(a.name);
+                  const action = current ? (current.message ?? current.action) : a.current_action;
+                  const pct = a.step_budget ? Math.min(100, Math.round((a.steps_used / a.step_budget) * 100)) : 0;
+                  const open = () =>
+                    openDrawer({ kind: "Agent", title: `${a.name} (${a.role})`, body: <TrailBody caseId={caseId} agent={a} /> });
+                  return (
+                    <li key={a.name} className="card agent" onClick={open}>
+                      <div>
+                        <button type="button" className="linklike" onClick={(e) => { e.stopPropagation(); open(); }}>
+                          {a.name}
+                        </button>{" "}
+                        <StatusPill status={a.status} />
+                      </div>
+                      <div className="hint">{a.role}</div>
+                      <div className="hint">{a.model ?? "model unknown"}</div>
+                      <div>{action ?? "no activity yet"}</div>
+                      <div className="hint">
+                        {a.steps_used}
+                        {a.step_budget !== null ? `/${a.step_budget}` : ""} steps
+                      </div>
+                      {a.step_budget ? (
+                        <div className="bar">
+                          <i style={{ width: `${pct}%` }} />
+                        </div>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </Section>
+
+          {hypotheses.length > 0 && (
+            <div className="card" style={{ marginTop: 12 }}>
+              <h3>Hypotheses</h3>
+              <ul aria-label="Hypotheses">
+                {hypotheses.map((h) => (
+                  <li key={h.id}>
+                    <span className="mono">{h.id}</span> {h.text} <StatusPill status={h.status} />
+                    {h.agent && <span className="hint"> · {h.agent}</span>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="card" style={{ marginTop: 12 }}>
+            <h3>Live feed</h3>
+            {page.error && (
+              <p className="hint err" role="alert">
+                Could not load recent activity: {page.error}
+              </p>
+            )}
+            <LiveFeed records={feed} label="Analysis feed" emptyText="No agent activity yet." onOpen={openDrawer} />
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

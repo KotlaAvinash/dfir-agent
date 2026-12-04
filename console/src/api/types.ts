@@ -145,6 +145,17 @@ export interface CaseDetail extends CaseSummary {
   last_seq: number;
   /** Count of questions still open (Plan E). */
   open_questions: number;
+  /** Absolute path of the case folder, when the server reports it (used in `dfir answer` commands). */
+  case_dir?: string | null;
+  /** Analysis hypotheses once the agent team records them (later milestone); absent today. */
+  hypotheses?: Hypothesis[];
+}
+
+export interface Hypothesis {
+  id: string;
+  text: string;
+  status: string;
+  agent: string | null;
 }
 
 /** As written by the manifest; progress through the phases is derived from the activity log. */

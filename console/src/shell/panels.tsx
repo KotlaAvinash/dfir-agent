@@ -1,21 +1,23 @@
 import type { PhaseName } from "../api/types";
 import { LiveOverview } from "../views/LiveOverview";
-import { useCase } from "./CaseContext";
-import { OVERVIEW_TAB, PHASE_LABELS, tabTitle, type TabId } from "./model";
+import { Analysis } from "../views/phases/Analysis";
+import { Examination } from "../views/phases/Examination";
+import { Identification } from "../views/phases/Identification";
+import { Preservation } from "../views/phases/Preservation";
+import { Reporting } from "../views/phases/Reporting";
+import { OVERVIEW_TAB, tabTitle, type TabId } from "./model";
 
-function NoLog() {
-  return <p className="sub">This case has no activity log, so there is no progress or live data to show.</p>;
-}
+const PHASE_SCREENS: Record<PhaseName, () => JSX.Element> = {
+  identification: Identification,
+  preservation: Preservation,
+  examination: Examination,
+  analysis: Analysis,
+  reporting: Reporting,
+};
 
 function PhasePanel({ phase }: { phase: PhaseName }) {
-  const { view, detail } = useCase();
-  const p = view?.phases.find((x) => x.phase === phase);
-  return (
-    <div className="panel-body">
-      <h2>{PHASE_LABELS[phase]}</h2>
-      {detail && !detail.has_activity_log ? <NoLog /> : <p className="sub">{p?.info || "Nothing recorded for this phase yet."}</p>}
-    </div>
-  );
+  const Screen = PHASE_SCREENS[phase];
+  return <Screen />;
 }
 
 function WorkspacePanel({ id }: { id: TabId }) {

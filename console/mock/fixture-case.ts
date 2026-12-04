@@ -324,6 +324,11 @@ function buildActivity(idByKey: Map<string, number>): ActivityRecord[] {
     });
   });
 
+  specials.set(175, () => {
+    tick(3);
+    push({ phase: "reporting", kind: "artifact_written", actor: "system:report", action: "write_report", status: "done", message: "report written", outputs: [outFile("07_reports/final/report.md", "md", null, 4200), outFile("07_reports/final/report.html", "html", null, 9100)] });
+  });
+
   const weighted = AGENT_DEFS.flatMap((a) => Array(a.weight).fill(a.name) as string[]);
   const counters: Record<string, number> = { lead: 0, windows: 0, memory: 0 };
   let n = 0;
@@ -463,7 +468,7 @@ export function buildFixtureCases(): Record<string, FixtureCase> {
     phases: phasesFor(steps, agents, findings),
     agents_active: agents.filter((a) => a.status === "running").length,
     tools_running: steps.filter((s) => s.status === "running").length,
-    last_seq: activity.length, open_questions: qs.filter((q) => q.status === "open").length,
+    case_dir: CASE_DIR, last_seq: activity.length, open_questions: qs.filter((q) => q.status === "open").length,
   };
 
   return {

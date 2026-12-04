@@ -94,6 +94,19 @@ export const getQuestions = (id: string) => request<Question[]>(`${caseBase(id)}
 /** URL of a case output file (download only; the server sends it as an attachment). */
 export const fileUrl = (id: string, path: string) => `${BASE}${caseBase(id)}/files${query({ path })}`;
 
+/** Text of a case file (the report preview). Same route as downloads; capped so a huge file cannot hang the page. */
+export async function getFileText(id: string, path: string, maxChars = 500_000): Promise<string> {
+  let res: Response;
+  try {
+    res = await fetch(fileUrl(id, path), { credentials: "same-origin" });
+  } catch (e) {
+    throw new ApiError(0, e instanceof Error ? e.message : "network error");
+  }
+  if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+  const text = await res.text();
+  return text.length > maxChars ? `${text.slice(0, maxChars)}\n\n[truncated]` : text;
+}
+
 export const createCase = (body: CreateCaseRequest) =>
   request<CreateCaseResponse>("/cases", {
     method: "POST",

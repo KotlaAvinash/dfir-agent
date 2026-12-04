@@ -260,3 +260,17 @@ button { font: inherit; color: inherit; }
 .drawer-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
 .drawer .close { background: none; border: 0; color: var(--muted); cursor: pointer; }
 .drawer .close:hover { color: var(--text); }
+
+/* phase screens */
+.err { color: var(--bad); }
+.wrap { overflow-wrap: anywhere; word-break: break-all; }
+.placeholder { background: #3a2c0d; color: var(--warn); padding: 0 4px; border-radius: 4px; }
+.cmd { display: flex; align-items: flex-start; gap: 8px; margin-top: 6px; }
+.cmd pre { flex: 1; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.copy { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 2px 10px; cursor: pointer; }
+.questions, .agents, .trail-list { list-style: none; margin: 0; padding: 0; }
+.questions li { padding: 8px 0; border-bottom: 1px dashed #1e2a37; }
+.agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+.agent { cursor: pointer; }
+.trail { padding: 6px 0; border-bottom: 1px dashed #1e2a37; font-size: 12px; }
+.trail.err { color: var(--bad); }

@@ -162,9 +162,15 @@ tr.click:hover td { background: #182330; }
 
 /* feeds and agent colours */
 .feed { font-family: var(--mono); font-size: 12px; max-height: 290px; overflow: auto; }
-.feed div { padding: 4px 0; border-bottom: 1px dashed #1e2a37; }
+.feed { list-style: none; margin: 0; padding: 0; }
+.feed li { padding: 4px 0; border-bottom: 1px dashed #1e2a37; }
 .feed .ts { color: var(--muted); margin-right: 8px; }
 .who { font-weight: 700; }
+.slots { list-style: none; margin: 0; padding: 0; display: flex; gap: 6px; }
+.slot { flex: 1; min-width: 0; height: 34px; border-radius: 6px; background: #1c2733; display: flex; align-items: center; justify-content: center; font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 4px; }
+.slot.busy { background: #0f2c47; color: var(--accent); border: 1px solid #1d4f7d; }
+.findings-list { list-style: none; margin: 0; padding: 0; }
+.findings-list li { padding: 6px 0; border-bottom: 1px dashed #1e2a37; }
 .who.lead { color: var(--purple); }
 .who.win { color: var(--accent); }
 .who.mem { color: var(--warn); }

@@ -9,10 +9,14 @@ const cases = buildFixtureCases();
 vi.mock("../api/client", () => ({
   listCases: vi.fn(),
   getCase: vi.fn(),
+  getActivity: vi.fn(),
+  getSteps: vi.fn(),
+  getAgents: vi.fn(),
+  getFindings: vi.fn(),
 }));
 vi.mock("../api/sse", () => ({ subscribeActivity: vi.fn() }));
 
-import { getCase, listCases } from "../api/client";
+import { getActivity, getAgents, getCase, getFindings, getSteps, listCases } from "../api/client";
 import { subscribeActivity } from "../api/sse";
 import { App } from "../App";
 
@@ -46,6 +50,10 @@ beforeEach(() => {
   unsubscribe = vi.fn();
   vi.mocked(listCases).mockResolvedValue(Object.values(cases).map((c) => summary(c.detail)));
   vi.mocked(getCase).mockImplementation(async (id: string) => detailOf(id));
+  vi.mocked(getActivity).mockResolvedValue({ records: [], next_after_seq: null, total: 0 });
+  vi.mocked(getSteps).mockResolvedValue([]);
+  vi.mocked(getAgents).mockResolvedValue([]);
+  vi.mocked(getFindings).mockResolvedValue([]);
   vi.mocked(subscribeActivity).mockImplementation((_id, _seq, onRecord, onState) => {
     push = onRecord;
     setConn = onState;
@@ -275,7 +283,7 @@ describe("drawer", () => {
   async function withSampleRecord() {
     const d = cases[FIXTURE_CASE_ID].detail;
     act(() =>
-      push(record({ seq: d.last_seq + 1, kind: "step_finished", message: "Sample record message", tool: "hayabusa", status: "done" })),
+      push(record({ seq: d.last_seq + 1, kind: "agent_step", actor: "agent:lead", message: "Sample record message", tool: "hayabusa", status: "done" })),
     );
     return screen.findByRole("button", { name: /sample record message/i });
   }
@@ -319,7 +327,7 @@ describe("drawer", () => {
     render(<App />);
     await ready();
     const d = cases[FIXTURE_CASE_ID].detail;
-    act(() => push(record({ seq: d.last_seq + 1, message: "<img src=x onerror=alert(1)>", status: "done" })));
+    act(() => push(record({ seq: d.last_seq + 1, kind: "agent_step", actor: "agent:lead", message: "<img src=x onerror=alert(1)>", status: "done" })));
     await user.click(await screen.findByRole("button", { name: /<img src=x/ }));
     expect(screen.getByRole("complementary", { name: /details/i })).toHaveTextContent("<img src=x onerror=alert(1)>");
     expect(document.querySelector("img")).toBeNull();

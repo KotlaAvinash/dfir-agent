@@ -2,7 +2,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Plugin } from "vite";
 import { handleApi, streamAfter } from "./api";
-import { buildFixtureCases } from "./fixture-case";
+import { buildFixtureCases, FIXTURE_CASE_ID, type FixtureCase } from "./fixture-case";
+import { liveSnapshot } from "./live";
 
 const REPLAY_PER_SECOND = 20;
 const MAX_BODY = 1_000_000;
@@ -42,7 +43,11 @@ export function mockApiPlugin(): Plugin {
     name: "dfir-console-mock-api",
     apply: "serve",
     configureServer(server) {
-      const cases = buildFixtureCases();
+      // Live mode: the fixture case is served as it was part-way through its run and the rest of
+      // its activity streams over SSE (the legacy case stays static).
+      const fixtures = buildFixtureCases();
+      const cases: Record<string, FixtureCase> = { ...fixtures, [FIXTURE_CASE_ID]: liveSnapshot(fixtures[FIXTURE_CASE_ID]) };
+      const streamed = (id: string) => (id === FIXTURE_CASE_ID ? fixtures[id].activity : cases[id].activity);
 
       server.middlewares.use(async (req, res, next) => {
         const url = req.url ?? "";
@@ -65,7 +70,7 @@ export function mockApiPlugin(): Plugin {
             "X-Content-Type-Options": "nosniff",
           });
           res.write("retry: 1000\n\n");
-          const pending = streamAfter(c.activity, after);
+          const pending = streamAfter(streamed(id), after);
           let i = 0;
           const timer = setInterval(() => {
             if (i < pending.length) {

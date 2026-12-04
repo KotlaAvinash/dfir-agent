@@ -1,0 +1,240 @@
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buildFixtureCases, FIXTURE_CASE_ID, LEGACY_CASE_ID } from "../../mock/fixture-case";
+import type { ActivityRecord, CaseDetail, CaseSummary, ConnectionState } from "../api/types";
+
+const cases = buildFixtureCases();
+const fx = cases[FIXTURE_CASE_ID];
+
+vi.mock("../api/client", () => ({
+  listCases: vi.fn(),
+  getCase: vi.fn(),
+  getActivity: vi.fn(),
+  getSteps: vi.fn(),
+  getAgents: vi.fn(),
+  getFindings: vi.fn(),
+}));
+vi.mock("../api/sse", () => ({ subscribeActivity: vi.fn() }));
+
+import { getActivity, getAgents, getCase, getFindings, getSteps, listCases } from "../api/client";
+import { subscribeActivity } from "../api/sse";
+import { App } from "../App";
+
+let push: (r: ActivityRecord) => void = () => {};
+let setConn: (s: ConnectionState) => void = () => {};
+
+const LAST = fx.detail.last_seq;
+
+function summary(d: CaseDetail): CaseSummary {
+  return {
+    id: d.id, status: d.status, phase: d.phase, started: d.started,
+    evidence_count: d.evidence_count, finding_count: d.finding_count, event_count: d.event_count,
+  };
+}
+
+function record(seq: number, over: Partial<ActivityRecord> = {}): ActivityRecord {
+  return {
+    seq, action_id: seq, run_id: "r1", ts_start: "2026-12-04T11:00:00.000Z", ts_end: null, duration_s: null,
+    phase: "analysis", kind: "agent_step", actor: "agent:lead", action: "step", evidence_id: null, tool: null,
+    tool_version: null, command: null, inputs: null, outputs: [], status: "done", message: `thought ${seq}`,
+    error: null, details: null, ...over,
+  };
+}
+
+const detailOf = (id: string, patch: Partial<CaseDetail> = {}): CaseDetail => ({
+  ...structuredClone(cases[id].detail), ...patch,
+});
+
+beforeEach(() => {
+  localStorage.clear();
+  vi.mocked(listCases).mockResolvedValue(Object.values(cases).map((c) => summary(c.detail)));
+  vi.mocked(getCase).mockImplementation(async (id: string) => detailOf(id));
+  vi.mocked(getActivity).mockImplementation(async (id: string, p) => {
+    const all = cases[id].activity.filter((r) => r.seq > (p?.after_seq ?? 0));
+    const records = all.slice(0, p?.limit ?? 200);
+    return { records, next_after_seq: null, total: all.length };
+  });
+  vi.mocked(getSteps).mockImplementation(async (id: string) => structuredClone(cases[id].steps));
+  vi.mocked(getAgents).mockImplementation(async (id: string) => structuredClone(cases[id].agents));
+  vi.mocked(getFindings).mockImplementation(async (id: string) =>
+    cases[id].findings.map(({ cited_events: _c, ...f }) => structuredClone(f)),
+  );
+  vi.mocked(subscribeActivity).mockImplementation((_id, _seq, onRecord, onState) => {
+    push = onRecord;
+    setConn = onState;
+    onState("connected");
+    return vi.fn();
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+async function ready() {
+  await screen.findByRole("tablist");
+  await screen.findByLabelText("Live agent feed");
+}
+
+const feed = () => screen.getByLabelText("Live agent feed");
+const feedRows = () => within(feed()).getAllByRole("listitem");
+
+describe("live overview content", () => {
+  it("shows phase, counters, worker slots, agent feed, findings and the connection", async () => {
+    render(<App />);
+    await ready();
+    const main = screen.getByRole("tabpanel");
+
+    expect(within(main).getByLabelText("Current phase")).toHaveTextContent(/examination/i);
+    expect(within(main).getByLabelText("Agents active")).toHaveTextContent(String(fx.detail.agents_active));
+    expect(within(main).getByRole("status", { name: /live updates/i })).toHaveTextContent(/live/i);
+
+    const slots = within(within(main).getByLabelText("Worker slots")).getAllByRole("listitem");
+    expect(slots).toHaveLength(8);
+    const busy = fx.steps.filter((s) => s.status === "running");
+    expect(busy.length).toBeGreaterThan(0);
+    for (const s of busy) expect(slots[s.worker_slot as number]).toHaveTextContent(s.tool);
+    expect(slots[0]).toHaveTextContent(/free/i);
+
+    expect(feedRows().length).toBeGreaterThan(5);
+    const findings = within(main).getByLabelText("Latest findings");
+    expect(within(findings).getAllByRole("listitem")).toHaveLength(5);
+    const top = fx.findings.find((f) => f.mitre.length > 0)!;
+    expect(findings).toHaveTextContent(/T\d{4}/);
+    expect(findings).toHaveTextContent(/verified|draft|rejected/i);
+    expect(findings).toHaveTextContent(/critical|high|medium|low/i);
+    expect(top).toBeDefined();
+  });
+
+  it("shows a clear state for a case with no activity log", async () => {
+    localStorage.setItem("dfir.case", LEGACY_CASE_ID);
+    render(<App />);
+    await screen.findByRole("tablist");
+    expect(await screen.findByText(/no activity log/i, { selector: "p" })).toBeInTheDocument();
+    expect(subscribeActivity).not.toHaveBeenCalled();
+    expect(getActivity).not.toHaveBeenCalled();
+  });
+
+  it("explains an empty agent feed and empty findings", async () => {
+    vi.mocked(getActivity).mockResolvedValue({ records: [], next_after_seq: null, total: 0 });
+    vi.mocked(getFindings).mockResolvedValue([]);
+    vi.mocked(getSteps).mockResolvedValue([]);
+    render(<App />);
+    await screen.findByRole("tablist");
+    expect(await screen.findByText(/no agent activity yet/i)).toBeInTheDocument();
+    expect(screen.getByText(/no findings yet/i)).toBeInTheDocument();
+  });
+
+  it("shows when the connection drops", async () => {
+    render(<App />);
+    await ready();
+    act(() => setConn("reconnecting"));
+    expect(within(screen.getByRole("tabpanel")).getByRole("status", { name: /live updates/i })).toHaveTextContent(
+      /reconnecting/i,
+    );
+  });
+});
+
+describe("incremental live updates", () => {
+  it("keeps existing rows mounted (same DOM nodes) while 50 records stream in", async () => {
+    render(<App />);
+    await ready();
+    const before = feedRows().map((r) => r);
+    const first = before[0];
+    const sample = before[Math.min(3, before.length - 1)];
+
+    act(() => {
+      for (let i = 1; i <= 50; i++) push(record(LAST + i, { actor: "agent:windows" }));
+    });
+    await waitFor(() => expect(within(feed()).getByText(`thought ${LAST + 50}`)).toBeInTheDocument());
+
+    expect(first.isConnected).toBe(true);
+    expect(sample.isConnected).toBe(true);
+    expect(feedRows()).toContain(first);
+    expect(feedRows()).toContain(sample);
+    expect(feedRows().length).toBeGreaterThanOrEqual(before.length + 50);
+  });
+
+  it("keeps an open drawer and its content while records stream in", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    act(() => push(record(LAST + 1, { message: "Pinned thought" })));
+    await user.click(await within(feed()).findByRole("button", { name: /pinned thought/i }));
+    expect(screen.getByRole("complementary", { name: /details/i })).toHaveTextContent("Pinned thought");
+
+    act(() => {
+      for (let i = 2; i <= 51; i++) push(record(LAST + i));
+    });
+    await waitFor(() => expect(within(feed()).getByText(`thought ${LAST + 51}`)).toBeInTheDocument());
+    expect(screen.getByRole("complementary", { name: /details/i })).toHaveTextContent("Pinned thought");
+  });
+
+  it("ignores a seq it already has", async () => {
+    render(<App />);
+    await ready();
+    act(() => {
+      push(record(LAST + 1, { message: "Only once" }));
+      push(record(LAST + 1, { message: "Only once" }));
+    });
+    await within(feed()).findByText("Only once");
+    act(() => push(record(LAST + 1, { message: "Only once" })));
+    expect(within(feed()).getAllByText("Only once")).toHaveLength(1);
+  });
+
+  it("does not lose feed rows when the case is refetched and now covers them", async () => {
+    render(<App />);
+    await ready();
+    vi.mocked(getCase).mockImplementation(async (id: string) => detailOf(id, { last_seq: LAST + 3 }));
+    act(() => {
+      push(record(LAST + 1, { message: "Covered one" }));
+      push(record(LAST + 2, { message: "Covered two" }));
+      push(record(LAST + 3, { message: "Covered three" }));
+    });
+    await within(feed()).findByText("Covered three");
+    await waitFor(() => expect(getCase).toHaveBeenCalledTimes(2), { timeout: 4000 });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(within(feed()).getByText("Covered one")).toBeInTheDocument();
+    expect(within(feed()).getByText("Covered two")).toBeInTheDocument();
+    expect(within(feed()).getByText("Covered three")).toBeInTheDocument();
+  });
+
+  it("subscribes once per case, resuming after the case's last seq", async () => {
+    render(<App />);
+    await ready();
+    expect(subscribeActivity).toHaveBeenCalledTimes(1);
+    expect(subscribeActivity).toHaveBeenCalledWith(FIXTURE_CASE_ID, LAST, expect.any(Function), expect.any(Function));
+  });
+
+  it("reflects start and finish pairs in the worker slots", async () => {
+    render(<App />);
+    await ready();
+    const slots = () => within(screen.getByLabelText("Worker slots")).getAllByRole("listitem");
+    expect(slots()[0]).toHaveTextContent(/free/i);
+    act(() =>
+      push(
+        record(LAST + 1, {
+          kind: "step_started", actor: "tool:plaso", tool: "plaso", action: "plaso", phase: "examination",
+          status: "started", message: "plaso on E001",
+        }),
+      ),
+    );
+    await waitFor(() => expect(slots()[0]).toHaveTextContent("plaso"));
+    const running = Number(
+      within(screen.getByRole("tabpanel")).getByLabelText("Tools running").querySelector(".big")?.textContent,
+    );
+    expect(running).toBe(fx.detail.tools_running + 1);
+
+    act(() =>
+      push(
+        record(LAST + 2, {
+          kind: "step_finished", action_id: LAST + 1, actor: "tool:plaso", tool: "plaso", action: "plaso",
+          phase: "examination", status: "done",
+        }),
+      ),
+    );
+    await waitFor(() => expect(slots()[0]).toHaveTextContent(/free/i));
+  });
+});

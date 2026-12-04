@@ -11,6 +11,7 @@ import {
 import { getCase } from "../api/client";
 import { subscribeActivity } from "../api/sse";
 import type { ActivityRecord, CaseDetail, ConnectionState } from "../api/types";
+import { mergeRecords } from "../live/records";
 import { applyRecords, type LiveView } from "./liveState";
 import { useTabs, type TabsApi } from "./useTabs";
 
@@ -28,7 +29,10 @@ export interface CaseContextValue extends TabsApi {
   loadError: string | null;
   /** `detail` plus the live records that arrived after it: status, phases and counters. */
   view: LiveView | null;
-  /** Records received over SSE since the last fetch (seq > detail.last_seq), oldest first. */
+  /**
+   * Every record received over SSE for this case, oldest first. Append-only and keyed by seq: a
+   * refetch never removes records (applyRecords skips the ones the snapshot already covers).
+   */
   liveRecords: readonly ActivityRecord[];
   connection: ConnectionState | null;
   /** Elapsed run time in seconds, ticking while the case runs; null when unknown. */
@@ -49,6 +53,8 @@ export function useCase(): CaseContextValue {
 
 /** Records are applied in batches so a burst renders once. */
 const FLUSH_MS = 50;
+/** Most live records kept in memory; older ones are covered by the server snapshot. */
+const LIVE_CAP = 5000;
 /** The server snapshot is re-read at most this often while records keep arriving. */
 const REFETCH_MS = 1500;
 
@@ -71,7 +77,6 @@ export function CaseProvider({ caseId, children }: { caseId: string; children: R
 
   const accept = useCallback((detail: CaseDetail) => {
     setSnap({ detail, fetchedAt: Date.now() });
-    setLive((l) => l.filter((r) => r.seq > detail.last_seq));
     setStreamFrom((from) => from ?? (detail.has_activity_log ? detail.last_seq : -1));
   }, []);
 
@@ -116,7 +121,7 @@ export function CaseProvider({ caseId, children }: { caseId: string; children: R
       const batch = buffer.current;
       buffer.current = [];
       if (stopped || batch.length === 0) return;
-      setLive((l) => [...l, ...batch]);
+      setLive((l) => mergeRecords(l, batch, LIVE_CAP));
       refetchTimer.current ??= setTimeout(refetch, REFETCH_MS);
     };
 

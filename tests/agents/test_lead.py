@@ -131,6 +131,22 @@ def test_prompt_content(case, seeded, tmp_path):
         assert needle in s, needle
 
 
+def test_schema_lists_only_nonempty_tables(case, seeded):
+    from dfir.agents.lead import _schema
+    s = _schema(seeded)
+    assert "events(" in s and "detections(" in s
+    for t in ("entities(", "entity_events(", "findings(", "artifacts("):
+        assert t not in s, t
+
+
+def test_prompt_declares_evidence_data_untrusted_and_omits_entities(case, seeded, tmp_path):
+    model = FakeModel([Turn(text="x", stop="end")])
+    run_lead(case, Manifest([]), [], seeded, _router(tmp_path, model),
+             Settings(workers=1, tools={}))
+    assert "<evidence_data>" in model.system
+    assert "entities" not in model.system.split("# Database schema")[0]
+
+
 def test_prompt_override(case, seeded, tmp_path):
     p = tmp_path / "p.md"
     p.write_text("CUSTOM PROMPT", encoding="utf-8")

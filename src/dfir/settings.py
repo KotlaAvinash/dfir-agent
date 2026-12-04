@@ -54,6 +54,8 @@ class Settings:
     agent_max_steps: int = 60
     step_timeout_s: int = 7200
     llm_max_retries: int = 5
+    agent_db_memory_limit: str = "4GB"
+    agent_db_threads: int = 4
     cases_root: Path | None = None
     probe_timeout_s: int = 120
     triage_targets: list[str] = field(default_factory=lambda: list(DEFAULT_TRIAGE_TARGETS))

@@ -501,7 +501,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
 
     try:  # make sure the schema exists even if the pipeline stage failed early
         open_store(the_case.db_path).close()
-        con = open_agent_store(the_case.db_path)
+        con = open_agent_store(the_case.db_path, settings.agent_db_memory_limit,
+                               settings.agent_db_threads)
     except Exception as e:  # noqa: BLE001
         _say(f"error: cannot open case store: {type(e).__name__}: {e}")
         _log_db(the_case, activity, phases)

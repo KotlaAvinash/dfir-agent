@@ -33,9 +33,13 @@ _PAREN = r"(?:\s|--[^\n]*\n|/\*.*?\*/)*\("
 _DENY = re.compile(
     r"\bread_\w*|\bsniff_csv\b|\bparquet_\w*|\w+_scan\b|\bhttpfs\b|\bduckdb_secrets\b"
     r"|\b(?:glob|query|query_table)\b" + _PAREN, re.I | re.S)
-_FALLBACK_START = re.compile(r"^\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*(select|with)\b", re.I | re.S)
-_FORBIDDEN_WORDS = re.compile(r"\b(copy|attach|detach|install|load|pragma|set|export|import|call|"
-                              r"insert|update|delete|drop|create|alter)\b", re.I)
+_CLOSE_TAG = re.compile(r"<\s*/\s*evidence_data", re.I)
+
+
+def _wrap(tool: str, text: str) -> str:
+    """Mark tool output as untrusted case data; the data cannot close the wrapper."""
+    safe = _CLOSE_TAG.sub(r"<\\/evidence_data", text)
+    return f'<evidence_data untrusted="true" tool="{tool}">\n{safe}\n</evidence_data>'
 
 
 class _ArgError(Exception):
@@ -64,21 +68,15 @@ def _check_sql(con, query: str) -> str:
     if m:
         raise _ArgError(f"forbidden construct in query: {m.group(0).strip()!r} "
                         "(file, network and external-scan access is not allowed)")
-    if hasattr(con, "extract_statements"):
-        try:
-            stmts = con.extract_statements(query)
-        except Exception as e:  # parser error
-            raise _ArgError(f"could not parse query: {e}") from None
-        if len(stmts) != 1:
-            raise _ArgError("exactly one statement is allowed")
-        if stmts[0].type != duckdb.StatementType.SELECT:
-            raise _ArgError("only SELECT / WITH ... SELECT statements are allowed")
-        return _strip_tail(stmts[0].query)
-    # Fallback: regex rule (single statement, SELECT/WITH start, no write keywords).
-    body = _strip_tail(query)
-    if ";" in body or not _FALLBACK_START.match(body) or _FORBIDDEN_WORDS.search(low):
-        raise _ArgError("only a single SELECT / WITH statement is allowed")
-    return body
+    try:
+        stmts = con.extract_statements(query)
+    except Exception as e:  # parser error
+        raise _ArgError(f"could not parse query: {e}") from None
+    if len(stmts) != 1:
+        raise _ArgError("exactly one statement is allowed")
+    if stmts[0].type != duckdb.StatementType.SELECT:
+        raise _ArgError("only SELECT / WITH ... SELECT statements are allowed")
+    return _strip_tail(stmts[0].query)
 
 
 def _cell(v) -> str:
@@ -143,7 +141,7 @@ class ToolBox:
                      "Run one read-only SQL SELECT (or WITH ... SELECT) against the case DuckDB. "
                      "Tables: events(id, ts_utc, ts_source_tz, evidence_id, host, artifact, parser, "
                      "event_type, user, process, pid, parent_process, src_ip, dst_ip, object_path, "
-                     "action, message, extra, raw_ref), entities, entity_events, detections(id, rule_id, "
+                     "action, message, extra, raw_ref), detections(id, rule_id, "
                      "rule_name, severity, mitre, event_ids, ...), artifacts, findings. "
                      "`user` and `ts_utc` (TIMESTAMPTZ, UTC) are ordinary columns. "
                      f"Results are capped at {cap} rows; add your own LIMIT/ORDER BY and aggregate "
@@ -190,7 +188,7 @@ class ToolBox:
     # ------------------------------------------------------------------- call
     def call(self, call: ToolCall) -> ToolResult:
         def err(msg: str) -> ToolResult:
-            return ToolResult(call.id, self._truncate(msg), True)
+            return ToolResult(call.id, _wrap(call.name, self._truncate(msg)), True)
 
         try:
             handler = self._handlers.get(call.name)
@@ -209,7 +207,7 @@ class ToolBox:
             missing = [r for r in spec.input_schema["required"] if r not in args]
             if missing:
                 return err(f"invalid arguments: missing {', '.join(missing)}")
-            return ToolResult(call.id, self._truncate(handler(**args)))
+            return ToolResult(call.id, _wrap(call.name, self._truncate(handler(**args))))
         except _ArgError as e:
             return err(str(e))
         except duckdb.Error as e:

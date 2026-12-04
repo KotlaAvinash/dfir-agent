@@ -457,7 +457,7 @@ def test_interactive_declined_warning_exit_2(env, monkeypatch):
     monkeypatch.setattr(cli, "repo_root", lambda: repo)
     monkeypatch.setattr(cli, "_interactive", lambda: True)
     res = CliRunner().invoke(app, ["run", "--config", str(cfg), str(ev)],
-                             input=f"c1\n{repo / 'c1'}\n\nn\n")
+                             input=f"c1\n{repo / 'c1'}\n\nn\nn\n")  # a long tmp path adds a 2nd warning
     assert res.exit_code == 2, res.output
     assert not (repo / "c1").exists()
 

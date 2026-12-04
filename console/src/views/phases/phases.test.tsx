@@ -41,6 +41,7 @@ import {
 } from "../../api/client";
 import { subscribeActivity } from "../../api/sse";
 import { App } from "../../App";
+import { commandLine, shellWord, toCaseRelative } from "./common";
 
 let push: (r: ActivityRecord) => void = () => {};
 let setConn: (s: ConnectionState) => void = () => {};
@@ -210,8 +211,8 @@ describe("Preservation", () => {
     expect(e1).toHaveTextContent(fx.evidence[0].sha256!);
     expect(e1).toHaveTextContent(fx.evidence[0].md5!);
     expect(e1).toHaveTextContent(/no acquisition log/i);
-    expect(e1).toHaveTextContent(/unchanged/i);
-    expect(e1).toHaveTextContent(/read-only/i);
+    expect(e1).toHaveTextContent(/hashed · no change recorded/i);
+    expect(e1).not.toHaveTextContent(/read-only/i);
     const e3 = within(table).getByText("E003").closest("tr")!;
     expect(e3).toHaveTextContent(/not hashed/i);
     const feed = screen.getByLabelText("Custody feed");
@@ -290,7 +291,7 @@ describe("Examination", () => {
     expect(outRow).toHaveTextContent(o.sha256!);
     expect(outRow).toHaveTextContent(o.md5!);
     const link = within(outRow).getByRole("link", { name: /download/i });
-    expect(link.getAttribute("href")).toBe(`/api/cases/${FIXTURE_CASE_ID}/files?path=${encodeURIComponent(o.path)}`);
+    expect(link.getAttribute("href")).toBe(`/api/cases/${FIXTURE_CASE_ID}/files?path=${encodeURIComponent(o.path.replace("C:/cases/hackathon-01/", ""))}`);
   });
 
   it("shows the error and log tail of a failed tool run in the drawer", async () => {
@@ -453,7 +454,7 @@ describe("Reporting", () => {
     const files = await screen.findByLabelText("Report files");
     const link = within(files).getAllByRole("link", { name: /download/i });
     expect(link.length).toBeGreaterThanOrEqual(2);
-    expect(link[0].getAttribute("href")).toMatch(new RegExp(`^/api/cases/${FIXTURE_CASE_ID}/files\\?path=`));
+    expect(link[0].getAttribute("href")).toMatch(new RegExp(`^/api/cases/${FIXTURE_CASE_ID}/files\\?path=07_reports`));
     expect(files).toHaveTextContent(/report\.md/);
   });
 
@@ -481,7 +482,7 @@ describe("Reporting", () => {
     expect(preview).toHaveTextContent("the advisory");
     expect(preview).toHaveTextContent("site");
     expect((window as unknown as { pwned?: number }).pwned).toBeUndefined();
-    expect(getFileText).toHaveBeenCalledWith(FIXTURE_CASE_ID, expect.stringMatching(/report\.md$/));
+    expect(getFileText).toHaveBeenCalledWith(FIXTURE_CASE_ID, "07_reports/final/report.md");
   });
 
   it("explains an empty case: no findings, no report", async () => {
@@ -512,5 +513,94 @@ describe("Reporting", () => {
     await userEvent.click(within(reasons).getAllByRole("button")[0]);
     const drawer = await screen.findByRole("complementary", { name: /details/i });
     expect(drawer).toHaveTextContent(/rejected/i);
+  });
+});
+
+describe("shell-safe copied commands (PowerShell)", () => {
+  it("leaves plain words alone and single-quotes everything else", () => {
+    expect(shellWord("C:/cases/x/E001.log")).toBe("C:/cases/x/E001.log");
+    expect(shellWord("--flag=1")).toBe("--flag=1");
+    expect(shellWord("C:\\cases\\x")).toBe("C:\\cases\\x");
+    expect(shellWord("C:/cases/E001/$MFT")).toBe("'C:/cases/E001/$MFT'");
+    expect(shellWord("my file.txt")).toBe("'my file.txt'");
+    expect(shellWord("a&b")).toBe("'a&b'");
+    expect(shellWord("a;b")).toBe("'a;b'");
+    expect(shellWord("it's")).toBe("'it''s'");
+    expect(shellWord("a`b")).toBe("'a`b'");
+    expect(shellWord("100%")).toBe("'100%'");
+    expect(shellWord("")).toBe("''");
+    expect(commandLine(["tool", "-x", "D:/a b/$MFT"])).toBe("tool -x 'D:/a b/$MFT'");
+  });
+
+  it("quotes the case folder and question id in the dfir answer command", async () => {
+    caseDetailPatch = { case_dir: "C:/cases/o'brien & co" };
+    await openPhase(/identification/i);
+    const qpanel = await screen.findByLabelText("Open questions");
+    expect(within(qpanel).getByText("dfir answer --case-dir 'C:/cases/o''brien & co' Q2 <value>")).toBeInTheDocument();
+  });
+
+  it("shows the command of a tool run with $MFT quoted", async () => {
+    vi.mocked(getSteps).mockResolvedValue([
+      { ...structuredClone(fx.steps[0]), command: ["tool", "C:/cases/hackathon-01/E001/$MFT"], status: "done" },
+    ]);
+    await openPhase(/examination/i);
+    const table = await screen.findByRole("table", { name: /tool runs/i });
+    await userEvent.click(within(table).getAllByRole("row")[1]);
+    const drawer = await screen.findByRole("complementary", { name: /details/i });
+    expect(within(drawer).getByText("tool 'C:/cases/hackathon-01/E001/$MFT'")).toBeInTheDocument();
+  });
+});
+
+describe("case-relative file paths", () => {
+  const dir = "C:/cases/hackathon-01";
+  it("returns the path inside the case folder", () => {
+    expect(toCaseRelative("C:/cases/hackathon-01/07_reports/final/report.md", dir)).toBe("07_reports/final/report.md");
+    expect(toCaseRelative("C:\\cases\\hackathon-01\\03_parsed\\a.csv", dir)).toBe("03_parsed/a.csv");
+    expect(toCaseRelative("C:/cases/hackathon-01/x.csv", "C:\\cases\\hackathon-01\\")).toBe("x.csv");
+  });
+  it("is case-insensitive for Windows-style folders only", () => {
+    expect(toCaseRelative("c:/CASES/Hackathon-01/a.md", dir)).toBe("a.md");
+    expect(toCaseRelative("/Cases/x/a.md", "/cases/x")).toBeNull();
+  });
+  it("rejects paths outside the folder, traversal, the folder itself and unknown folders", () => {
+    expect(toCaseRelative("D:/evidence/a.E01", dir)).toBeNull();
+    expect(toCaseRelative("C:/cases/hackathon-010/a.md", dir)).toBeNull();
+    expect(toCaseRelative("C:/cases/hackathon-01/../secret.txt", dir)).toBeNull();
+    expect(toCaseRelative("C:/cases/hackathon-01/a/../../b", dir)).toBeNull();
+    expect(toCaseRelative("C:/cases/hackathon-01", dir)).toBeNull();
+    expect(toCaseRelative("C:/cases/hackathon-01/a.md", null)).toBeNull();
+  });
+
+  it("shows a path outside the case folder without a download link", async () => {
+    vi.mocked(getSteps).mockResolvedValue([
+      {
+        ...structuredClone(fx.steps[0]),
+        status: "done",
+        outputs: [{ path: "D:/elsewhere/out.csv", folder: null, file: null, format: "csv", size_bytes: 10, sha256: "a".repeat(64), md5: "b".repeat(32), rows: 1 }],
+      },
+    ]);
+    await openPhase(/examination/i);
+    const table = await screen.findByRole("table", { name: /tool runs/i });
+    await userEvent.click(within(table).getAllByRole("row")[1]);
+    const drawer = await screen.findByRole("complementary", { name: /details/i });
+    const row = within(drawer).getByText("D:/elsewhere/out.csv").closest("tr")!;
+    expect(row).toHaveTextContent(/outside case folder/i);
+    expect(within(row).queryByRole("link")).toBeNull();
+  });
+});
+
+describe("Reporting paging", () => {
+  it("pages through reporting records until the report is found beyond the first page", async () => {
+    const reportRec = fx.activity.find((r) => r.phase === "reporting" && r.outputs.some((o) => o.path.endsWith("report.md")))!;
+    const filler = fx.activity.find((r) => r.phase === "reporting" && r.kind === "finding_verified")!;
+    vi.mocked(getActivity).mockImplementation(async (_id, p) => {
+      if (p?.phase !== "reporting") return { records: [], next_after_seq: null, total: 0 };
+      if (!p.after_seq) return { records: [filler], next_after_seq: filler.seq, total: 2 };
+      return { records: [reportRec], next_after_seq: null, total: 2 };
+    });
+    await openPhase(/reporting/i);
+    const preview = await screen.findByLabelText("Report preview");
+    expect(await within(preview).findByRole("heading", { name: "Incident report" })).toBeInTheDocument();
+    expect(getFileText).toHaveBeenCalledWith(FIXTURE_CASE_ID, "07_reports/final/report.md");
   });
 });

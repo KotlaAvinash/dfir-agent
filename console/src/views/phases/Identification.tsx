@@ -135,7 +135,7 @@ const CASE_FOLDER_PLACEHOLDER = "<case folder>";
 export function answerCommand(q: Question, detail: CaseDetail | null): { command: string; placeholder: boolean } {
   const dir = detail?.case_dir;
   return {
-    command: `dfir answer --case-dir ${dir ? shellWord(dir) : CASE_FOLDER_PLACEHOLDER} ${q.id} <value>`,
+    command: `dfir answer --case-dir ${dir ? shellWord(dir) : CASE_FOLDER_PLACEHOLDER} ${shellWord(q.id)} <value>`,
     placeholder: !dir,
   };
 }

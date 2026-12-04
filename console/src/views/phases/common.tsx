@@ -88,9 +88,31 @@ export function formatDuration(s: number | null | undefined): string {
 
 export const baseName = (p: string): string => p.split(/[\\/]/).pop() || p;
 
-/** One shell word: quoted only when it has whitespace or quotes, so a plain command stays plain. */
+/**
+ * One PowerShell word. Anything outside [A-Za-z0-9_./:\=-] is wrapped in single quotes (nothing
+ * expands inside them) with embedded single quotes doubled, so a pasted command means what it says.
+ */
 export function shellWord(a: string): string {
-  return /[\s"']/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a;
+  if (a !== "" && /^[A-Za-z0-9_./:\\=-]+$/.test(a)) return a;
+  return `'${a.replace(/'/g, "''")}'`;
+}
+
+/**
+ * The path relative to the case folder, or null when the path is outside it (or unknown, or has
+ * a `..` segment). The files route takes case-relative paths only. Windows-style folders
+ * compare case-insensitively; a backslash counts as `/`.
+ */
+export function toCaseRelative(path: string, caseDir: string | null | undefined): string | null {
+  if (!caseDir || path.includes("\0")) return null;
+  const norm = (x: string) => x.replace(/\\/g, "/");
+  const dir = norm(caseDir).replace(/\/+$/, "");
+  const p = norm(path);
+  const windows = /^[A-Za-z]:/.test(dir) || caseDir.includes("\\");
+  const fold = (x: string) => (windows ? x.toLowerCase() : x);
+  if (!fold(p).startsWith(`${fold(dir)}/`)) return null;
+  const rel = p.slice(dir.length + 1);
+  if (rel === "" || rel.split("/").some((seg) => seg === ".." || seg === "")) return null;
+  return rel;
 }
 
 export const commandLine = (argv: readonly string[]): string => argv.map(shellWord).join(" ");
@@ -197,6 +219,8 @@ export function StatusPill({ status }: { status: string }) {
 
 /** Output files with path, format, size and both hashes; every file has a download link. */
 export function OutputFilesTable({ caseId, files }: { caseId: string; files: readonly OutputFile[] }) {
+  const { detail } = useCase();
+  const caseDir = detail?.case_dir ?? null;
   if (files.length === 0) return <p className="hint">No output files recorded.</p>;
   return (
     <table aria-label="Output files">
@@ -219,9 +243,16 @@ export function OutputFilesTable({ caseId, files }: { caseId: string; files: rea
             <td className="mono wrap">{o.sha256 ?? "–"}</td>
             <td className="mono wrap">{o.md5 ?? "–"}</td>
             <td>
-              <a href={fileUrl(caseId, o.path)} download aria-label={`Download ${baseName(o.path)}`}>
-                download
-              </a>
+              {(() => {
+                const rel = toCaseRelative(o.path, caseDir);
+                return rel === null ? (
+                  <span className="hint">{caseDir ? "outside case folder" : "case folder unknown"}</span>
+                ) : (
+                  <a href={fileUrl(caseId, rel)} download aria-label={`Download ${baseName(o.path)}`}>
+                    download
+                  </a>
+                );
+              })()}
             </td>
           </tr>
         ))}

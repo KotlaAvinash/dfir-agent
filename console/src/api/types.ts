@@ -145,7 +145,10 @@ export interface CaseDetail extends CaseSummary {
   last_seq: number;
   /** Count of questions still open (Plan E). */
   open_questions: number;
-  /** Absolute path of the case folder, when the server reports it (used in `dfir answer` commands). */
+  /**
+   * Absolute path of the case folder. Plan B provides it; REQUIRED for downloads (the files route
+   * takes case-relative paths, derived from this) and used in `dfir answer` commands.
+   */
   case_dir?: string | null;
   /** Analysis hypotheses once the agent team records them (later milestone); absent today. */
   hypotheses?: Hypothesis[];

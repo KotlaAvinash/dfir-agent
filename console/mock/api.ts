@@ -101,14 +101,6 @@ function trailPage(entries: FixtureCase["trails"][string], q: URLSearchParams): 
   return { entries: page, next_after: rest.length > page.length ? page[page.length - 1].index : null };
 }
 
-/** The log records absolute output paths, so a path inside the case folder is accepted too. */
-function insideCaseDir(p: string, caseDir: string | null | undefined): boolean {
-  if (!caseDir || p.includes("\0")) return false;
-  const dir = caseDir.replace(/\\/g, "/").replace(/\/+$/, "");
-  const norm = p.replace(/\\/g, "/");
-  return norm.startsWith(`${dir}/`) && !norm.split("/").includes("..");
-}
-
 function validRelativePath(p: string): boolean {
   if (!p || p.includes("\0")) return false;
   if (p.startsWith("/") || p.startsWith("\\") || /^[A-Za-z]:/.test(p)) return false;
@@ -172,7 +164,7 @@ export function handleApi(
     case "questions": return json(200, c.questions);
     case "files": {
       const path = q.get("path");
-      if (!path || !(validRelativePath(path) || insideCaseDir(path, c.detail.case_dir))) return badRequest("invalid path");
+      if (!path || !validRelativePath(path)) return badRequest("invalid path");
       const name = path.split(/[\\/]/).pop() ?? "file";
       return {
         status: 200,

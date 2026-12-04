@@ -1,11 +1,11 @@
 import { useMemo } from "react";
 import ReactMarkdown from "react-markdown";
 import { getActivity, getFileText, getFindings } from "../../api/client";
-import type { Finding, OutputFile } from "../../api/types";
+import type { ActivityRecord, Finding, OutputFile } from "../../api/types";
 import { mergeRecords, recordFindingKey, verdictOf } from "../../live/records";
 import { useCase } from "../../shell/CaseContext";
 import { FindingBody } from "../LiveOverview";
-import { Empty, ErrorNote, Loading, OutputFilesTable, PhaseHeader, Section, StatusPill, useResource } from "./common";
+import { Empty, ErrorNote, Loading, OutputFilesTable, PhaseHeader, Section, StatusPill, toCaseRelative, useResource } from "./common";
 
 const isReportMd = (o: OutputFile) => /(^|[\\/])report\.md$/i.test(o.path);
 
@@ -24,9 +24,28 @@ export function ReportMarkdown({ source }: { source: string }) {
   );
 }
 
+/** Page cap: a safety stop, far above any real number of reporting-phase records. */
+const MAX_PAGES = 200;
+
+/** Every reporting-phase record, paged by `next_after_seq` until the last page. */
+async function loadReportingRecords(caseId: string): Promise<ActivityRecord[]> {
+  const out: ActivityRecord[] = [];
+  let after: number | undefined;
+  for (let i = 0; i < MAX_PAGES; i++) {
+    const p = await getActivity(caseId, { phase: "reporting", limit: 500, after_seq: after });
+    out.push(...p.records);
+    if (p.next_after_seq === null || p.next_after_seq === undefined) break;
+    after = p.next_after_seq;
+  }
+  return out;
+}
+
 function ReportPreview({ caseId, file }: { caseId: string; file: OutputFile | null }) {
-  const text = useResource(() => getFileText(caseId, file!.path), caseId, file?.path ?? "", file !== null);
+  const { detail } = useCase();
+  const rel = file ? toCaseRelative(file.path, detail?.case_dir) : null;
+  const text = useResource(() => getFileText(caseId, rel!), caseId, rel ?? "", rel !== null);
   if (!file) return <Empty>The report has not been written yet.</Empty>;
+  if (rel === null) return <Empty>The report is outside the case folder, so it cannot be previewed.</Empty>;
   if (text.error && text.data === null) return <ErrorNote what="the report" message={text.error} />;
   if (text.data === null) return <Loading />;
   return <ReportMarkdown source={text.data} />;
@@ -38,7 +57,7 @@ export function Reporting() {
 
   const verdicts = useMemo(() => liveRecords.reduce((n, r) => n + (r.kind === "finding_verified" ? 1 : 0), 0), [liveRecords]);
   const findings = useResource(() => getFindings(caseId), caseId, `${view?.findings ?? 0}|${verdicts}`);
-  const page = useResource(() => getActivity(caseId, { phase: "reporting", limit: 500 }), caseId, 0, hasLog);
+  const page = useResource(() => loadReportingRecords(caseId), caseId, 0, hasLog);
 
   // verifier records that arrived live override the status of a finding without a refetch
   const list = useMemo<Finding[]>(() => {
@@ -55,7 +74,7 @@ export function Reporting() {
   }, [findings.data, liveRecords]);
 
   const files = useMemo(() => {
-    const merged = mergeRecords(page.data?.records ?? [], liveRecords.filter((r) => r.phase === "reporting"));
+    const merged = mergeRecords(page.data ?? [], liveRecords.filter((r) => r.phase === "reporting"));
     const byPath = new Map<string, OutputFile>();
     for (const r of merged) for (const o of r.outputs) byPath.set(o.path, o);
     return [...byPath.values()];

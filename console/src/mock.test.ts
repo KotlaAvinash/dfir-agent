@@ -245,6 +245,7 @@ describe("agents trail, custody, files", () => {
     expect(f.headers?.["Content-Disposition"]).toMatch(/^attachment/);
     expect(handleApi(cases, "GET", `${base}/files?path=..%2F..%2Fsecret`)!.status).toBe(400);
     expect(handleApi(cases, "GET", `${base}/files`)!.status).toBe(400);
+    expect(handleApi(cases, "GET", `${base}/files?path=C%3A%2Fcases%2Fhackathon-01%2Freport.md`)!.status).toBe(400);
   });
 });
 

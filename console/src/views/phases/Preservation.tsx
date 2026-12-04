@@ -25,7 +25,7 @@ function stateOf(e: EvidenceItem, custody: readonly CustodyRecord[]): { text: st
     return { text: "changed since the last run", cls: "warn" };
   }
   if (!e.sha256) return { text: `not hashed (${e.status})`, cls: "q" };
-  return { text: "unchanged · read-only", cls: "ok" };
+  return { text: "hashed · no change recorded", cls: "ok" };
 }
 
 export function Preservation() {

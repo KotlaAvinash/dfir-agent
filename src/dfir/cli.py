@@ -42,6 +42,22 @@ def _say(msg: str) -> None:
     typer.echo(msg, err=True)
 
 
+def _data_fingerprint(con, records: list[StepRecord], brief: str) -> str:
+    """Digest of what the lead would see: step outcomes, loaded rows (counts and id ranges,
+    so a reload under new ids counts as new data) and the brief."""
+    import hashlib
+    import json
+
+    rows = con.execute(
+        "SELECT evidence_id, parser, count(*), min(id), max(id) FROM events "
+        "GROUP BY evidence_id, parser ORDER BY evidence_id, parser").fetchall()
+    dets = con.execute("SELECT count(*), max(id) FROM detections").fetchone()
+    data = {"steps": sorted([r.evidence_id, r.step_id, r.status] for r in records),
+            "events": [list(map(str, r)) for r in rows], "detections": list(map(str, dets)),
+            "brief": brief}
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 @app.command()
 def run(
     evidence: list[Path] = typer.Argument(..., help="Evidence files or directories (read-only)."),
@@ -152,7 +168,10 @@ def run(
             it.sha256, it.md5 = sha256, md5
             changed = True
             custody.record("hash", tool="dfir-hash", tool_version="1", args=[it.path.name],
-                           input_sha256=sha256, outputs=[f"sha256:{sha256}", f"md5:{md5}"])
+                           input_sha256=sha256, outputs=[f"sha256:{sha256}", f"md5:{md5}"],
+                           evidence_id=it.evidence_id, sha256=sha256, md5=md5,
+                           command=["dfir-hash", "sha256+md5", str(it.path),
+                                    *(str(s) for s in it.segments)])
             _say(f"[hash] {it.evidence_id} {it.path.name} sha256={sha256}")
         if changed:
             manifest.save(the_case.manifest_path)
@@ -183,7 +202,15 @@ def run(
             n = con.execute("SELECT count(*) FROM events").fetchone()[0]
             if not n:
                 return AgentResult("skipped", "", 0, "no data loaded")
-            res = run_lead(the_case, manifest, records, con, make_router(config), settings)
+            fp = _data_fingerprint(con, records, the_case.brief())
+            prev = the_case.load_state("lead")
+            if prev.get("status") == "done" and prev.get("fingerprint") == fp:
+                return AgentResult("skipped", prev.get("final_text", ""), 0,
+                                   "lead skipped: no new data since last run")
+            rnd = 1 + (con.execute("SELECT coalesce(max(round), 0) FROM findings").fetchone()[0] or 0)
+            res = run_lead(the_case, manifest, records, con, make_router(config), settings, round=rnd)
+            the_case.save_state("lead", {"status": res.status, "fingerprint": fp, "round": rnd,
+                                         "final_text": res.final_text})
             return res
 
         lead_res: AgentResult = stage("lead", lead, default=None) or AgentResult(

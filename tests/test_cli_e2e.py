@@ -260,3 +260,62 @@ def test_changed_evidence_is_rehashed_and_reparsed(env, monkeypatch):
         assert {r[0] for r in con.execute("SELECT status FROM findings").fetchall()} == {"rejected"}
     finally:
         con.close()
+
+
+def _findings(case_dir):
+    import duckdb
+    con = duckdb.connect(str(case_dir / "case.duckdb"))
+    try:
+        return con.execute("SELECT title, status, round FROM findings ORDER BY id").fetchall()
+    finally:
+        con.close()
+
+
+def test_rerun_without_new_data_skips_lead(env, monkeypatch):
+    # Regression (I2): every rerun ran the lead again and duplicated its findings.
+    tmp_path, ev, brief, cfg = env
+    calls = []
+    _router(monkeypatch, {"fake": lambda c: calls.append(1) or _good_model()})
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    res = _run(cfg, "--case", "t 1", str(ev))
+    assert res.exit_code == 0, res.output
+    assert len(calls) == 1
+    assert "lead skipped: no new data since last run" in res.stderr
+    md = _report(tmp_path)
+    assert md.count("Suspicious test event") == 1 and "Exec summary" in md
+    assert [(t, s) for t, s, _ in _findings(tmp_path / "cases" / "t 1")] == [
+        ("Suspicious test event", "verified")]
+
+
+def test_rerun_with_new_data_runs_next_round(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    seen = []
+
+    def model(c):
+        m = _good_model()
+        seen.append(m)
+        return m
+    _router(monkeypatch, {"fake": model})
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    ev2 = ev.parent / "disk2.dd"
+    ev2.write_bytes(ev.read_bytes())
+    res = _run(cfg, "--case", "t 1", str(ev.parent))
+    assert res.exit_code == 0, res.output
+    assert len(seen) == 2
+    assert [r for _, _, r in _findings(tmp_path / "cases" / "t 1")] == [1, 2]
+    first_msg = seen[1].calls[0]["user_text"]
+    assert "## Existing findings" in first_msg and "Suspicious test event" in first_msg.split(
+        "## Existing findings", 1)[1]
+
+
+def test_rerun_after_failed_lead_runs_lead_again(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+
+    def boom(c):
+        raise ModelError("provider down")
+    _router(monkeypatch, {"fake": boom, "fake2": boom})
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    calls = []
+    _router(monkeypatch, {"fake": lambda c: calls.append(1) or _good_model()})
+    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    assert calls == [1]

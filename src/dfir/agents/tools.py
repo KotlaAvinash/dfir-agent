@@ -119,8 +119,9 @@ def _obj(props: dict, required: list[str]) -> dict:
 
 class ToolBox:
     def __init__(self, con: duckdb.DuckDBPyConnection, settings: Settings, agent_name: str,
-                 query_timeout_s: float = 30.0):
+                 query_timeout_s: float = 30.0, round: int = 1):
         self.con = con
+        self.round = int(round)  # investigation round (one per `dfir run` that runs the lead)
         self.settings = settings
         self.agent_name = agent_name
         self.query_timeout_s = query_timeout_s
@@ -361,6 +362,7 @@ class ToolBox:
             raise _ArgError("invalid arguments: mitre must be a list of strings")
         row = self.con.execute(
             "INSERT INTO findings(agent, title, severity, confidence, mitre, narrative, event_ids, "
-            "status, round) VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', 1) RETURNING id",
-            [self.agent_name, title, severity, confidence, mitre, narrative, event_ids]).fetchone()
+            "status, round) VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?) RETURNING id",
+            [self.agent_name, title, severity, confidence, mitre, narrative, event_ids,
+             self.round]).fetchone()
         return f"recorded finding F{row[0]}"

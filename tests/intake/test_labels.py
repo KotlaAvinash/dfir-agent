@@ -57,3 +57,10 @@ def test_existing_label_never_changes():
     host_changed.label = "E003_before"
     assign_labels(Manifest([host_changed]))
     assert host_changed.label == "E003_before"
+
+
+def test_suffix_keeps_name_within_limit():
+    taken: set[str] = set()
+    make_label(_it("E001", host="a" * 40), taken)
+    lab = make_label(_it("E002", host="a" * 40), taken)
+    assert len(lab.partition("_")[2]) <= 40 and lab.endswith("-2")

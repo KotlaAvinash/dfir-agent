@@ -27,8 +27,9 @@ def test_probe_exception_returns_error(tmp_path):
     assert r.host is None and "RuntimeError: cannot open" in r.error
 
 
-def test_probe_real_opener_on_junk_image_returns_error(tmp_path):
+def test_probe_real_opener_on_junk_image_never_raises(tmp_path):
     p = tmp_path / "d.dd"
     p.write_bytes(b"\x00" * 1024)
     r = probe_disk(EvidenceItem("E001", p, kind="raw_disk"), 120)
-    assert r.host is None  # never raises, whatever dissect makes of it
+    # dissect opens junk as os='default' without error: no host, and either way no exception
+    assert r.host is None and (r.error or r.os == "default")

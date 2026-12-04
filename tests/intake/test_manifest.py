@@ -166,3 +166,17 @@ def test_old_manifest_without_mtime_loads(tmp_path):
     (tmp_path / "m.json").write_text(__import__("json").dumps(old), encoding="utf-8")
     m = Manifest.load(tmp_path / "m.json")
     assert build_manifest([f], existing=m).items[0].sha256 == "a" * 64  # size same, mtime unknown
+
+
+def test_reintake_keeps_label_host_and_probed(tmp_path):
+    f = tmp_path / "d.dd"
+    f.write_bytes(b"\x00" * 510 + b"\x55\xaa" + b"\x00" * 512)
+    m = build_manifest([f])
+    it = m.items[0]
+    it.label, it.host, it.os, it.filesystems, it.probed = "E001_WS01", "WS01", "windows", ["Ntfs"], True
+    m2 = build_manifest([f], existing=m)
+    i2 = m2.items[0]
+    assert (i2.label, i2.host, i2.os, i2.filesystems, i2.probed) == ("E001_WS01", "WS01", "windows", ["Ntfs"], True)
+    f.write_bytes(b"\x00" * 510 + b"\x55\xaa" + b"\x00" * 2048)  # evidence changed
+    i3 = build_manifest([f], existing=m2).items[0]
+    assert i3.label == "E001_WS01" and i3.host is None and i3.probed is False

@@ -492,3 +492,38 @@ def test_register_and_labels_after_run(env, monkeypatch):
     acts = read_activity(target)
     assert any(r.get("action") == "probe" and r["details"]["host"] == "WS01" for r in acts)
     assert any(r.get("action") == "evidence_register" for r in acts)
+
+
+def test_rerun_does_not_reprobe_and_keeps_labels(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    calls = []
+
+    def fake_probe(item, timeout_s):
+        calls.append(item.evidence_id)
+        return ProbeResult(None, "windows", [], None)  # success, no hostname
+
+    monkeypatch.setattr(cli, "probe_disk", fake_probe)
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    target = tmp_path / "rr case"
+    assert _run(cfg, "--case-dir", str(target), str(ev)).exit_code == 0
+    man1 = json.loads((target / "_system" / "manifest.json").read_text(encoding="utf-8"))
+    assert calls == ["E001"] and man1["items"][0]["label"] == "E001_disk"
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", str(target), str(ev)).exit_code == 0
+    man2 = json.loads((target / "_system" / "manifest.json").read_text(encoding="utf-8"))
+    assert calls == ["E001"] and man2["items"][0]["label"] == "E001_disk"
+
+
+def test_register_failure_is_a_limitation(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+
+    def boom(case, manifest):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(cli, "write_register", boom)
+    target = tmp_path / "lim case"
+    res = _run(cfg, "--case-dir", str(target), str(ev))
+    assert res.exit_code == 0, res.output
+    report = next((target / "07_reports" / "final").glob("report.md")).read_text(encoding="utf-8")
+    assert "evidence register not written: PermissionError" in report

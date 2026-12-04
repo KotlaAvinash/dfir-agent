@@ -27,7 +27,8 @@ def make_label(item: EvidenceItem, taken: set[str]) -> str:
     cand, n = name, 1
     while cand.lower() in names:
         n += 1
-        cand = f"{name}-{n}"
+        suffix = f"-{n}"
+        cand = name[:MAX_NAME - len(suffix)].rstrip("-._") + suffix
     label = f"{prefix}{digits}_{cand}"
     taken.add(label.lower())
     return label

@@ -97,3 +97,14 @@ def test_non_cloudtrail_json_is_text(tmp_path):
 
 def test_directory_or_missing_is_unknown(tmp_path):
     assert identify(tmp_path / "nope").kind == "unknown"
+
+
+def test_deeply_nested_json_does_not_raise(tmp_path):
+    # Regression (C2): json.loads raised RecursionError on hostile nesting.
+    p = tmp_path / "evil.json"
+    p.write_bytes(b"[" * (1 << 20))
+    idn = identify(p)
+    assert idn.kind in ("text_log", "unknown")
+    p2 = tmp_path / "evil2.json"
+    p2.write_bytes(b'{"Records":[{' + b'"a":' * 200000 + b"1")
+    assert identify(p2).kind in ("text_log", "unknown", "cloudtrail_json")

@@ -45,6 +45,8 @@ def _is_cloudtrail(data: bytes) -> bool:
     except ValueError:
         # Possibly truncated by the sniff limit: fall back to a prefix check.
         return bool(_CT_HEAD.match(data)) and b'"eventSource"' in data
+    except Exception:  # noqa: BLE001  hostile input (RecursionError on deep nesting, MemoryError)
+        return False
     if not isinstance(doc, dict):
         return False
     recs = doc.get("Records")
@@ -76,6 +78,8 @@ def identify(path: Path) -> Identification:
         return _identify(path)
     except OSError as e:
         return Identification("unknown", False, [f"unreadable: {e}"])
+    except Exception as e:  # noqa: BLE001  one hostile file must never break intake
+        return Identification("unknown", False, [f"identification failed: {type(e).__name__}: {e}"])
 
 
 def _identify(path: Path) -> Identification:

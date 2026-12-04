@@ -8,7 +8,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from dfir.intake.identify import identify
+from dfir.intake.identify import Identification, identify
 
 DISK_KINDS = {"ewf", "raw_disk", "vmdk", "vhd", "vhdx"}
 _SEG_EXT = re.compile(r"^\.(e|ex)([0-9a-z]{2})$", re.IGNORECASE)
@@ -102,9 +102,24 @@ def _same_set(item: Path, seg: Path) -> bool:
     return bool(m1 and m2 and m1.group(1).lower() == m2.group(1).lower())
 
 
+def _safe_identify(p: Path) -> Identification:
+    try:
+        return identify(p)
+    except Exception as e:  # noqa: BLE001  (incl. MemoryError / RecursionError)
+        return Identification("unknown", False, [f"identification failed: {type(e).__name__}: {e}"])
+
+
+def _size(p: Path, notes: list[str]) -> int:
+    try:
+        return p.stat().st_size
+    except OSError as e:
+        notes.append(f"stat failed: {e}")
+        return 0
+
+
 def build_manifest(inputs: list[Path], existing: Manifest | None = None) -> Manifest:
     files = _walk(inputs)
-    ident = {p: identify(p) for p in files}
+    ident = {p: _safe_identify(p) for p in files}
     segs = [p for p in files if ident[p].kind == "ewf_segment"]
     claimed: set[Path] = set()
 
@@ -143,7 +158,7 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None) -> Mani
             segments=segments,
             kind=idn.kind,
             encrypted=idn.encrypted,
-            size=p.stat().st_size + sum(s.stat().st_size for s in segments),
+            size=_size(p, notes) + sum(_size(s, notes) for s in segments),
             sha256=prev.sha256 if prev else None,
             md5=prev.md5 if prev else None,
             playbook=playbook,
@@ -151,6 +166,14 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None) -> Mani
             notes=notes,
         )
         return item
+
+    def make_safe(p: Path, segments: list[Path]) -> EvidenceItem:
+        try:
+            return make(p, segments)
+        except Exception as e:  # noqa: BLE001  never lose the whole intake to one file
+            ident[p] = Identification("unknown", False,
+                                      [f"intake failed: {type(e).__name__}: {e}"])
+            return make(p, [])
 
     for p in files:
         kind = ident[p].kind
@@ -160,11 +183,11 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None) -> Mani
         if kind == "ewf":
             mine = sorted((s for s in segs if _same_set(p, s)), key=_seg_key)
             claimed.update(mine)
-        items.append(make(p, mine))
+        items.append(make_safe(p, mine))
 
     for s in segs:
         if s not in claimed:
-            items.append(make(s, []))
+            items.append(make_safe(s, []))
 
     discovered = {i.path for i in items}
     if existing:

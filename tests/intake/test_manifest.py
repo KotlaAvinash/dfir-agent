@@ -93,3 +93,33 @@ def test_new_item_gets_next_id(tmp_path):
     (tmp_path / "b.txt").write_text("two\n")
     m2 = build_manifest([tmp_path], existing=m)
     assert [i.evidence_id for i in m2.items] == ["E001", "E002"]
+
+
+def test_hostile_json_does_not_wipe_intake(tmp_path):
+    # Regression (C2): one deeply nested JSON file made build_manifest raise -> empty manifest.
+    d = tmp_path / "ev"
+    d.mkdir()
+    (d / "evil.json").write_bytes(b"[" * (1 << 20))
+    (d / "notes.txt").write_text("hello\n", encoding="utf-8")
+    m = build_manifest([d])
+    assert sorted(i.path.name for i in m.items) == ["evil.json", "notes.txt"]
+
+
+def test_identify_crash_becomes_unknown_item(tmp_path, monkeypatch):
+    from dfir.intake import manifest as mf
+    d = tmp_path / "ev"
+    d.mkdir()
+    (d / "a.bin").write_bytes(b"x")
+    (d / "b.txt").write_text("hello\n", encoding="utf-8")
+    real = mf.identify
+
+    def flaky(p):
+        if p.name == "a.bin":
+            raise MemoryError("boom")
+        return real(p)
+    monkeypatch.setattr(mf, "identify", flaky)
+    m = build_manifest([d])
+    a = next(i for i in m.items if i.path.name == "a.bin")
+    assert a.kind == "unknown" and a.status == "unsupported"
+    assert any("identification failed" in n and "MemoryError" in n for n in a.notes)
+    assert next(i for i in m.items if i.path.name == "b.txt").kind == "text_log"

@@ -1,6 +1,5 @@
 # DFIR Agent — Milestone 1 (Thin Slice) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** `dfir run --case X --brief brief.md image.E01` takes a Windows disk image end to end, with no human input: intake → Dissect + Hayabusa → DuckDB → lead agent → deterministic verifier → markdown report.
 
@@ -8,7 +7,7 @@
 
 **Tech Stack:** Python 3.12, dissect (dissect.target), DuckDB, Hayabusa (GitHub release binary), anthropic SDK, openai SDK (for OpenAI-compatible providers), typer, PyYAML, pytest. Windows-native; PowerShell install script.
 
-**Spec:** `docs/superpowers/specs/2026-12-04-dfir-agent-design.md`. This plan covers spec §6 milestone 1 only. Milestones 2–6 get their own plans.
+**Spec:** `docs/design/2026-12-04-dfir-agent-design.md`. This plan covers spec §6 milestone 1 only. Milestones 2–6 get their own plans.
 
 ## Global Constraints
 

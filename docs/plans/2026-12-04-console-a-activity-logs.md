@@ -1,6 +1,5 @@
 # Console Plan A — Activity Log and Per-Phase Logs Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Every action a `dfir run` performs is recorded with timestamps, actor, tool/version, command, inputs and every output (path, folder, file, format, size, SHA-256, rows). The record goes to one master `activity.jsonl` and to five per-phase log folders, with CSV/Markdown/zip exports at run end.
 
@@ -8,7 +7,7 @@
 
 **Tech Stack:** Python 3.12 stdlib (json, csv, zipfile, hashlib, threading), the existing `dfir` package, pytest.
 
-**Spec:** `docs/superpowers/specs/2026-12-04-analyst-console-design.md` (§5.1 activity log, §5.1a per-phase logs, §5.4 changes to existing code, §6a testing). This is plan A of three. Plan B covers the orchestrator, run lock, case data service and console server; plan C covers the front end and desktop window. Both come later.
+**Spec:** `docs/design/2026-12-04-analyst-console-design.md` (§5.1 activity log, §5.1a per-phase logs, §5.4 changes to existing code, §6a testing). This is plan A of three. Plan B covers the orchestrator, run lock, case data service and console server; plan C covers the front end and desktop window. Both come later.
 
 ## Global Constraints
 

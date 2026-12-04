@@ -194,7 +194,7 @@ cases/<case>/logs/
 - **Stack.** React + TypeScript, built with Vite.
   - The built bundle ships as package data (`src/dfir/console/static/`), so the VM runtime needs no Node.js. Node is needed only to rebuild the UI.
   - All untrusted text is rendered as text (React escaping). `dangerouslySetInnerHTML` is forbidden, and a lint rule enforces this.
-- **Visual design** follows the approved prototype (`.superpowers/brainstorm/…/console-v1.html`): dark forensic theme, the colour tokens from the prototype, and severity and status pills.
+- **Visual design** follows the approved prototype (`docs/design/console-prototype.html`): dark forensic theme, the colour tokens from the prototype, and severity and status pills.
 - **Layout**
   - **Header:** case name, run status, elapsed time, and counters (agents active, tools running, events, findings), plus a case switcher.
   - **Phase bar:** five phase cards with progress, an info line, and a pulsing dot when active. Clicking a card opens that phase in its own tab, or focuses it if already open.

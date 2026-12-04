@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DFIR Console</title>
+<style>
+:root{
+  --bg:#0b0f14;--panel:#111821;--panel2:#16202b;--line:#223041;--text:#d7e1ea;--muted:#7f93a6;
+  --accent:#3aa0ff;--ok:#2ecc8a;--warn:#f2b43c;--bad:#ff5d6c;--crit:#ff2e63;--purple:#a879ff;
+  --mono:ui-monospace,SFMono-Regular,Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 "Segoe UI",system-ui,sans-serif}
+header{display:flex;align-items:center;gap:18px;padding:10px 18px;background:#0e141b;border-bottom:1px solid var(--line)}
+.logo{font-weight:700;letter-spacing:.5px}.logo span{color:var(--accent)}
+.case{color:var(--muted)}.case b{color:var(--text)}
+.pill{padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600}
+.pill.run{background:#0f2c47;color:var(--accent)}.pill.ok{background:#0f3326;color:var(--ok)}
+.pill.warn{background:#3a2c0d;color:var(--warn)}.pill.bad{background:#3d1219;color:var(--bad)}
+.pill.q{background:#1c2733;color:var(--muted)}
+.stats{margin-left:auto;display:flex;gap:16px}
+.stat{text-align:right}.stat .v{font-size:16px;font-weight:700}.stat .k{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px}
+/* phase bar */
+.phases{display:flex;gap:10px;padding:14px 18px;background:#0d131a;border-bottom:1px solid var(--line)}
+.phase{flex:1;cursor:pointer;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;position:relative;transition:.15s}
+.phase:hover{border-color:var(--accent);transform:translateY(-1px)}
+.phase .n{font-size:10px;color:var(--muted);letter-spacing:.8px;text-transform:uppercase}
+.phase .t{font-weight:650;font-size:14px;margin:2px 0 6px}
+.phase .s{display:flex;justify-content:space-between;font-size:11px;color:var(--muted)}
+.bar{height:5px;background:#1c2733;border-radius:4px;overflow:hidden;margin-top:6px}
+.bar i{display:block;height:100%;background:var(--accent);transition:width .6s}
+.phase.done .bar i{background:var(--ok)}.phase.idle{opacity:.6}
+.phase.active{box-shadow:0 0 0 1px var(--accent) inset}
+.phase.active::after{content:"";position:absolute;top:10px;right:10px;width:8px;height:8px;border-radius:50%;background:var(--accent);animation:pulse 1.4s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(58,160,255,.6)}100%{box-shadow:0 0 0 8px rgba(58,160,255,0)}}
+/* workspace nav + tabs */
+.nav{display:flex;gap:4px;padding:8px 18px 0;background:#0d131a}
+.nav button{background:none;border:0;color:var(--muted);padding:6px 10px;cursor:pointer;font:inherit;border-radius:6px}
+.nav button:hover{color:var(--text);background:var(--panel)}
+.tabs{display:flex;gap:2px;padding:6px 18px 0;background:#0d131a;border-bottom:1px solid var(--line);overflow-x:auto}
+.tab{display:flex;align-items:center;gap:8px;padding:7px 12px;border:1px solid var(--line);border-bottom:0;border-radius:8px 8px 0 0;background:#0f161e;color:var(--muted);cursor:pointer;white-space:nowrap}
+.tab.on{background:var(--panel);color:var(--text);border-color:#2c3e52}
+.tab .x{opacity:.5;padding:0 2px}.tab .x:hover{opacity:1;color:var(--bad)}
+main{padding:16px 18px;height:calc(100vh - 222px);overflow:auto;background:var(--panel)}
+h2{margin:0 0 4px;font-size:18px}.sub{color:var(--muted);margin:0 0 14px}
+.grid{display:grid;gap:12px}.g2{grid-template-columns:1fr 1fr}.g3{grid-template-columns:repeat(3,1fr)}.g4{grid-template-columns:repeat(4,1fr)}
+.card{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px}
+.card h3{margin:0 0 8px;font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.7px;font-weight:600}
+.big{font-size:26px;font-weight:700}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.5px;padding:6px 8px;border-bottom:1px solid var(--line)}
+td{padding:7px 8px;border-bottom:1px solid #1b2733}
+tr.click{cursor:pointer}tr.click:hover td{background:#182330}
+.mono{font-family:var(--mono);font-size:12px}
+.feed{font-family:var(--mono);font-size:12px;max-height:290px;overflow:auto}
+.feed div{padding:4px 0;border-bottom:1px dashed #1e2a37}
+.feed .ts{color:var(--muted);margin-right:8px}
+.who{font-weight:700}.lead{color:var(--purple)}.win{color:var(--accent)}.mem{color:var(--warn)}.cor{color:var(--ok)}.ver{color:#ff9f6e}
+.agent{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px;cursor:pointer}
+.agent:hover{border-color:var(--accent)}
+.agent .hd{display:flex;justify-content:space-between;align-items:center}
+.agent .now{font-family:var(--mono);font-size:12px;background:#0d141c;border-radius:6px;padding:6px 8px;margin:8px 0;min-height:34px}
+.slots{display:flex;gap:6px}.slot{flex:1;height:34px;border-radius:6px;background:#1c2733;display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--muted)}
+.slot.busy{background:#0f2c47;color:var(--accent);border:1px solid #1d4f7d}
+.sev{font-weight:700;font-size:11px;padding:1px 7px;border-radius:4px}
+.sev.critical{background:#4a0f22;color:var(--crit)}.sev.high{background:#3d1219;color:var(--bad)}.sev.medium{background:#3a2c0d;color:var(--warn)}.sev.low{background:#132b3d;color:var(--accent)}
+.chip{display:inline-block;background:#1c2733;border:1px solid var(--line);border-radius:6px;padding:2px 7px;margin:2px;font-size:11px;font-family:var(--mono)}
+.drawer{position:fixed;top:0;right:-520px;width:500px;height:100vh;background:#0f161e;border-left:1px solid var(--line);padding:18px;transition:.25s;overflow:auto;z-index:5}
+.drawer.on{right:0}.drawer pre{background:#0a0f14;padding:10px;border-radius:8px;white-space:pre-wrap;font-size:11.5px}
+.close{float:right;cursor:pointer;color:var(--muted)}
+.hint{color:var(--muted);font-size:11px}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">DFIR<span>·</span>Agent</div>
+  <div class="case">Case <b>hackathon-01</b> &nbsp;<span class="pill run">● RUNNING</span> &nbsp;<span id="clock">00:14:32</span></div>
+  <div class="stats">
+    <div class="stat"><div class="v" id="sAgents">3</div><div class="k">agents active</div></div>
+    <div class="stat"><div class="v" id="sTools">4</div><div class="k">tools running</div></div>
+    <div class="stat"><div class="v" id="sEvents">1.42M</div><div class="k">events</div></div>
+    <div class="stat"><div class="v" id="sFind">5</div><div class="k">findings</div></div>
+  </div>
+</header>
+
+<div class="phases" id="phases"></div>
+<div class="nav">
+  <button onclick="openTab('evidence')">🗂 Evidence</button>
+  <button onclick="openTab('timeline')">🕒 Timeline</button>
+  <button onclick="openTab('findings')">🚩 Findings</button>
+  <button onclick="openTab('agents')">🤖 Agents</button>
+  <button onclick="openTab('custody')">🔏 Custody</button>
+  <span class="hint" style="margin-left:auto;align-self:center">Click any phase card above to open it in its own tab</span>
+</div>
+<div class="tabs" id="tabs"></div>
+<main id="view"></main>
+<div class="drawer" id="drawer"><span class="close" onclick="drawer.classList.remove('on')">✕ close</span><div id="dbody"></div></div>
+
+<script>
+const P=[
+ {id:'p1',n:'Phase 1',t:'Identification',pct:100,st:'done',info:'3 items · 3 routed'},
+ {id:'p2',n:'Phase 2',t:'Preservation',pct:100,st:'done',info:'3/3 hashed · custody ok'},
+ {id:'p3',n:'Phase 3',t:'Examination',pct:62,st:'active',info:'7/12 steps · 4 tools'},
+ {id:'p4',n:'Phase 4',t:'Analysis',pct:35,st:'active',info:'round 1 · 3 agents'},
+ {id:'p5',n:'Phase 5',t:'Reporting',pct:0,st:'idle',info:'waiting'}];
+const TITLES={overview:'📡 Live overview',p1:'① Identification',p2:'② Preservation',p3:'③ Examination',p4:'④ Analysis',p5:'⑤ Reporting',evidence:'🗂 Evidence',timeline:'🕒 Timeline',findings:'🚩 Findings',agents:'🤖 Agents',custody:'🔏 Custody'};
+let open=['overview'],cur='overview';
+const tools=[
+ {tool:'Hayabusa',ev:'E001',st:'done',rows:1204,t:'0:41',cmd:'hayabusa.exe dfir-timeline -d …\\evtx -o …\\hayabusa.csv -p verbose -U -w -C -q'},
+ {tool:'Dissect · prefetch',ev:'E001',st:'done',rows:388,t:'0:12',cmd:'dissect.target Target.open disk.E01 plugins=prefetch'},
+ {tool:'MFTECmd ($MFT)',ev:'E001',st:'run',rows:812000,t:'3:10',cmd:'MFTECmd.exe -f …\\$MFT --csv …\\mft'},
+ {tool:'RECmd (batch)',ev:'E001',st:'run',rows:22400,t:'1:02',cmd:'RECmd.exe -d …\\hives --bn Kroll_Batch.reb --csv …'},
+ {tool:'Volatility · pslist',ev:'E002',st:'run',rows:0,t:'1:55',cmd:'vol.exe -f mem.raw windows.pslist'},
+ {tool:'Volatility · netscan',ev:'E002',st:'run',rows:0,t:'1:21',cmd:'vol.exe -f mem.raw windows.netscan'},
+ {tool:'EvtxECmd',ev:'E003',st:'fail',rows:0,t:'timeout',cmd:'EvtxECmd.exe -d …\\logs --csv …'},
+ {tool:'Plaso',ev:'E001',st:'q',rows:0,t:'—',cmd:'log2timeline.py …'}];
+const agents=[
+ {k:'lead',ic:'👑',n:'Lead',m:'Opus 5.5',st:'run',now:'planning round 2 · 2 hypotheses open',s:14},
+ {k:'win',ic:'🪟',n:'Windows specialist',m:'Opus 5.5',st:'run',now:'sql: 4624 logons by alice 10:00–10:30',s:22},
+ {k:'mem',ic:'🧠',n:'Memory specialist',m:'DeepSeek',st:'run',now:'timeline around 10:05 ±15m',s:9},
+ {k:'cor',ic:'🔗',n:'Correlation',m:'Opus 5.5',st:'q',now:'waiting for round 1 to finish',s:0},
+ {k:'ver',ic:'✅',n:'Verifier',m:'Kimi',st:'q',now:'idle · 5 drafts queued',s:0}];
+const findings=[
+ {id:'F5',sev:'high',t:'Persistence via HKCU Run key "Updater"',ag:'Windows',ev:3,m:'T1547.001'},
+ {id:'F4',sev:'high',t:'Credential dumping: lsass access by procdump64.exe',ag:'Memory',ev:4,m:'T1003.001'},
+ {id:'F3',sev:'medium',t:'RDP logon from WS02 (10.0.0.12) as alice',ag:'Windows',ev:2,m:'T1021.001'},
+ {id:'F2',sev:'medium',t:'Security log cleared (1102)',ag:'Windows',ev:1,m:'T1070.001'},
+ {id:'F1',sev:'low',t:'Recon: net group "domain admins" /domain',ag:'Lead',ev:2,m:'T1069.002'}];
+let feed=[
+ ['10:14:31','win','Windows','recorded F5 (high) persistence via Run key · cites 3 events'],
+ ['10:14:12','lead','Lead','opened H2 "lateral movement from WS02"'],
+ ['10:13:58','mem','Memory','malfind: RWX region in pid 4412 (rundll32.exe)'],
+ ['10:13:40','win','Windows','sql → 41 rows (logon type 10, alice)'],
+ ['10:13:02','lead','Lead','dispatched Windows + Memory specialists for round 1']];
+
+function pillFor(s){return {done:'<span class="pill ok">done</span>',run:'<span class="pill run">running</span>',fail:'<span class="pill bad">failed</span>',q:'<span class="pill q">queued</span>',active:'<span class="pill run">active</span>',idle:'<span class="pill q">waiting</span>'}[s]}
+function renderPhases(){phases.innerHTML=P.map(p=>`<div class="phase ${p.st}" id="ph-${p.id}" onclick="openTab('${p.id}')"><div class="n">${p.n}</div><div class="t">${p.t}</div><div class="s"><span class="pi">${p.info}</span><span class="pp">${p.pct}%</span></div><div class="bar"><i style="width:${p.pct}%"></i></div></div>`).join('')}
+function updatePhases(){P.forEach(p=>{const el=document.getElementById('ph-'+p.id);el.className='phase '+p.st;el.querySelector('.pi').textContent=p.info;el.querySelector('.pp').textContent=p.pct+'%';el.querySelector('.bar i').style.width=p.pct+'%'})}
+function renderTabs(){tabs.innerHTML=open.map(id=>`<div class="tab ${id==cur?'on':''}" onclick="go('${id}')">${TITLES[id]}${id=='overview'?'':`<span class="x" onclick="event.stopPropagation();closeTab('${id}')">✕</span>`}</div>`).join('')}
+function openTab(id){if(!open.includes(id))open.push(id);go(id)}
+function closeTab(id){open=open.filter(x=>x!=id);if(cur==id)cur=open[open.length-1];renderTabs();render()}
+function go(id){cur=id;renderTabs();render()}
+function feedHTML(n=50){return `<div class="feed">${feed.slice(0,n).map(f=>`<div><span class="ts">${f[0]}</span><span class="who ${f[1]}">${f[2]}</span> → ${f[3]}</div>`).join('')}</div>`}
+function findTable(){return `<table><tr><th>ID</th><th>Severity</th><th>Finding</th><th>Agent</th><th>Evidence</th><th>MITRE</th><th>Status</th></tr>${findings.map(f=>`<tr class="click" onclick="showFinding('${f.id}')"><td class="mono">${f.id}</td><td><span class="sev ${f.sev}">${f.sev}</span></td><td>${f.t}</td><td>${f.ag}</td><td>${f.ev} events</td><td><span class="chip">${f.m}</span></td><td>${f.id=='F5'?'<span class="pill q">draft</span>':'<span class="pill ok">verified</span>'}</td></tr>`).join('')}</table>`}
+function agentCards(){return agents.map(a=>`<div class="agent" onclick="showAgent('${a.k}')"><div class="hd"><b>${a.ic} ${a.n}</b>${pillFor(a.st)}</div><div class="hint">${a.m}</div><div class="now">${a.st=='run'?'▶ ':''}${a.now}</div><div class="s" style="display:flex;justify-content:space-between" class="hint"><span class="hint">steps</span><span class="hint">${a.s}/60</span></div><div class="bar"><i style="width:${a.s/60*100}%"></i></div></div>`).join('')}
+
+const V={
+overview:()=>`<h2>Live overview</h2><p class="sub">Everything happening right now across all phases.</p>
+ <div class="grid g4"><div class="card"><h3>Current phase</h3><div class="big">③ + ④</div><div class="hint">Examination still running, Analysis started on fast results</div></div>
+ <div class="card"><h3>Workers</h3><div class="slots">${[1,1,1,1,0,0,0,0].map(b=>`<div class="slot ${b?'busy':''}">${b?'busy':'free'}</div>`).join('')}</div></div>
+ <div class="card"><h3>Agents</h3><div class="big">3 <span class="hint">active of 5</span></div></div>
+ <div class="card"><h3>Findings</h3><div><span class="sev high">2 high</span> <span class="sev medium">2 med</span> <span class="sev low">1 low</span></div></div></div>
+ <div class="grid g2" style="margin-top:12px"><div class="card"><h3>Live agent feed</h3>${feedHTML()}</div><div class="card"><h3>Latest findings</h3>${findTable()}</div></div>`,
+p1:()=>`<h2>① Identification</h2><p class="sub">What evidence was received, what it is, and where it was routed.</p>
+ <table><tr><th>ID</th><th>File</th><th>Type</th><th>OS / FS</th><th>Size</th><th>Playbook</th><th>Status</th></tr>
+ <tr><td class="mono">E001</td><td>WS01-disk.E01 (+3 segments)</td><td>EWF disk image</td><td>Windows 10 · NTFS</td><td>48.2 GB</td><td>windows_disk</td><td>${pillFor('done')}</td></tr>
+ <tr><td class="mono">E002</td><td>WS01-mem.raw</td><td>Memory dump</td><td>Windows 10 x64</td><td>16.0 GB</td><td>memory</td><td>${pillFor('done')}</td></tr>
+ <tr><td class="mono">E003</td><td>dc01-logs.zip</td><td>Triage archive (EVTX)</td><td>—</td><td>410 MB</td><td>evtx_files</td><td>${pillFor('done')}</td></tr>
+ <tr><td class="mono">E004</td><td>backup.vhdx</td><td>VHDX</td><td>BitLocker</td><td>120 GB</td><td>—</td><td><span class="pill warn">encrypted · key needed</span></td></tr></table>`,
+p2:()=>`<h2>② Preservation</h2><p class="sub">Integrity of every item and the chain-of-custody log.</p>
+ <div class="grid g3">${[['E001','48.2 GB',100,'9f2c…a1e0'],['E002','16.0 GB',100,'41bd…77c2'],['E003','410 MB',100,'c03e…5d19']].map(e=>`<div class="card"><h3>${e[0]} · ${e[1]}</h3><div class="bar"><i style="width:${e[2]}%;background:var(--ok)"></i></div><div class="mono" style="margin-top:8px">SHA-256 ${e[3]}</div><div class="hint">read-only verified · unchanged since intake</div></div>`).join('')}</div>
+ <div class="card" style="margin-top:12px"><h3>Chain of custody (live)</h3><div class="feed">
+ <div><span class="ts">10:00:02</span>case_opened · brief.md copied</div><div><span class="ts">10:00:03</span>intake · 4 items · 1 encrypted</div><div><span class="ts">10:02:41</span>hash E003 sha256=c03e…5d19</div><div><span class="ts">10:06:10</span>hash E002 sha256=41bd…77c2</div><div><span class="ts">10:11:55</span>hash E001 sha256=9f2c…a1e0</div><div><span class="ts">10:12:30</span>parse E001 hayabusa 4.5.1 · 1204 rows · cmd recorded</div></div></div>`,
+p3:()=>`<h2>③ Examination</h2><p class="sub">Every tool run across all evidence. Click a row for the exact command, version and log.</p>
+ <div class="grid g4"><div class="card"><h3>Steps</h3><div class="big">7 / 12</div></div><div class="card"><h3>Running</h3><div class="big" style="color:var(--accent)">4</div></div><div class="card"><h3>Failed</h3><div class="big" style="color:var(--bad)">1</div></div><div class="card"><h3>Rows loaded</h3><div class="big">1.42M</div></div></div>
+ <div class="card" style="margin-top:12px"><h3>Worker slots</h3><div class="slots">${tools.filter(t=>t.st=='run').map(t=>`<div class="slot busy">${t.tool}</div>`).join('')}${'<div class="slot">free</div>'.repeat(4)}</div></div>
+ <div class="card" style="margin-top:12px"><table><tr><th>Tool</th><th>Evidence</th><th>Status</th><th style="text-align:right">Rows</th><th style="text-align:right">Elapsed</th></tr>
+ ${tools.map((t,i)=>`<tr class="click" onclick="showTool(${i})"><td><b>${t.tool}</b></td><td class="mono">${t.ev}</td><td>${pillFor(t.st)}</td><td align="right" class="mono">${t.rows?t.rows.toLocaleString():'—'}</td><td align="right" class="mono">${t.t}</td></tr>`).join('')}</table></div>`,
+p4:()=>`<h2>④ Analysis</h2><p class="sub">Every agent, what it is doing right now, and what it has found. Click an agent for its full reasoning trail.</p>
+ <div class="grid g3">${agentCards()}</div>
+ <div class="grid g2" style="margin-top:12px"><div class="card"><h3>Hypotheses</h3>
+ <table><tr><th>ID</th><th>Hypothesis</th><th>Status</th></tr><tr><td class="mono">H1</td><td>Initial access via phishing attachment</td><td><span class="pill warn">open</span></td></tr><tr><td class="mono">H2</td><td>Lateral movement from WS02 over RDP</td><td><span class="pill ok">supported</span></td></tr><tr><td class="mono">H3</td><td>Data exfiltration to cloud storage</td><td><span class="pill q">not yet tested</span></td></tr></table></div>
+ <div class="card"><h3>Live feed</h3>${feedHTML()}</div></div>`,
+p5:()=>`<h2>⑤ Reporting</h2><p class="sub">Starts when analysis converges. Preview of what it will produce.</p>
+ <div class="grid g4"><div class="card"><h3>Verified</h3><div class="big" style="color:var(--ok)">4</div></div><div class="card"><h3>Rejected</h3><div class="big" style="color:var(--bad)">0</div></div><div class="card"><h3>Drafts</h3><div class="big">1</div></div><div class="card"><h3>IOCs</h3><div class="big">9</div></div></div>
+ <div class="card" style="margin-top:12px"><h3>MITRE ATT&amp;CK coverage</h3>${['T1566.001 Phishing','T1059.001 PowerShell','T1547.001 Run keys','T1003.001 LSASS','T1021.001 RDP','T1070.001 Clear logs','T1069.002 Domain groups'].map(m=>`<span class="chip">${m}</span>`).join('')}</div>
+ <div class="card" style="margin-top:12px"><h3>Outputs</h3><span class="chip">report.md</span><span class="chip">report.html</span><span class="chip">findings.json</span><span class="chip">timeline.csv</span><span class="chip">iocs.csv</span><span class="chip">custody.log</span></div>`,
+evidence:()=>V.p1(),
+timeline:()=>`<h2>Timeline</h2><p class="sub">All events from every source, merged and sorted (UTC). Cited events are marked.</p><table><tr><th>Time (UTC)</th><th>Host</th><th>Source</th><th>Event</th><th>User</th><th>Cited</th></tr>
+ ${[['10:01:44','WS01','EVTX 4624','Logon type 10 from 10.0.0.12','alice','F3'],['10:03:12','WS01','Prefetch','PROCDUMP64.EXE executed','alice','F4'],['10:03:15','WS01','Memory','lsass handle opened by procdump64 (pid 5120)','alice','F4'],['10:05:02','WS01','Registry','HKCU\\…\\Run "Updater" = C:\\Users\\Public\\upd.exe','alice','F5'],['10:07:40','WS01','EVTX 1102','Security log cleared','alice','F2']].map(r=>`<tr class="click" onclick="openTab('findings')"><td class="mono">${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td><td>${r[3]}</td><td>${r[4]}</td><td><span class="chip">${r[5]}</span></td></tr>`).join('')}</table>`,
+findings:()=>`<h2>Findings</h2><p class="sub">Click a finding to see the exact evidence rows it cites.</p>${findTable()}`,
+agents:()=>`<h2>Agents</h2><p class="sub">All agents across all rounds.</p><div class="grid g3">${agentCards()}</div>`,
+custody:()=>V.p2()};
+
+function render(){view.innerHTML=V[cur]()}
+function showTool(i){const t=tools[i];dbody.innerHTML=`<h2>${t.tool}</h2><p class="sub">${t.ev} · ${t.st}</p><h3 class="hint">Command line</h3><pre>${t.cmd}</pre><h3 class="hint">Log tail</h3><pre>${t.st=='fail'?'[ERROR] step exceeded 7200s timeout\nkilled process tree':'processing… '+(t.rows||0).toLocaleString()+' records'}</pre>`;drawer.classList.add('on')}
+function showAgent(k){const a=agents.find(x=>x.k==k);dbody.innerHTML=`<h2>${a.ic} ${a.n}</h2><p class="sub">${a.m} · steps ${a.s}/60</p><h3 class="hint">Reasoning trail</h3><pre>step 12  thought: logons of type 10 cluster around 10:01
+step 13  tool sql: SELECT ts_utc, src_ip, "user" FROM events WHERE event_type='Security:4624' …
+         → 41 rows
+step 14  thought: all from 10.0.0.12 (WS02) → supports H2
+step 15  tool record_finding: "RDP logon from WS02 as alice" cites [1188, 1190]</pre>`;drawer.classList.add('on')}
+function showFinding(id){const f=findings.find(x=>x.id==id);dbody.innerHTML=`<h2>${f.id} · ${f.t}</h2><p><span class="sev ${f.sev}">${f.sev}</span> <span class="chip">${f.m}</span> · by ${f.ag} agent</p><h3 class="hint">Cited evidence</h3><table><tr><th>Event</th><th>Time</th><th>raw_ref</th></tr><tr><td class="mono">#1188</td><td class="mono">10:01:44</td><td class="mono">E001:Security:4624#88213</td></tr><tr><td class="mono">#1190</td><td class="mono">10:01:46</td><td class="mono">E001:Security:4624#88215</td></tr></table>`;drawer.classList.add('on')}
+
+// simulated live updates
+const lines=[['lead','Lead','re-tasking Windows specialist on H1'],['win','Windows','search "upd.exe" → 6 rows'],['mem','Memory','netscan: 10.0.0.12:3389 ESTABLISHED'],['ver','Verifier','F5 verified ✓ (3/3 events exist)'],['cor','Correlation','linked F3 ↔ F4 via user alice ±2m']];
+let li=0,sec=872;
+setInterval(()=>{sec++;clock.textContent=new Date(sec*1000).toISOString().substr(11,8)},1000);
+const caseTime=()=>{const t=10*3600+14*60+31+(sec-872);return new Date(t*1000).toISOString().substr(11,8)};
+setInterval(()=>{feed.unshift([caseTime(),...lines[li++%lines.length]]);
+ if(P[2].pct>=100){P[2].st='done';P[2].info='12/12 steps';P[4].st='active';P[4].info='verifying findings';P[4].pct=Math.min(100,P[4].pct+4)}
+ P[2].pct=Math.min(100,P[2].pct+3);P[2].info=`${Math.min(12,7+Math.floor((P[2].pct-62)/8))}/12 steps · 4 tools`;
+ P[3].pct=Math.min(100,P[3].pct+2);tools.forEach(t=>{if(t.st=='run'&&t.rows)t.rows=Math.floor(t.rows*1.04)});
+ agents.forEach(a=>{if(a.st=='run')a.s=Math.min(60,a.s+1)});
+ updatePhases();if(['overview','p3','p4','p5','agents'].includes(cur)&&!document.querySelector('main:hover'))render()},2500);
+renderPhases();renderTabs();render();
+</script>
+</body>
+</html>

@@ -8,6 +8,7 @@ report is always attempted.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Callable, Optional
@@ -21,6 +22,8 @@ from dfir.activity_export import (export_csv, export_md, inventory_undeclared, l
 from dfir.agents.lead import run_lead
 from dfir.agents.loop import AgentResult
 from dfir.case import Case
+from dfir.case_folder import (REPO_WARNING, check_case_folder, default_case_folder, default_cases_root,
+                              repo_root)
 from dfir.custody import Custody
 from dfir.deps import fix_missing
 from dfir.doctor import run_doctor
@@ -63,6 +66,31 @@ def _data_fingerprint(con, records: list[StepRecord], brief: str) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _tool_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("dfir")
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def _write_case_json(the_case: Case, case: str, evidence, investigator: str | None) -> Path:
+    """New case: write case.json. Resume: keep it, union the evidence inputs, rewrite."""
+    from datetime import datetime, timezone
+    meta = the_case.meta()
+    inputs = [str(Path(p).resolve()) for p in evidence]
+    meta.setdefault("layout", 2)
+    meta.setdefault("case", case)
+    meta.setdefault("created_utc", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    meta.setdefault("tool_version", _tool_version())
+    if investigator or "investigator" not in meta:
+        meta["investigator"] = investigator or ""
+    old = meta.get("evidence_inputs") or []
+    meta["evidence_inputs"] = old + [p for p in inputs if p not in old]
+    the_case.write_meta(meta)
+    return the_case.meta_path
+
+
 _STAGE_PHASE = {"case": "system", "deps": "system", "intake": "identification",
                 "hash": "preservation", "pipeline": "examination", "lead": "analysis",
                 "verify": "reporting", "report": "reporting"}
@@ -85,24 +113,51 @@ def _existing_run_ids(path: Path) -> set[str]:
     return ids
 
 
+def _interactive() -> bool:
+    try:
+        return bool(sys.stdin.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def _evidence_bytes(paths: list[Path]) -> int:
+    total = 0
+    for p in paths:
+        try:
+            if p.is_dir():
+                for root, _dirs, files in os.walk(p):
+                    for f in files:
+                        try:
+                            total += os.path.getsize(os.path.join(root, f))
+                        except OSError:
+                            pass
+            else:
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def _fail(msg: str) -> "typer.Exit":
+    _say(f"error: {msg}")
+    return typer.Exit(2)
+
+
 @app.command()
 def run(
     evidence: list[Path] = typer.Argument(..., help="Evidence files or directories (read-only)."),
-    case: str = typer.Option(..., "--case", help="Case name (directory under --cases-dir)."),
+    case_dir: Optional[Path] = typer.Option(None, "--case-dir", help="Case folder (created if missing)."),
+    case: Optional[str] = typer.Option(None, "--case", help="Case name (folder under --cases-dir)."),
     brief: Optional[Path] = typer.Option(None, "--brief", help="Markdown brief copied into the case."),
-    cases_dir: Path = typer.Option(Path("cases"), "--cases-dir", help="Root directory for cases."),
+    cases_dir: Optional[Path] = typer.Option(None, "--cases-dir", help="Root directory for --case."),
+    investigator: Optional[str] = typer.Option(None, "--investigator", help="Investigator name (case.json)."),
     config: Optional[Path] = typer.Option(
         None, "--config", help="Directory with settings.yaml and models.yaml "
                                "(default: the repo's config/, else ./config)."),
 ) -> None:
-    """Run the whole investigation for EVIDENCE and write cases/<case>/report/report.md."""
+    """Run the whole investigation for EVIDENCE and write <case folder>/07_reports/final/report.md."""
     from dfir import doctor as _doctor
     config = Path(config) if config is not None else _doctor.default_config_dir()
-    try:
-        Case.validate_id(cases_dir, case)
-    except ValueError as e:
-        _say(f"error: {e}")
-        raise typer.Exit(2)
     missing = [p for p in evidence if not p.exists()]
     if missing:
         for p in missing:
@@ -118,7 +173,48 @@ def run(
         _say(f"error: {type(e).__name__}: {e}")
         raise typer.Exit(1)
 
-    the_case = Case.open(cases_dir, case)
+    interactive = _interactive()
+    root = Path(cases_dir) if cases_dir is not None else default_cases_root(settings)
+    if case_dir is not None:
+        folder = Path(case_dir).expanduser().resolve()
+        case = case or folder.name
+    elif case is not None:
+        try:
+            folder = Case.validate_id(root, case)
+        except ValueError as e:
+            raise _fail(str(e))
+    elif interactive:
+        case = typer.prompt("Case name", default=evidence[0].stem)
+        try:
+            Case.validate_id(root, case)
+        except ValueError as e:
+            raise _fail(str(e))
+        folder = Path(typer.prompt("Where should this case be saved?",
+                                   default=str(default_case_folder(settings, case)))).expanduser().resolve()
+        investigator = investigator or typer.prompt("Investigator (optional)", default="") or None
+    else:
+        raise _fail("no case folder given \u2014 pass --case-dir")
+
+    check = check_case_folder(folder, list(evidence), repo_root(), _evidence_bytes(list(evidence)))
+    errors = list(check.errors)
+    for w in check.warnings:
+        if interactive:
+            if not typer.confirm(f"warning: {w}. Continue?", default=False):
+                errors.append(f"declined: {w}")
+        elif w.startswith(REPO_WARNING):
+            errors.append(w)
+        else:
+            _say(f"warning: {w}")
+    if errors:
+        for e in errors:
+            _say(f"error: {e}")
+        raise typer.Exit(2)
+    try:
+        the_case = Case.at(folder)
+        the_case.meta()
+    except ValueError as e:  # LayoutError, corrupt case.json (JSONDecodeError)
+        raise _fail(f"{folder}: {e}")
+    case_investigator = investigator
     custody = Custody(the_case.custody_path)
     limitations: list[str] = []
 
@@ -133,7 +229,8 @@ def run(
     interrupted: str | None = None
     phases: dict[str, Action] = {}
     try:
-        _execute(evidence, case, brief_text, config, settings, the_case, custody, activity, limitations, phases)
+        _execute(evidence, case, brief_text, config, settings, the_case, custody, activity, limitations, phases,
+                 case_investigator)
     except typer.Exit as e:
         exit_code = e.exit_code
         raise
@@ -154,7 +251,7 @@ def run(
 
 
 def _execute(evidence, case, brief_text, config, settings, the_case, custody, activity, limitations,
-             phases: dict) -> None:
+             phases: dict, investigator: str | None = None) -> None:
     def begin(phase: str, **kw) -> None:
         phases[phase] = activity.start(phase, "phase_started", _ACTOR, phase, **kw)
 
@@ -186,10 +283,14 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
     def open_case() -> None:
         if brief_text is not None:
             the_case.set_brief(brief_text)
+        outs = [describe_file(the_case.brief_path, "md")] if brief_text is not None else []
+        try:
+            outs.append(describe_file(_write_case_json(the_case, case, evidence, investigator), "json"))
+        except Exception as e:  # noqa: BLE001
+            limitations.append(f"case.json not written: {type(e).__name__}: {e}")
         seq = activity.event(
             "system", "case_opened", _ACTOR, "case_opened", message=f"case {case}",
-            inputs=[{"path": str(p)} for p in evidence],
-            outputs=[describe_file(the_case.brief_path, "md")] if brief_text is not None else [])
+            inputs=[{"path": str(p)} for p in evidence], outputs=outs)
         custody.record("case_opened", tool="dfir", args=[case, *(str(p) for p in evidence)],
                        outputs=[str(the_case.brief_path)] if brief_text is not None else [],
                        activity_seq=seq)

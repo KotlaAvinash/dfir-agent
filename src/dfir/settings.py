@@ -15,6 +15,7 @@ class Settings:
     tool_output_chars: int = 20000
     agent_max_steps: int = 60
     step_timeout_s: int = 7200
+    cases_root: Path | None = None
 
 
 def load_settings(path: Path) -> Settings:
@@ -26,4 +27,6 @@ def load_settings(path: Path) -> Settings:
     for name, p in (data.pop("tools", None) or {}).items():
         p = Path(p)
         tools[name] = p if p.is_absolute() else root / p
+    if data.get("cases_root"):
+        data["cases_root"] = Path(str(data["cases_root"])).expanduser()
     return Settings(tools=tools, **data)

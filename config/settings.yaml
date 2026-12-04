@@ -6,3 +6,4 @@ sql_row_cap: 200
 tool_output_chars: 20000
 agent_max_steps: 60
 step_timeout_s: 7200
+# cases_root: D:/dfir-cases   # default: dfir-cases next to the dfir checkout

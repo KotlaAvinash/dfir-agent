@@ -27,7 +27,7 @@ def custody_lines(case_dir):
 def run_cli_fake(env, monkeypatch):
     tmp_path, ev, brief, cfg = env
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    res = _run(cfg, "--case", "t 1", "--brief", str(brief), str(ev))
+    res = _run(cfg, "--case-dir", "cases/t 1", "--brief", str(brief), str(ev))
     assert res.exit_code == 0, res.output
     return tmp_path / "cases" / "t 1", res
 
@@ -45,7 +45,8 @@ def test_phases_and_identification_logged(run_cli_fake):
     assert recs[-1]["kind"] == "run_finished" and recs[-1]["status"] == "done"
     assert recs[-1]["details"] == {"exit_code": 0}
     opened = [r for r in recs if r["kind"] == "case_opened"][0]
-    assert [o["file"] for o in opened["outputs"]] == ["brief.md"] and opened["outputs"][0]["format"] == "md"
+    assert [o["file"] for o in opened["outputs"]] == ["brief.md", "case.json"]
+    assert [o["format"] for o in opened["outputs"]] == ["md", "json"]
     assert len(opened["inputs"]) == 1 and list(opened["inputs"][0]) == ["path"]
     assert opened["inputs"][0]["path"].endswith("disk.dd")
     assert ident[0]["inputs"] == [{"path": ident[0]["inputs"][0]["path"], "evidence_id": "E001"}]
@@ -75,7 +76,7 @@ def test_unsupported_item_hash_logged_under_preservation(env, monkeypatch):
     txt = tmp_path / "evidence dir" / "notes.txt"
     txt.write_text("just some text\n", encoding="utf-8")
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    assert _run(cfg, "--case", "t 1", str(txt)).exit_code == 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(txt)).exit_code == 0
     recs = load_activity(tmp_path / "cases" / "t 1")
     h = [r for r in recs if r["phase"] == "preservation" and r["action"] == "hash"
          and r["kind"] == "step_finished"]
@@ -95,7 +96,7 @@ def test_stage_failure_is_logged(env, monkeypatch):
         raise RuntimeError("kaboom")
     monkeypatch.setattr(cli, "run_pipeline", explode)
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
     recs = load_activity(tmp_path / "cases" / "t 1")
     f = [r for r in recs if r["kind"] == "stage_failed"]
     assert len(f) == 1 and f[0]["status"] == "failed" and "kaboom" in f[0]["error"]
@@ -110,7 +111,7 @@ def test_run_finished_lands_on_exit_1(env, monkeypatch):
         raise RuntimeError("no report")
     monkeypatch.setattr(cli, "write_report", boom)
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    res = _run(cfg, "--case", "t 1", str(ev))
+    res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
     assert res.exit_code == 1
     last = load_activity(tmp_path / "cases" / "t 1")[-1]
     assert last["kind"] == "run_finished" and last["status"] == "failed"
@@ -120,8 +121,8 @@ def test_run_finished_lands_on_exit_1(env, monkeypatch):
 def test_rerun_new_run_id_seq_continues(env, monkeypatch):
     tmp_path, ev, brief, cfg = env
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
     recs = load_activity(tmp_path / "cases" / "t 1")
     seqs = [r["seq"] for r in recs]
     assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
@@ -136,7 +137,7 @@ def test_log_write_failure_adds_one_limitation(env, monkeypatch):
     monkeypatch.setattr(activity.ActivityLog, "_append",
                         lambda self, p, l: (_ for _ in ()).throw(OSError("disk full")))
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    res = _run(cfg, "--case", "t 1", str(ev))
+    res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
     assert res.exit_code == 0, res.output
     lims = (tmp_path / "cases" / "t 1" / "07_reports" / "final" / "report.md").read_text(
         encoding="utf-8").split("## Limitations", 1)[1]
@@ -189,8 +190,9 @@ def test_inventory_record_for_stray_file(env, monkeypatch):
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     case_dir = tmp_path / "cases" / "t 1"
     case_dir.mkdir(parents=True)
+    (case_dir / "case.json").write_text('{"layout": 2}', encoding="utf-8")  # an existing case
     (case_dir / "stray.bin").write_bytes(b"x")
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
     recs = load_activity(case_dir)
     inv = [r for r in recs if r["action"] == "inventory"]
     assert len(inv) == 1 and inv[0]["details"] == {"undeclared": True}
@@ -202,10 +204,10 @@ def test_rerun_appends_phase_logs_with_run_header(env, monkeypatch):
     tmp_path, ev, brief, cfg = env
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     case_dir = tmp_path / "cases" / "t 1"
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
     first = {ph: (ph / "phase.log").read_text(encoding="utf-8") for ph in (case_dir / "logs").iterdir() if ph.is_dir()}
     assert len(first) == 5
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
     recs = load_activity(case_dir)
     run_ids = [r["run_id"] for r in recs if r["kind"] == "run_started"]
     for ph, before in first.items():
@@ -228,7 +230,7 @@ def test_db_declared_when_report_fails(env, monkeypatch):
         raise RuntimeError("no report")
     monkeypatch.setattr(cli, "write_report", boom)
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code == 1
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 1
     case_dir = tmp_path / "cases" / "t 1"
     db = [r for r in load_activity(case_dir) if r["action"] == "db"]
     assert len(db) == 1 and db[0]["outputs"][0]["sha256"] == hashlib.sha256(
@@ -262,7 +264,7 @@ def test_latest_logged_hash_matches_every_file(env, monkeypatch):
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     case_dir = tmp_path / "cases" / "t 1"
     for _ in range(2):
-        assert _run(cfg, "--case", "t 1", "--brief", str(brief), str(ev), str(txt)).exit_code == 0
+        assert _run(cfg, "--case-dir", "cases/t 1", "--brief", str(brief), str(ev), str(txt)).exit_code == 0
         recs = load_activity(case_dir)
         latest: dict = {}
         for r in recs:
@@ -288,7 +290,7 @@ def test_keyboard_interrupt_closes_open_phases_as_interrupted(env, monkeypatch):
         raise KeyboardInterrupt
     monkeypatch.setattr(cli, "run_pipeline", ctrl_c)
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    res = _run(cfg, "--case", "t 1", str(ev))
+    res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
     assert res.exit_code != 0
     recs = load_activity(tmp_path / "cases" / "t 1")
     assert not _open_starts(recs)
@@ -306,7 +308,7 @@ def test_interrupt_during_lead_has_no_orphan_reporting_records(env, monkeypatch)
         raise KeyboardInterrupt
     monkeypatch.setattr(cli, "run_lead", ctrl_c)
     _router(monkeypatch, {"fake": lambda c: _good_model()})
-    assert _run(cfg, "--case", "t 1", str(ev)).exit_code != 0
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code != 0
     case_dir = tmp_path / "cases" / "t 1"
     recs = load_activity(case_dir)
     assert not _open_starts(recs)

@@ -153,7 +153,7 @@ The executables live in the venv: `.venv\Scripts\dfir.exe` (activate with
 .\.venv\Scripts\dfir.exe run --case c1 --cases-dir E:\cases --config .\config D:\evidence\
 ```
 
-- `--case` — case name; the case lives in `<cases-dir>\<case>\` (default `cases-dir`: `.\cases`).
+- `--case-dir` — the case folder (created if missing); or `--case` + `--cases-dir` (default: `dfir-cases` next to the checkout). Without either, an interactive run asks; a non-interactive run exits 2.
 - `--config` — directory with `settings.yaml` and `models.yaml`; defaults to the repo's `config\`
   (falls back to `.\config`).
 - Progress goes to stderr; stdout prints the report path. Exit code 0 whenever a report was

@@ -208,3 +208,11 @@ def test_build_argv_resolves_paths(tmp_path, monkeypatch):
     a = build_argv(Path("C:/h/hayabusa.exe"), Path("rel/evtx"), Path("rel/o.csv"))
     assert a[a.index("-d") + 1] == str(tmp_path.resolve() / "rel" / "evtx")
     assert a[a.index("-o") + 1] == str(tmp_path.resolve() / "rel" / "o.csv")
+
+
+def test_log_tail_strips_ansi(tmp_path, evtx, monkeypatch):
+    # M3: colour codes from hayabusa's log must not leak into notes / the report.
+    out, _ = _run(tmp_path, evtx, monkeypatch,
+                  _Fake(3, None, log_text="\x1b[38;2;255;0;0mERROR\x1b[0m no rules\x1b]0;t\x07\n"))
+    note = next(n for n in out.notes if "exited 3" in n)
+    assert "\x1b" not in note and "\x07" not in note and "ERROR no rules" in note

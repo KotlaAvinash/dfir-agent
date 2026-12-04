@@ -196,3 +196,16 @@ def test_report_survives_verified_finding_without_events(case, con):
     write_report(case, MANIFEST, [], DONE, con)
     md = (case.report_dir / "report.md").read_text(encoding="utf-8")
     assert md.index("Has events") < md.index("No events left")
+
+
+def test_markdown_links_and_images_neutralised(case, con):
+    # M5: LLM-derived text must not embed remote images (beacons) or live links.
+    _finding(con, "See ![x](http://evil/t.png)", [1],
+             narrative="Look ![beacon](https://evil.example/p.gif) and [click](http://evil/) [r]: http://e")
+    verify_findings(con)
+    write_report(case, MANIFEST, [], AgentResult("done", "![b](http://evil/s.png)", 1), con)
+    md = (case.report_dir / "report.md").read_text(encoding="utf-8")
+    import re
+    assert not re.search(r"(?<!\\)\[[^\]]*(?<!\\)\]\(", md)  # no unescaped [text](url)
+    assert "![" not in md and "](http" not in md.replace("\\](http", "")
+    assert "beacon" in md and "evil.example" in md  # content kept, only neutralised

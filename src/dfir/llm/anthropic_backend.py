@@ -8,7 +8,8 @@ import anthropic
 from .types import ModelError, ToolCall, ToolResult, ToolSpec, Turn
 
 BETAS = ["server-side-fallback-2026-07-01"]
-_STOP = {"end_turn": "end", "tool_use": "tool_use", "max_tokens": "max_tokens", "refusal": "refusal"}
+_STOP = {"end_turn": "end", "tool_use": "tool_use", "max_tokens": "max_tokens", "refusal": "refusal",
+         "model_context_window_exceeded": "max_tokens"}
 _MAX_PAUSES = 20
 
 

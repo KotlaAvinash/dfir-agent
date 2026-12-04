@@ -1,7 +1,7 @@
 workers: 8
 tools:
   hayabusa: tools/hayabusa/hayabusa.exe
-dissect_plugins_fast: [evtx, prefetch, amcache, shimcache, services, runkeys, tasks, users, lnk, browser.history]
+dissect_plugins_fast: [evtx, prefetch, amcache.applications, amcache.application_files, shimcache, services, runkeys, tasks, users, lnk, browser.history]
 sql_row_cap: 200
 tool_output_chars: 20000
 agent_max_steps: 60

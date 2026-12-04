@@ -19,6 +19,9 @@ _VERSION = re.compile(r"Hayabusa\s+v?(\d+(?:\.\d+)+)", re.IGNORECASE)
 _SEVERITY = {"info": "info", "informational": "info", "low": "low", "med": "medium",
              "medium": "medium", "high": "high", "crit": "critical", "critical": "critical"}
 _MIN_TIMEOUT_S = 60
+# ANSI/VT escape sequences (CSI, OSC ... BEL/ST, single-char escapes) and other C0 controls
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]"
+                   r"|[\x00-\x08\x0b-\x1f\x7f]")
 
 csv.field_size_limit(1 << 28)  # Details / ExtraFieldInfo can be very large
 
@@ -101,7 +104,8 @@ def _log_tail(log: Path, n: int = 8) -> str:
         lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return ""
-    return " / ".join(x.strip() for x in lines[-n:] if x.strip())
+    lines = [_ANSI.sub("", x).strip() for x in lines]
+    return " / ".join(x for x in [y for y in lines if y][-n:])
 
 
 @register

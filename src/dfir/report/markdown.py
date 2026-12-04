@@ -18,7 +18,11 @@ _EVENT_COLS = ("id", "ts_utc", "host", "user", "artifact", "event_type", "messag
 
 
 def _esc(v) -> str:
-    return "" if v is None else str(v).replace("<", "&lt;").replace(">", "&gt;")
+    """HTML-escape and neutralise markdown links/images (no remote image beacons, no live links)."""
+    if v is None:
+        return ""
+    s = str(v).replace("\\", "\\\\").replace("<", "&lt;").replace(">", "&gt;")
+    return s.replace("[", "\\[").replace("]", "\\]").replace("!", "\\!")
 
 
 def _cell(v) -> str:

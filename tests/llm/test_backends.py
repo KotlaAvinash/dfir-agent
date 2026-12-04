@@ -213,3 +213,10 @@ def test_openai_empty_reply_content_is_empty_string_and_error_prefix():
     msgs = stub.requests[1]["messages"]
     assert msgs[3]["content"] == "ERROR: bad"
     assert conv.history[-1] == {"role": "assistant", "content": ""}
+
+
+def test_anthropic_context_window_exceeded_maps_to_max_tokens():
+    # M4: handled by the loop's continue / wrap-up path instead of raising.
+    stub = StubAnthropic([canned("model_context_window_exceeded", text="partial")])
+    t = AnthropicModel("m", client=stub).start("s", []).step(user_text="1")
+    assert t.stop == "max_tokens" and t.text == "partial"

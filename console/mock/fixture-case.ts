@@ -16,6 +16,7 @@ import type {
   TimelineRow,
   TrailEntry,
 } from "../src/api/types";
+import { findingKey, recordFindingKey } from "../src/live/records";
 
 export const FIXTURE_CASE_ID = "hackathon-01";
 export const LEGACY_CASE_ID = "legacy-case";
@@ -311,7 +312,7 @@ function buildActivity(idByKey: Map<string, number>): ActivityRecord[] {
   FINDING_DEFS.forEach((f, i) => {
     specials.set(findingPositions[i], () => {
       tick(2);
-      push({ phase: "analysis", kind: "finding_recorded", actor: `agent:${f.agent}`, action: "record_finding", status: "done", message: `recorded ${f.id} (${f.severity}) ${f.title}`, details: { id: f.id, title: f.title, severity: f.severity, event_ids: f.keys.map((k) => idByKey.get(k) ?? 99999) } });
+      push({ phase: "analysis", kind: "finding_recorded", actor: `agent:${f.agent}`, action: "record_finding", status: "done", message: `recorded ${f.id} (${f.severity}) ${f.title}`, details: { finding_id: Number(f.id.slice(1)), title: f.title, severity: f.severity, event_ids: f.keys.map((k) => idByKey.get(k) ?? 99999) } });
     });
   });
   [0, 1, 2, 3, 5].forEach((fi, i) => {
@@ -319,7 +320,7 @@ function buildActivity(idByKey: Map<string, number>): ActivityRecord[] {
     specials.set(verifyPositions[i], () => {
       tick(1);
       const rejected = f.status === "rejected";
-      push({ phase: "reporting", kind: "finding_verified", actor: "system:verifier", action: "verify_finding", status: rejected ? "failed" : "done", error: rejected ? f.reason : null, message: rejected ? `${f.id} rejected: ${f.reason}` : `${f.id} verified (all cited events exist)`, details: { id: f.id } });
+      push({ phase: "reporting", kind: "finding_verified", actor: "system:verifier", action: "verify_finding", status: rejected ? "failed" : "done", error: null, message: rejected ? `${f.id} rejected: ${f.reason}` : `${f.id} verified (all cited events exist)`, details: { finding_id: Number(f.id.slice(1)), decision: rejected ? "rejected" : "verified", verify_note: rejected ? `rejected: missing event ids [99999]` : `ok: ${f.keys.length} events`, missing_ids: rejected ? [99999] : [] } });
     });
   });
 
@@ -450,7 +451,7 @@ export function buildFixtureCases(): Record<string, FixtureCase> {
         ? { event_id: id, ts_utc: r.ts_utc, host: r.host, user: r.user, artifact: r.artifact, event_type: r.event_type, message: r.message, raw_ref: r.raw_ref, exists: true }
         : { event_id: id, ts_utc: "", host: null, user: null, artifact: "", event_type: null, message: "", raw_ref: `missing:${id}`, exists: false };
     });
-    return { id: f.id, title: f.title, severity: f.severity, status: f.status, agent: f.agent, mitre: f.mitre, event_ids: ids, summary: f.summary, reason: f.reason, recorded_ts: activity.find((r) => r.kind === "finding_recorded" && (r.details as { id?: string })?.id === f.id)?.ts_start ?? null, cited_events: cited };
+    return { id: f.id, title: f.title, severity: f.severity, status: f.status, agent: f.agent, mitre: f.mitre, event_ids: ids, summary: f.summary, reason: f.reason, recorded_ts: activity.find((r) => r.kind === "finding_recorded" && recordFindingKey(r) === findingKey(f.id))?.ts_start ?? null, cited_events: cited };
   });
 
   const qs = questions();

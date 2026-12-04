@@ -2,6 +2,7 @@
 // earlier state; the dev server streams the remaining activity over SSE, so `npm run dev`
 // visibly updates. Pure functions so the split can be unit tested.
 import type { ActivityRecord, Agent, CaseDetail, FindingDetail, PhaseName, PhaseState, Step } from "../src/api/types";
+import { findingKey, recordFindingKey } from "../src/live/records";
 import type { FixtureCase } from "./fixture-case";
 
 /** Share of the activity log the REST endpoints already contain in live mode. */
@@ -37,14 +38,14 @@ export function liveSnapshot(full: FixtureCase, fraction = LIVE_FRACTION): Fixtu
   });
 
   const recorded = new Set(
-    prefix.filter((r) => r.kind === "finding_recorded").map((r) => (r.details as { id?: string } | null)?.id),
+    prefix.filter((r) => r.kind === "finding_recorded").map((r) => recordFindingKey(r)),
   );
   const verified = new Set(
-    prefix.filter((r) => r.kind === "finding_verified").map((r) => (r.details as { id?: string } | null)?.id),
+    prefix.filter((r) => r.kind === "finding_verified").map((r) => recordFindingKey(r)),
   );
   const findings: FindingDetail[] = full.findings
-    .filter((f) => recorded.has(f.id))
-    .map((f) => (verified.has(f.id) ? f : { ...f, status: "draft", reason: null }));
+    .filter((f) => recorded.has(findingKey(f.id)))
+    .map((f) => (verified.has(findingKey(f.id)) ? f : { ...f, status: "draft", reason: null }));
 
   const startedAgents = new Set(prefix.filter((r) => r.kind === "agent_started").map((r) => r.actor.replace("agent:", "")));
   const agents: Agent[] = full.agents.map((a) =>

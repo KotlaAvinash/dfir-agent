@@ -252,16 +252,18 @@ describe("finding status stays current", () => {
     const rowOf = (title: string) => within(findingsPanel()).getByText(title).closest("li") as HTMLElement;
     await waitFor(() => expect(rowOf(a.title)).toHaveTextContent("draft"));
     act(() => {
-      push(record(LAST + 1, { kind: "finding_verified", actor: "system:verifier", details: { id: a.id }, message: "ok" }));
+      push(record(LAST + 1, { kind: "finding_verified", actor: "system:verifier", details: { finding_id: Number(a.id.slice(1)), decision: "verified", verify_note: "ok: 2 events", missing_ids: [] }, message: "ok" }));
       push(
         record(LAST + 2, {
-          kind: "finding_verified", actor: "system:verifier", status: "failed", error: "event 9 missing",
-          details: { id: b.id }, message: "rejected",
+          kind: "finding_verified", actor: "system:verifier", status: "failed", error: null,
+          details: { finding_id: Number(b.id.slice(1)), decision: "rejected", verify_note: "rejected: missing event ids [9]", missing_ids: [9] },
+          message: "rejected",
         }),
       );
     });
     await waitFor(() => expect(rowOf(a.title)).toHaveTextContent("verified"));
     expect(rowOf(b.title)).toHaveTextContent("rejected");
+    expect(rowOf(a.title)).toHaveTextContent("verified");
   });
 });
 

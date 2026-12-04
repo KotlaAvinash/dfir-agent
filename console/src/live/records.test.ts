@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ActivityRecord, Step } from "../api/types";
-import { agentFeed, deriveRunning, mergeRecords, slotView } from "./records";
+import { agentFeed, deriveRunning, mergeRecords, recordFindingKey, slotView, verdictOf } from "./records";
 
 function rec(seq: number, over: Partial<ActivityRecord> = {}): ActivityRecord {
   return {
@@ -104,5 +104,25 @@ describe("agentFeed", () => {
     ];
     expect(agentFeed(recs, 10).map((r) => r.seq)).toEqual([4, 3, 2]);
     expect(agentFeed(recs, 2).map((r) => r.seq)).toEqual([4, 3]);
+  });
+});
+
+describe("verifier records (real log shape)", () => {
+  const real = (details: Record<string, unknown>, status: ActivityRecord["status"]) =>
+    rec(1, { kind: "finding_verified", actor: "system:verifier", status, details });
+
+  it("reads finding_id and decision, with the note as the reason", () => {
+    const rejected = real({ finding_id: 7, decision: "rejected", verify_note: "rejected: missing event ids [3]", missing_ids: [3] }, "failed");
+    expect(recordFindingKey(rejected)).toBe("7");
+    expect(verdictOf(rejected)).toEqual({ status: "rejected", reason: "rejected: missing event ids [3]" });
+    const ok = real({ finding_id: 7, decision: "verified", verify_note: "ok: 2 events", missing_ids: [] }, "done");
+    expect(verdictOf(ok)).toEqual({ status: "verified", reason: null });
+  });
+
+  it("lets decision win over status and falls back to status, id and error", () => {
+    expect(verdictOf(real({ finding_id: 1, decision: "verified" }, "failed")).status).toBe("verified");
+    const old = rec(2, { kind: "finding_verified", status: "failed", error: "why", details: { id: "F3" } });
+    expect(recordFindingKey(old)).toBe("3");
+    expect(verdictOf(old)).toEqual({ status: "rejected", reason: "why" });
   });
 });

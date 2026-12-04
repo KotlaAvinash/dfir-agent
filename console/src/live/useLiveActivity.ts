@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getActivity, getAgents, getFindings, getSteps } from "../api/client";
 import type { ActivityRecord, Agent, ConnectionState, Finding, PhaseState, Step } from "../api/types";
 import { useCase } from "../shell/CaseContext";
-import { deriveRunning, mergeRecords, slotView, type RunningTool } from "./records";
+import { deriveRunning, findingKey, mergeRecords, recordFindingKey, slotView, verdictOf, type RunningTool } from "./records";
 
 /** How many of the newest records the first page asks for. */
 const FIRST_PAGE = 200;
@@ -134,12 +134,12 @@ export function useLiveActivity(): LiveActivity {
     const verdict = new Map<string, { status: Finding["status"]; reason: string | null }>();
     for (const r of records) {
       if (r.kind !== "finding_verified") continue;
-      const id = (r.details as { id?: unknown } | null)?.id;
-      if (typeof id !== "string") continue;
-      verdict.set(id, r.status === "failed" ? { status: "rejected", reason: r.error } : { status: "verified", reason: null });
+      const id = recordFindingKey(r);
+      if (id === null) continue;
+      verdict.set(id, verdictOf(r));
     }
     const patched = findings.map((f) => {
-      const v = verdict.get(f.id);
+      const v = verdict.get(findingKey(f.id) ?? f.id);
       return v && (f.status !== v.status || f.reason !== v.reason) ? { ...f, ...v } : f;
     });
     return newestFirst(patched);

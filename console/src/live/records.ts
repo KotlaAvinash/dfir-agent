@@ -122,3 +122,24 @@ export function agentFeed(records: readonly ActivityRecord[], limit: number): Ac
   }
   return out;
 }
+
+/** Finding ids compare as text without a leading "F": the log writes 7, the API may say "F7". */
+export const findingKey = (id: unknown): string | null =>
+  typeof id === "string" || typeof id === "number" ? String(id).replace(/^F/i, "") : null;
+
+/** The finding a record is about: `details.finding_id` (real log) or `details.id` (older shape). */
+export function recordFindingKey(r: ActivityRecord): string | null {
+  const d = r.details as { finding_id?: unknown; id?: unknown } | null;
+  return findingKey(d?.finding_id ?? d?.id);
+}
+
+/**
+ * Verifier outcome of a `finding_verified` record: `details.decision` when present, else the
+ * record status (failed = rejected). The reason is `details.verify_note`, else `error`.
+ */
+export function verdictOf(r: ActivityRecord): { status: "verified" | "rejected"; reason: string | null } {
+  const d = r.details as { decision?: unknown; verify_note?: unknown } | null;
+  const rejected = typeof d?.decision === "string" ? d.decision === "rejected" : r.status === "failed";
+  if (!rejected) return { status: "verified", reason: null };
+  return { status: "rejected", reason: typeof d?.verify_note === "string" ? d.verify_note : r.error };
+}

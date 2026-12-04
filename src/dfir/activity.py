@@ -1,0 +1,313 @@
+"""Timestamped activity log: master JSONL plus per-phase logs for a case.
+
+Logging must never abort a run: every write error is reported through
+``on_error`` (default: stderr), recorded in ``ActivityLog.failed`` and swallowed.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import threading
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+PHASE_DIRS: dict[str, str] = {
+    "identification": "1-identification",
+    "preservation": "2-preservation",
+    "examination": "3-examination",
+    "analysis": "4-analysis",
+    "reporting": "5-reporting",
+}
+
+FIELDS = ("seq", "action_id", "run_id", "ts_start", "ts_end", "duration_s", "phase", "kind", "actor",
+          "action", "evidence_id", "tool", "tool_version", "command", "inputs", "outputs", "status",
+          "message", "error", "details")
+
+_FINISHED_KIND = {"step_started": "step_finished", "phase_started": "phase_finished"}
+_CHUNK = 8 * 1024 * 1024
+_INTERRUPTED_ERROR = "no finish record (process ended)"
+
+
+@dataclass
+class OutputFile:
+    path: str
+    folder: str
+    file: str
+    format: str
+    size_bytes: int | None
+    sha256: str | None
+    rows: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def describe_file(path: Path, format: str, rows: int | None = None) -> OutputFile:
+    p = Path(path).resolve()
+    size: int | None = None
+    digest: str | None = None
+    try:
+        h = hashlib.sha256()
+        with p.open("rb") as fh:
+            while True:
+                chunk = fh.read(_CHUNK)
+                if not chunk:
+                    break
+                h.update(chunk)
+        size = p.stat().st_size
+        digest = h.hexdigest()
+    except OSError:
+        size = digest = None
+    return OutputFile(str(p), str(p.parent), p.name, format, size, digest, rows)
+
+
+def new_run_id(existing: set[str], *, now: datetime | None = None) -> str:
+    base = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    if base not in existing:
+        return base
+    n = 2
+    while f"{base}-{n}" in existing:
+        n += 1
+    return f"{base}-{n}"
+
+
+def _ts(dt: datetime) -> str:
+    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_ts(s: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
+
+
+def _one_line(v: Any) -> str:
+    return " ".join(str(v).splitlines()) if v is not None else "-"
+
+
+def _fmt_dur(d: float | None) -> str:
+    return "…" if d is None else f"{d:.3f}s"
+
+
+def _indented(text: str) -> str:
+    return "\n".join("    " + ln for ln in (text.splitlines() or [""]))
+
+
+def _field(name: str, value: str) -> str:
+    """Render ``    name: value``; continuation lines are indented 4 spaces."""
+    lines = value.splitlines() or [""]
+    out = [f"    {name}: {lines[0]}"]
+    out.extend("    " + ln for ln in lines[1:])
+    return "\n".join(out)
+
+
+def _fmt_output(o: dict[str, Any]) -> str:
+    size = "-" if o.get("size_bytes") is None else f"{o['size_bytes']} bytes"
+    sha = o.get("sha256") or "-"
+    rows = "-" if o.get("rows") is None else o["rows"]
+    return f"{o.get('path')} | {o.get('format')} | {size} | sha256 {sha} | rows {rows}"
+
+
+def _block(rec: dict[str, Any], tail_text: str | None) -> str:
+    who = _one_line(rec["actor"])
+    if rec.get("tool_version"):
+        who += " " + _one_line(rec["tool_version"])
+    end = rec["ts_end"] or "…"
+    head = (f"[{rec['ts_start']} → {end} | {_fmt_dur(rec['duration_s'])}] {rec['phase']} · {who} · "
+            f"{_one_line(rec['action'])} · {_one_line(rec['evidence_id'] or '-')} · {rec['status']}")
+    parts = [head]
+    if rec.get("command"):
+        cmd = rec["command"]
+        parts.append(_field("command", " ".join(cmd) if isinstance(cmd, list) else str(cmd)))
+    if rec.get("inputs"):
+        parts.append(_field("inputs", "\n".join(str(i) for i in rec["inputs"])))
+    if rec.get("outputs"):
+        parts.append(_field("outputs", "\n".join(_fmt_output(o) for o in rec["outputs"])))
+    if rec.get("message"):
+        parts.append(_field("message", str(rec["message"])))
+    if rec.get("error"):
+        parts.append(_field("error", str(rec["error"])))
+    if rec.get("details"):
+        parts.append(_field("details", json.dumps(rec["details"], ensure_ascii=True, default=str)))
+    if tail_text:
+        parts.append("    tail:\n" + _indented(tail_text))
+    return "\n".join(parts) + "\n"
+
+
+class Action:
+    """Handle for a started action; ``finish`` writes the matching end record."""
+
+    def __init__(self, log: "ActivityLog", start: dict[str, Any], t0: datetime) -> None:
+        self._log = log
+        self._start = start
+        self._t0 = t0
+        self.action_id: int = start["seq"]
+        self.seq: int = start["seq"]
+
+    def finish(self, status: str, *, outputs: list[OutputFile] | None = None, error: str | None = None,
+               message: str | None = None, details: dict | None = None, tail_text: str | None = None) -> int:
+        s = self._start
+        t1 = _now()
+        rec = {
+            "action_id": self.action_id,
+            "ts_start": s["ts_start"],
+            "ts_end": _ts(t1),
+            "duration_s": round((t1 - self._t0).total_seconds(), 3),
+            "phase": s["phase"],
+            "kind": _FINISHED_KIND.get(s["kind"], s["kind"]),
+            "actor": s["actor"],
+            "action": s["action"],
+            "evidence_id": s["evidence_id"],
+            "tool": s["tool"],
+            "tool_version": s["tool_version"],
+            "command": s["command"],
+            "inputs": s["inputs"],
+            "outputs": [o.to_dict() for o in outputs] if outputs else [],
+            "status": status,
+            "message": s["message"] if message is None else message,
+            "error": error,
+            "details": s["details"] if details is None else details,
+        }
+        return self._log._write(rec, tail_text)
+
+
+class ActivityLog:
+    def __init__(self, case_dir: Path, run_id: str, *, on_error: Callable[[str], None] | None = None) -> None:
+        self.case_dir = Path(case_dir)
+        self.run_id = run_id
+        self.failed = False
+        self.last_seq = 0
+        self._on_error = on_error or (lambda m: print(m, file=sys.stderr))
+        self._lock = threading.RLock()
+        self.master_path = self.case_dir / "activity.jsonl"
+        self._recover()
+
+    # -- paths -------------------------------------------------------------
+    def phase_dir(self, phase: str) -> Path:
+        d = self.case_dir / "logs" / PHASE_DIRS[phase]
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def tool_log_path(self, evidence_id: str, step_id: str) -> Path:
+        d = self.phase_dir("examination") / "tools"
+        d.mkdir(parents=True, exist_ok=True)
+        return d / f"{evidence_id}-{step_id}-{self.run_id}.log"
+
+    def agent_log_path(self, agent: str) -> Path:
+        d = self.phase_dir("analysis") / "agents"
+        d.mkdir(parents=True, exist_ok=True)
+        return d / f"{agent}-{self.run_id}.log"
+
+    # -- low level ---------------------------------------------------------
+    def _fail(self, exc: BaseException) -> None:
+        self.failed = True
+        try:
+            self._on_error(f"activity log write failed: {exc}")
+        except Exception:  # noqa: BLE001 - logging must never abort a run
+            pass
+
+    def _append(self, path: Path, line: str) -> None:
+        with self._lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(line)
+                fh.flush()
+                os.fsync(fh.fileno())
+
+    def _try(self, path: Path, line: str) -> None:
+        try:
+            self._append(path, line)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(exc)
+
+    def _write(self, fields: dict[str, Any], tail_text: str | None = None, seq_is_action: bool = False) -> int:
+        with self._lock:
+            self.last_seq += 1
+            seq = self.last_seq
+            rec = {"seq": seq, "action_id": fields.pop("action_id", seq) if not seq_is_action else seq}
+            rec["run_id"] = self.run_id
+            rec.update(fields)
+            rec = {k: rec.get(k) for k in FIELDS}
+            line = json.dumps(rec, ensure_ascii=True, default=str) + "\n"
+            self._try(self.master_path, line)
+            phase = rec["phase"]
+            if phase in PHASE_DIRS:
+                pdir = self.case_dir / "logs" / PHASE_DIRS[phase]
+                self._try(pdir / "phase.jsonl", line)
+                self._try(pdir / "phase.log", _block(rec, tail_text))
+            return seq
+
+    def _recover(self) -> None:
+        records: list[dict[str, Any]] = []
+        try:
+            if self.master_path.exists():
+                with open(self.master_path, encoding="utf-8", errors="replace") as fh:
+                    for ln in fh:
+                        try:
+                            r = json.loads(ln)
+                        except ValueError:
+                            continue
+                        if isinstance(r, dict):
+                            records.append(r)
+        except OSError as exc:
+            self._fail(exc)
+        for r in records:
+            if isinstance(r.get("seq"), int):
+                self.last_seq = max(self.last_seq, r["seq"])
+        resolved = {r.get("action_id") for r in records
+                    if r.get("action_id") != r.get("seq")}
+        open_starts = [r for r in records
+                       if r.get("status") == "started" and r.get("action_id") == r.get("seq")
+                       and r.get("seq") not in resolved]
+        for s in open_starts:
+            t1 = _now()
+            t0 = _parse_ts(s.get("ts_start") or "")
+            rec = {k: s.get(k) for k in FIELDS if k != "seq"}
+            rec.update(action_id=s["seq"], kind="interrupted", status="interrupted", ts_end=_ts(t1),
+                       duration_s=round((t1 - t0).total_seconds(), 3) if t0 else None,
+                       error=_INTERRUPTED_ERROR, outputs=[])
+            self._write(rec)
+        header = f"===== run {self.run_id} started {_ts(_now())} =====\n"
+        for d in PHASE_DIRS.values():
+            p = self.case_dir / "logs" / d / "phase.log"
+            if p.exists():
+                self._try(p, header)
+
+    # -- public API --------------------------------------------------------
+    def start(self, phase: str, kind: str, actor: str, action: str, *, evidence_id: str | None = None,
+              tool: str = "", tool_version: str = "", command: list[str] | None = None,
+              inputs: list[str] | None = None, message: str = "", details: dict | None = None) -> Action:
+        t0 = _now()
+        rec = {
+            "ts_start": _ts(t0), "ts_end": None, "duration_s": None, "phase": phase, "kind": kind,
+            "actor": actor, "action": action, "evidence_id": evidence_id, "tool": tool,
+            "tool_version": tool_version, "command": command, "inputs": inputs, "outputs": [],
+            "status": "started", "message": message, "error": None, "details": details,
+        }
+        with self._lock:
+            seq = self._write(rec, seq_is_action=True)
+        snapshot = dict(rec, seq=seq)
+        return Action(self, snapshot, t0)
+
+    def event(self, phase: str, kind: str, actor: str, action: str, *, status: str = "done",
+              evidence_id: str | None = None, tool: str = "", tool_version: str = "",
+              command: list[str] | None = None, inputs: list[str] | None = None,
+              outputs: list[OutputFile] | None = None, message: str = "", error: str | None = None,
+              details: dict | None = None, tail_text: str | None = None) -> int:
+        ts = _ts(_now())
+        rec = {
+            "ts_start": ts, "ts_end": ts, "duration_s": 0, "phase": phase, "kind": kind, "actor": actor,
+            "action": action, "evidence_id": evidence_id, "tool": tool, "tool_version": tool_version,
+            "command": command, "inputs": inputs, "outputs": [o.to_dict() for o in outputs] if outputs else [],
+            "status": status, "message": message, "error": error, "details": details,
+        }
+        return self._write(rec, tail_text, seq_is_action=True)

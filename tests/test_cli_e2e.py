@@ -549,3 +549,29 @@ def test_layout2_full_run(env, monkeypatch):
     assert not [r for r in recs if r["action"] == "inventory"], "undeclared files"
     declared = [o for r in recs for o in (r["outputs"] or []) if o["file"] == "CASE_README.md"]
     assert declared and all(o.get("point_in_time") for o in declared)
+
+
+def test_readme_shows_interrupted_phase_not_running(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+
+    def ctrl_c(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli, "run_lead", ctrl_c)
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code != 0
+    readme = (tmp_path / "cases" / "t 1" / "CASE_README.md").read_text(encoding="utf-8")
+    assert "| analysis | interrupted |" in readme
+    assert "| reporting | not started |" in readme
+    assert "running" not in readme.split("## Evidence")[0]
+
+
+def test_readme_shows_failed_phase_after_stage_failure(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+
+    def explode(*a, **k):
+        raise RuntimeError("kaboom")
+    monkeypatch.setattr(cli, "run_pipeline", explode)
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
+    readme = (tmp_path / "cases" / "t 1" / "CASE_README.md").read_text(encoding="utf-8")
+    assert "| examination | failed |" in readme

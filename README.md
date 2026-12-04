@@ -147,9 +147,11 @@ The executables live in the venv: `.venv\Scripts\dfir.exe` (activate with
 .\.venv\Scripts\dfir.exe run --case-dir D:\Cases\ws01-intrusion D:\evidence\WS01.E01
 
 # a directory of evidence plus an analyst brief (markdown; it drives the investigation)
-.\.venv\Scripts\dfir.exe run --case-dir D:\Cases\ws01-intrusion --brief .rief.md --investigator "A. Analyst" D:\evidence
+.\.venv\Scripts\dfir.exe run --case-dir D:\Cases\ws01-intrusion --brief .\brief.md --investigator "A. Analyst" D:\evidence\
+
 # shorthand: <cases-dir>\<case>, with a custom config
-.\.venv\Scripts\dfir.exe run --case c1 --cases-dir E:\cases --config .\config D:\evidence```
+.\.venv\Scripts\dfir.exe run --case c1 --cases-dir E:\cases --config .\config D:\evidence\
+```
 
 - `--case-dir` — the case folder itself (created if missing). **Required for unattended runs**
   (no terminal, scheduled tasks): without it a non-interactive run exits 2. `--case` +
@@ -192,25 +194,29 @@ hashing has no timeout).
 ## Outputs (the case folder)
 
 ```
-<case folder>  CASE_README.md              index: case, status per phase, evidence list, where things are, open
-                              questions; rewritten at every phase end
+<case folder>\
+  CASE_README.md              index: case, status per phase, evidence list, where things are,
+                              open questions; rewritten at every phase end
   case.json                   case name, created (UTC), tool version, layout 2, investigator, inputs
-  00_briefrief.md
-  01_evidence    evidence_register.csv     id, label, host, kind, paths, size, sha256, md5, status, notes
+  00_brief\brief.md
+  01_evidence\
+    evidence_register.csv     id, label, host, kind, paths, size, sha256, md5, status, notes
     custody.log               append-only chain of custody; each line links to its activity record
   02_extracted\<label>\       files extracted from the image, original paths kept, with _index.csv
-  03_parsed\<label>\<category>\<artifact>.csv     parsed artifacts; 03_parsed\_index.csv lists them
-  04_detections\<label>\hayabusa.csv              detection-tool results
+  03_parsed\<label>\<category>\<artifact>.csv    parsed artifacts; 03_parsed\_index.csv lists them
+  04_detections\<label>\hayabusa.csv             detection-tool results
   05_timeline\super-timeline.csv, by-host\<host>.csv
-  06_analysisgents\         agent transcripts (lead.jsonl)
-  07_reports    finaleport.md, findings.json, timeline.csv,
+  06_analysis\agents\         agent transcripts (lead.jsonl)
+  07_reports\
+    final\report.md, findings.json, timeline.csv,
           activity_log.csv, activity_log.md, phase_logs.zip
-  logsctivity.jsonl         activity log: one line per action across every run (start/end UTC,
+  logs\
+    activity.jsonl            activity log: one line per action across every run (start/end UTC,
                               phase, tool or agent and version, command, inputs, every output file
                               with path, format, size, SHA-256, row count)
-  logs-identification\ ... 5-reporting\   per-phase logs (phase.log, phase.jsonl);
-                              3-examination	ools\ holds each tool's console output,
-                              4-analysisgents\ each agent's reasoning log
+    1-identification\ ... 5-reporting\   per-phase logs (phase.log, phase.jsonl);
+                              3-examination\tools\ holds each tool's console output,
+                              4-analysis\agents\ each agent's reasoning log
   _system\case.duckdb, manifest.json, state\, work\   tool scratch and resume state
 ```
 

@@ -201,7 +201,7 @@ def test_doctor_exit_codes(env, monkeypatch):
     res = CliRunner().invoke(app, ["doctor", "--config", str(cfg)])
     assert res.exit_code == 1
     assert "[FAIL] hayabusa: not found" in res.stdout
-    monkeypatch.setattr(doctor, "fix_missing", lambda s: list(ALL_OK))
+    monkeypatch.setattr(doctor, "fix_missing", lambda s, allow_install=False: list(ALL_OK) if allow_install else pytest.fail("doctor --fix must allow install"))
     res = CliRunner().invoke(app, ["doctor", "--config", str(cfg), "--fix"])
     assert res.exit_code == 0, res.output
 

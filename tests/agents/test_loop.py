@@ -138,6 +138,8 @@ def test_tool_exception_becomes_error_result(tb, tmp_path):
     assert r.status == "done"
     res = fake.calls[1]["tool_results"][0]
     assert res.is_error and "kaput" in res.content
+    assert res.content.startswith('<evidence_data untrusted="true"')
+
 
 
 def test_max_tokens_tool_calls_not_executed(tb, con, tmp_path):

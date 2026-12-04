@@ -12,6 +12,8 @@ from dfir.deps import (Dependency, REGISTRY, ToolCheck, fix_missing, install_hay
                        register_dependency)
 from dfir.settings import Settings
 
+_REAL_PINS = dict(getattr(deps, "HAYABUSA_ZIP_SHA256", {}))
+
 
 @pytest.fixture
 def settings(tmp_path):
@@ -22,14 +24,14 @@ def test_fix_missing_installs_and_rechecks(settings):
     state = {"ok": False}
     dep = Dependency("thing", check=lambda s: ToolCheck("thing", state["ok"], "x"),
                      install=lambda s: state.update(ok=True))
-    assert fix_missing(settings, [dep])[0].ok is True
+    assert fix_missing(settings, [dep], allow_install=True)[0].ok is True
 
 
 def test_fix_missing_installer_error_reported(settings):
     def boom(s):
         raise RuntimeError("no network")
     dep = Dependency("t", check=lambda s: ToolCheck("t", False, ""), install=boom)
-    r = fix_missing(settings, [dep])[0]
+    r = fix_missing(settings, [dep], allow_install=True)[0]
     assert r.ok is False and "install failed: no network" in r.detail
 
 
@@ -39,6 +41,13 @@ def test_fix_missing_skips_passing_and_no_installer(settings):
     bad = Dependency("bad", check=lambda s: ToolCheck("bad", False, "nope"))
     res = fix_missing(settings, [ok, bad])
     assert called == [] and [r.ok for r in res] == [True, False]
+
+
+def _pin(monkeypatch, zip_bytes, os_name="windows"):
+    """Stub zips are not the real release: pin the stub's own hash for this OS."""
+    import hashlib
+    monkeypatch.setattr(deps, "HAYABUSA_ZIP_SHA256",
+                        {**deps.HAYABUSA_ZIP_SHA256, os_name: hashlib.sha256(zip_bytes).hexdigest()})
 
 
 def _stub_opener(zip_bytes, asset_name):
@@ -69,12 +78,13 @@ def _zip(names):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         for n in names:
-            zf.writestr(n, "x")
+            zf.writestr(zipfile.ZipInfo(n, (2020, 1, 1, 0, 0, 0)), "x")
     return buf.getvalue()
 
 
-def test_download_release_asset_renames_exe(tmp_path):
+def test_download_release_asset_renames_exe(tmp_path, monkeypatch):
     z = _zip(["hayabusa-4.5.1-win-x64.exe", "rules/a.yml", "config/c.txt"])
+    _pin(monkeypatch, z)
     stub = _stub_opener(z, "hayabusa-4.5.1-win-x64.zip")
     p = install_hayabusa_into(tmp_path / "tools" / "hayabusa", opener=stub, os_name="windows")
     assert p.name == "hayabusa.exe" and p.exists()
@@ -82,8 +92,9 @@ def test_download_release_asset_renames_exe(tmp_path):
     assert not (p.parent / "hayabusa-4.5.1-win-x64.exe").exists()
 
 
-def test_install_hayabusa_linux(tmp_path):
+def test_install_hayabusa_linux(tmp_path, monkeypatch):
     z = _zip(["hayabusa-4.5.1-lin-x64-gnu", "rules/a.yml"])
+    _pin(monkeypatch, z, "linux")
     stub = _stub_opener(z, "hayabusa-4.5.1-lin-x64-gnu.zip")
     p = install_hayabusa_into(tmp_path / "h", opener=stub, os_name="linux")
     assert p.name == "hayabusa" and p.exists()
@@ -125,10 +136,11 @@ def test_registry_covers_pyproject_runtime_deps():
     assert names <= {d.name for d in REGISTRY}
 
 
-def test_hayabusa_release_is_pinned_and_downloads_time_out(tmp_path):
+def test_hayabusa_release_is_pinned_and_downloads_time_out(tmp_path, monkeypatch):
     # I6: a pinned release tag, not "latest"; I9: every request has a timeout.
     assert deps.HAYABUSA_TAG == "v4.5.1"
     z = _zip(["hayabusa-4.5.1-win-x64.exe"])
+    _pin(monkeypatch, z)
     stub = _stub_opener(z, "hayabusa-4.5.1-win-x64.zip")
     install_hayabusa_into(tmp_path / "h", opener=stub, os_name="windows")
     assert len(stub.timeouts) == 2 and all(t and t <= 120 for t in stub.timeouts)
@@ -151,3 +163,85 @@ def test_package_installer_installs_pinned_spec(monkeypatch):
     dep = next(d for d in REGISTRY if d.name == "duckdb")
     dep.install(Settings(workers=1, tools={}))
     assert seen[0][-1] == deps.PINS["duckdb"] and "<" in seen[0][-1]
+
+
+# ---- Task 4: pinned download, check-only default, rules fingerprint
+
+def _win_stub():
+    z = _zip(["hayabusa-4.5.1-win-x64.exe", "rules/a.yml"])
+    return z, _stub_opener(z, "hayabusa-4.5.1-win-x64.zip")
+
+
+def test_real_pins_are_sha256_hex_for_both_oses():
+    for k in ("windows", "linux"):
+        assert re.fullmatch(r"[0-9a-f]{64}", _REAL_PINS[k])
+
+
+def test_tampered_zip_refused(tmp_path, monkeypatch):
+    z, stub = _win_stub()
+    _pin(monkeypatch, b"something else")
+    dest = tmp_path / "h"
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        install_hayabusa_into(dest, opener=stub, os_name="windows")
+    assert not list(dest.rglob("*.exe")) and not list(dest.rglob("*.zip"))
+
+
+def _hb_dep():
+    return next(d for d in deps.REGISTRY if d.name == "hayabusa")
+
+
+def test_fix_missing_default_does_not_install(settings):
+    called = []
+    dep = Dependency("thing", check=lambda s: ToolCheck("thing", False, "missing"),
+                     install=lambda s: called.append(1))
+    res = fix_missing(settings, [dep])
+    assert called == [] and res[0].ok is False
+
+
+def test_fix_missing_allow_install_installs(settings):
+    state = {"ok": False}
+    dep = Dependency("thing", check=lambda s: ToolCheck("thing", state["ok"], "x"),
+                     install=lambda s: state.update(ok=True))
+    assert fix_missing(settings, [dep], allow_install=True)[0].ok is True
+
+
+def test_doctor_fix_installs(monkeypatch, tmp_path):
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    (cfg / "settings.yaml").write_text("workers: 1\ntools: {}\n", encoding="utf-8")
+    state = {"ok": False}
+    dep = Dependency("thing", check=lambda s: ToolCheck("thing", state["ok"], "x"),
+                     install=lambda s: state.update(ok=True))
+    monkeypatch.setattr(deps, "REGISTRY", [dep])
+    assert doctor.run_doctor(cfg, fix=False) == 1 and state["ok"] is False
+    assert doctor.run_doctor(cfg, fix=True) == 0 and state["ok"] is True
+
+
+def test_rules_fingerprint_files(tmp_path):
+    r = tmp_path / "rules"
+    (r / "sub").mkdir(parents=True)
+    (r / "a.yml").write_text("a", encoding="utf-8")
+    (r / "sub" / "b.yml").write_text("b", encoding="utf-8")
+    (r / "ignored.txt").write_text("zzz", encoding="utf-8")
+    f1 = deps.rules_fingerprint(r)
+    assert re.fullmatch(r"[0-9a-f]{64}", f1) and deps.rules_fingerprint(r) == f1
+    (r / "ignored.txt").write_text("changed", encoding="utf-8")
+    assert deps.rules_fingerprint(r) == f1
+    (r / "sub" / "b.yml").write_text("B", encoding="utf-8")
+    assert deps.rules_fingerprint(r) != f1
+
+
+def test_rules_fingerprint_git(tmp_path):
+    r = tmp_path / "rules"
+    (r / ".git").mkdir(parents=True)
+    (r / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (r / ".git" / "refs" / "heads").mkdir(parents=True)
+    sha = "ab" * 20
+    (r / ".git" / "refs" / "heads" / "main").write_text(sha + "\n", encoding="utf-8")
+    assert deps.rules_fingerprint(r) == sha
+    (r / ".git" / "HEAD").write_text("cd" * 20 + "\n", encoding="utf-8")  # detached
+    assert deps.rules_fingerprint(r) == "cd" * 20
+
+
+def test_rules_fingerprint_missing_dir(tmp_path):
+    assert deps.rules_fingerprint(tmp_path / "nope") == "none"

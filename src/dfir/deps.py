@@ -1,6 +1,7 @@
 """Dependency registry: every external requirement is a Dependency with a check and an optional installer."""
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import re
@@ -19,6 +20,14 @@ from dfir.settings import Settings
 
 HAYABUSA_REPO = "Yamato-Security/hayabusa"
 HAYABUSA_TAG = "v4.5.1"  # pinned release (the parser targets 4.5.1's dfir-timeline CLI)
+# SHA-256 of the official release zips for HAYABUSA_TAG, keyed by os name.  Source: the
+# per-asset `digest` GitHub publishes in the release metadata
+# (`gh api repos/Yamato-Security/hayabusa/releases/tags/v4.5.1`, assets hayabusa-4.5.1-win-x64.zip
+# and hayabusa-4.5.1-lin-x64-gnu.zip).  Update together with HAYABUSA_TAG.
+HAYABUSA_ZIP_SHA256 = {
+    "windows": "fb93b5c3c5b723d51ed1f8893354a1a8df627ced185e86d6c75e644fc9229eac",
+    "linux": "ea4db143dd51320fb9a0a9344a42305755d15a264cc2167e4c2adf6fe0f38297",
+}
 HTTP_TIMEOUT_S = 60  # per request (connect / read); never hang an unattended run
 
 # Must match pyproject.toml [project].dependencies (asserted by tests).
@@ -59,15 +68,17 @@ def register_dependency(dep: Dependency) -> None:
     REGISTRY.append(dep)
 
 
-def fix_missing(settings: Settings, deps: list[Dependency] | None = None) -> list[ToolCheck]:
-    """Run installers for failing checks, then re-check. Never raises. Returns one result per dependency."""
+def fix_missing(settings: Settings, deps: list[Dependency] | None = None, *,
+                allow_install: bool = False) -> list[ToolCheck]:
+    """Check every dependency; only with `allow_install` (doctor --fix) run installers for failing
+    ones and re-check. Never raises. Returns one result per dependency."""
     results: list[ToolCheck] = []
     for dep in list(REGISTRY if deps is None else deps):
         try:
             res = dep.check(settings)
         except Exception as e:  # noqa: BLE001
             res = ToolCheck(dep.name, False, f"check failed: {e}")
-        if not res.ok and dep.install is not None:
+        if allow_install and not res.ok and dep.install is not None:
             try:
                 dep.install(settings)
             except Exception as e:  # noqa: BLE001
@@ -124,6 +135,15 @@ def install_hayabusa_into(dest: Path, opener=urllib.request.urlopen, os_name: st
     with tempfile.TemporaryDirectory() as tmp:
         archive = download_release_asset(HAYABUSA_REPO, pattern, Path(tmp), opener=opener,
                                          tag=HAYABUSA_TAG)
+        expected = HAYABUSA_ZIP_SHA256[os_name]
+        h = hashlib.sha256()
+        with archive.open("rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+        if h.hexdigest() != expected:
+            archive.unlink(missing_ok=True)
+            raise RuntimeError(f"Hayabusa {HAYABUSA_TAG} download SHA-256 mismatch (got "
+                               f"{h.hexdigest()}, expected {expected}); refusing to install")
         with zipfile.ZipFile(archive) as zf:
             zf.extractall(dest)
     found = next(iter(sorted(dest.rglob(exe_glob))), None)
@@ -144,6 +164,58 @@ def install_hayabusa_into(dest: Path, opener=urllib.request.urlopen, os_name: st
     if os_name == "linux":
         target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return target
+
+
+# ---------------------------------------------------------------- rules fingerprint
+
+_HEX40 = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def _git_head(rules_dir: Path) -> str | None:
+    """Resolve HEAD of a git checkout by reading .git directly (no git binary needed)."""
+    git = rules_dir / ".git"
+    try:
+        if git.is_file():  # worktree/submodule pointer
+            m = re.match(r"gitdir:\s*(.+)", git.read_text(encoding="utf-8").strip())
+            if not m:
+                return None
+            git = (rules_dir / m.group(1)).resolve()
+        head = (git / "HEAD").read_text(encoding="utf-8").strip()
+        if _HEX40.fullmatch(head):
+            return head
+        ref = head.removeprefix("ref:").strip()
+        loose = git / ref
+        if loose.is_file():
+            val = loose.read_text(encoding="utf-8").strip()
+            return val if _HEX40.fullmatch(val) else None
+        packed = git / "packed-refs"
+        if packed.is_file():
+            for line in packed.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[1] == ref and _HEX40.fullmatch(parts[0]):
+                    return parts[0]
+    except OSError:
+        return None
+    return None
+
+
+def rules_fingerprint(rules_dir: Path) -> str:
+    """Identify the detection rule set: the git commit if rules_dir is a checkout, else a sha256
+    over sorted (relative path, file sha256) of every *.yml.  "none" if the directory is absent."""
+    rules_dir = Path(rules_dir)
+    if not rules_dir.is_dir():
+        return "none"
+    if (rules_dir / ".git").exists():
+        head = _git_head(rules_dir)
+        if head:
+            return head
+    outer = hashlib.sha256()
+    for f in sorted(rules_dir.rglob("*.yml"), key=lambda x: x.relative_to(rules_dir).as_posix()):
+        if not f.is_file():
+            continue
+        outer.update(f.relative_to(rules_dir).as_posix().encode("utf-8") + b"\0")
+        outer.update(hashlib.sha256(f.read_bytes()).hexdigest().encode("ascii") + b"\n")
+    return outer.hexdigest()
 
 
 # ---------------------------------------------------------------- built-in entries

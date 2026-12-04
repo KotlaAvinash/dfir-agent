@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ..activity import ActivityLog, describe_file
 from ..llm.types import ChatModel, ModelError, ToolCall, ToolResult, Turn
-from .tools import ToolBox
+from .tools import ToolBox, _wrap
 
 WRAPUP_TEXT = "Step budget reached. Record any remaining findings now, then give your final summary."
 CONTINUE_TEXT = ("Your last response was cut off at the output limit and any tool calls in it were "
@@ -27,7 +27,7 @@ def _run_tool(toolbox: ToolBox, call: ToolCall) -> ToolResult:
     try:
         return toolbox.call(call)
     except Exception as e:  # ToolBox.call should never raise; guard anyway
-        return ToolResult(call.id, f"tool error: {type(e).__name__}: {e}", True)
+        return ToolResult(call.id, _wrap(call.name, f"tool error: {type(e).__name__}: {e}"), True)
 
 
 def _run_tools(toolbox: ToolBox, calls: list[ToolCall], obs: "_Obs") -> list[ToolResult]:

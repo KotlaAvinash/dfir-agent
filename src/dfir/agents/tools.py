@@ -39,6 +39,7 @@ _CLOSE_TAG = re.compile(r"<\s*/\s*evidence_data", re.I)
 def _wrap(tool: str, text: str) -> str:
     """Mark tool output as untrusted case data; the data cannot close the wrapper."""
     safe = _CLOSE_TAG.sub(r"<\\/evidence_data", text)
+    tool = re.sub(r"[^\w.-]", "_", tool)  # tool name may be model-supplied (unknown-tool path)
     return f'<evidence_data untrusted="true" tool="{tool}">\n{safe}\n</evidence_data>'
 
 

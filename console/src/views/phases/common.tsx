@@ -94,7 +94,7 @@ export const baseName = (p: string): string => p.split(/[\\/]/).pop() || p;
  */
 export function shellWord(a: string): string {
   if (a !== "" && /^[A-Za-z0-9_./:\\=-]+$/.test(a)) return a;
-  return `'${a.replace(/'/g, "''")}'`;
+  return `'${a.replace(/['‘’‚‛]/g, (c) => c + c)}'`;
 }
 
 /**

@@ -532,6 +532,13 @@ describe("shell-safe copied commands (PowerShell)", () => {
     expect(commandLine(["tool", "-x", "D:/a b/$MFT"])).toBe("tool -x 'D:/a b/$MFT'");
   });
 
+  it("doubles every character PowerShell treats as a single quote", () => {
+    for (const q of ["‘", "’", "‚", "‛"]) {
+      expect(shellWord(`Bob${q}s; calc`)).toBe(`'Bob${q}${q}s; calc'`);
+      expect(shellWord(`x${q}`)).toBe(`'x${q}${q}'`);
+    }
+  });
+
   it("quotes the case folder and question id in the dfir answer command", async () => {
     caseDetailPatch = { case_dir: "C:/cases/o'brien & co" };
     await openPhase(/identification/i);

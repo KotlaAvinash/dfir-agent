@@ -9,6 +9,10 @@ steps:
     parser: dissect_evtx_extract
     needs: []
     tier: fast
+  - id: extract_triage
+    parser: extract_triage
+    needs: []
+    tier: fast
   - id: dissect_windows
     parser: dissect_windows
     needs: []

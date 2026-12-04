@@ -108,8 +108,9 @@ def test_item_without_playbook_has_no_steps(env):
 
 def test_default_playbook_loads():
     pb = load_playbook("windows_disk")
-    assert [s.id for s in pb.steps] == ["hash", "dissect_evtx_extract", "dissect_windows", "hayabusa"]
-    assert pb.steps[3].needs == ["dissect_evtx_extract"]
+    assert [s.id for s in pb.steps] == ["hash", "dissect_evtx_extract", "extract_triage", "dissect_windows",
+                                       "hayabusa"]
+    assert pb.steps[4].needs == ["dissect_evtx_extract"]
     assert pb.steps[0].timeout_s is None  # hashing a huge image is never killed
     assert pb.steps[1].timeout_s == runner.USE_SETTINGS
     import dfir.parsers  # noqa: F401
@@ -416,3 +417,49 @@ def test_hash_outputs_converts_undeclared_entries(tmp_path):
     runner._hash_outputs(out)
     assert [type(o) for o in out.outputs] == [OutputFile, OutputFile, dict]
     assert out.outputs[0].format == "unknown" and out.outputs[0].sha256 == hashlib.sha256(b"x").hexdigest()
+
+
+def test_extract_dir_set_from_label(env):
+    case, manifest, settings, con, pbdir, _ = env
+    manifest.items[0].label = "E001_HOST1"
+    _write_pb(pbdir, "t", [("c", "ctx_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    art = case.load_state("artifacts")["E001"]["c"]
+    assert art["extract_dir"] == str(case.extracted_dir / "E001_HOST1")
+    manifest.items[0].label = None  # old manifests: fall back to the evidence id
+    case.save_state("steps", {})
+    run_pipeline(case, manifest, settings, con)
+    assert case.load_state("artifacts")["E001"]["c"]["extract_dir"] == str(case.extracted_dir / "E001")
+
+
+def test_extraction_steps_merge_index_and_load_artifacts(env):
+    import csv
+    case, manifest, settings, con, pbdir, _ = env
+    manifest.items[0].label = "E001_HOST1"
+    _write_pb(pbdir, "t", [("ex_a", "index_parser", []), ("ex_b", "index_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    idx = case.extracted_dir / "E001_HOST1" / "_index.csv"
+    rows = list(csv.DictReader(idx.open(encoding="utf-8")))
+    assert sorted((r["step"], r["path_in_image"]) for r in rows) == [("ex_a", "C:/ex_a.bin"),
+                                                                    ("ex_b", "C:/ex_b.bin")]
+    assert con.execute("select count(*) from artifacts where evidence_id='E001'").fetchone()[0] == 2
+    # rerun one step: no duplicates anywhere
+    case.save_state("steps", {"E001": {"ex_b": {"status": "done", "notes": []}}})
+    run_pipeline(case, manifest, settings, con)
+    assert len(list(csv.DictReader(idx.open(encoding="utf-8")))) == 2
+    assert con.execute("select count(*) from artifacts where evidence_id='E001'").fetchone()[0] == 2
+
+
+def test_forget_evidence_removes_read_only_extracted_tree(env):
+    import os
+    import stat
+    case = env[0]
+    d = case.extracted_dir / "E001_HOST1" / "C" / "Windows"
+    d.mkdir(parents=True)
+    f = d / "SYSTEM"
+    f.write_bytes(b"x")
+    os.chmod(f, stat.S_IREAD)
+    keep = case.extracted_dir / "E002_OTHER"
+    keep.mkdir()
+    runner.forget_evidence(case, "E001", "E001_HOST1")
+    assert not (case.extracted_dir / "E001_HOST1").exists() and keep.is_dir()

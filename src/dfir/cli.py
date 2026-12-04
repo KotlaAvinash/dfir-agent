@@ -367,7 +367,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
                                    evidence_id=eid,
                                    outputs=[f"size:{it.size}", f"mtime_ns:{it.mtime_ns}"],
                                    activity_seq=chg_seq)
-                    forget_evidence(the_case, eid)
+                    forget_evidence(the_case, eid, it.label)
                     delete_evidence_rows(con, eid)
                     _say(f"[intake] {eid} {it.path.name} changed since last run: re-hashing and re-parsing")
             finally:

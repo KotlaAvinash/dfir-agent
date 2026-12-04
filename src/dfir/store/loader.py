@@ -180,6 +180,7 @@ def delete_evidence_rows(con: duckdb.DuckDBPyConnection, evidence_id: str) -> No
                        (SELECT id FROM events WHERE evidence_id = ?)""", [evidence_id])
         con.execute("DELETE FROM events WHERE evidence_id = ?", [evidence_id])
         con.execute("DELETE FROM detections WHERE evidence_id = ?", [evidence_id])
+        con.execute("DELETE FROM artifacts WHERE evidence_id = ?", [evidence_id])
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")

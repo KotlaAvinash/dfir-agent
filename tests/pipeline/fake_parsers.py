@@ -81,6 +81,7 @@ class CtxParser:
 
     def run(self, item, ctx):
         return StepOutput("done", None, {"work_dir": str(ctx.work_dir), "case_dir": str(ctx.case_dir),
+                                         "extract_dir": str(ctx.extract_dir),
                                          "dep": ctx.dep_artifacts}, [])
 
 
@@ -118,3 +119,21 @@ class BadLogParser(LoggingParser):
 
     name = "badlog_parser"
     log_bytes = b"ok line\n\xff\xfe bad\n"
+
+
+@register
+class IndexParser:
+    """Extraction-style step: one file under extract_dir plus its index_part.csv row."""
+
+    name = "index_parser"
+
+    def run(self, item, ctx: StepContext) -> StepOutput:
+        from dfir.store.artifacts import write_index_part
+
+        ctx.extract_dir.mkdir(parents=True, exist_ok=True)
+        f = ctx.extract_dir / f"{ctx.work_dir.name}.bin"
+        f.write_bytes(b"data")
+        write_index_part(ctx.work_dir / "index_part.csv", [{
+            "path_in_image": f"C:/{f.name}", "extracted_path": str(f), "size_bytes": "4",
+            "sha256": "ab" * 32, "status": "done", "reason": "", "step": "ignored"}])
+        return StepOutput("done", None, {"extracted_index": str(ctx.work_dir / "index_part.csv")}, [])

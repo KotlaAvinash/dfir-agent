@@ -6,6 +6,26 @@ from pathlib import Path
 import yaml
 
 
+DEFAULT_TRIAGE_TARGETS = [
+    "Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}",
+    "Windows/AppCompat/Programs/Amcache.hve",
+    "Users/*/NTUSER.DAT",
+    "Users/*/AppData/Local/Microsoft/Windows/UsrClass.dat",
+    "Windows/Prefetch/*.pf",
+    "Windows/System32/sru/SRUDB.dat",
+    "$MFT",
+    "Users/*/AppData/Roaming/Microsoft/Windows/Recent/*.lnk",
+    "Users/*/AppData/Roaming/Microsoft/Windows/Recent/AutomaticDestinations/*",
+    "Users/*/AppData/Roaming/Microsoft/Windows/Recent/CustomDestinations/*",
+    "Windows/System32/Tasks/**",
+    "Users/*/AppData/Local/Google/Chrome/User Data/*/{History,Cookies,Web Data,Login Data}",
+    "Users/*/AppData/Local/Microsoft/Edge/User Data/*/{History,Cookies,Web Data}",
+    "Users/*/AppData/Roaming/Mozilla/Firefox/Profiles/*/places.sqlite",
+    "Users/*/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt",
+    "Windows/System32/wbem/Repository/*",
+]
+
+
 @dataclass
 class Settings:
     workers: int
@@ -17,6 +37,9 @@ class Settings:
     step_timeout_s: int = 7200
     cases_root: Path | None = None
     probe_timeout_s: int = 120
+    triage_targets: list[str] = field(default_factory=lambda: list(DEFAULT_TRIAGE_TARGETS))
+    extract_max_bytes: dict[str, int] = field(
+        default_factory=lambda: {"$MFT": 4294967296, "*": 2147483648})
 
 
 def load_settings(path: Path) -> Settings:

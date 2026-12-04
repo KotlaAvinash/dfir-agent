@@ -7,12 +7,17 @@ report is always attempted.
 """
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
 from typing import Callable, Optional
 
 import typer
 
 from dfir import deps
+from dfir.activity import PHASE_DIRS, ActivityLog, Action, describe_file, new_run_id
+from dfir.activity_export import (export_csv, export_md, inventory_undeclared, logged_paths,
+                                  read_activity, zip_phase_logs)
 from dfir.agents.lead import run_lead
 from dfir.agents.loop import AgentResult
 from dfir.case import Case
@@ -58,6 +63,28 @@ def _data_fingerprint(con, records: list[StepRecord], brief: str) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+_STAGE_PHASE = {"case": "system", "deps": "system", "intake": "identification",
+                "hash": "preservation", "pipeline": "examination", "lead": "analysis",
+                "verify": "reporting", "report": "reporting"}
+_ACTOR = "system:dfir"
+
+
+def _existing_run_ids(path: Path) -> set[str]:
+    ids: set[str] = set()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and isinstance(r.get("run_id"), str):
+                    ids.add(r["run_id"])
+    except OSError:
+        pass
+    return ids
+
+
 @app.command()
 def run(
     evidence: list[Path] = typer.Argument(..., help="Evidence files or directories (read-only)."),
@@ -95,6 +122,49 @@ def run(
     custody = Custody(the_case.custody_path)
     limitations: list[str] = []
 
+    def on_log_error(msg: str) -> None:
+        print(msg, file=sys.stderr)
+        if not any(l.startswith("activity log write failed") for l in limitations):
+            limitations.append(msg)  # once per run
+
+    activity = ActivityLog(the_case.dir, new_run_id(_existing_run_ids(the_case.dir / "activity.jsonl")),
+                           on_error=on_log_error)
+    exit_code = 0
+    interrupted: str | None = None
+    phases: dict[str, Action] = {}
+    try:
+        _execute(evidence, case, brief_text, config, settings, the_case, custody, activity, limitations, phases)
+    except typer.Exit as e:
+        exit_code = e.exit_code
+        raise
+    except KeyboardInterrupt:
+        exit_code, interrupted = 130, "KeyboardInterrupt"
+        raise
+    except BaseException as e:
+        exit_code = 1
+        if not isinstance(e, Exception):  # SystemExit / GeneratorExit: stopped, not failed
+            interrupted = type(e).__name__
+        raise
+    finally:
+        status = "interrupted" if interrupted else "failed" if exit_code else "done"
+        for name, act in list(phases.items()):  # a phase left open by an early exit
+            act.finish(status, error=interrupted)
+        activity.event("system", "run_finished", _ACTOR, "run", status=status,
+                       error=interrupted, details={"exit_code": exit_code})
+
+
+def _execute(evidence, case, brief_text, config, settings, the_case, custody, activity, limitations,
+             phases: dict) -> None:
+    def begin(phase: str, **kw) -> None:
+        phases[phase] = activity.start(phase, "phase_started", _ACTOR, phase, **kw)
+
+    def end(phase: str, status: str = "done", **kw) -> None:
+        act = phases.pop(phase, None)
+        if act is not None:
+            act.finish(status, **kw)
+
+    failed_stages: set[str] = set()
+
     def stage(name: str, fn: Callable[[], object], default=None):
         _say(f"[{name}] start")
         try:
@@ -103,8 +173,11 @@ def run(
             msg = f"stage {name} failed: {type(e).__name__}: {e}"
             _say(f"[{name}] FAILED: {type(e).__name__}: {e}")
             limitations.append(msg)
+            failed_stages.add(name)
+            seq = activity.event(_STAGE_PHASE.get(name, "system"), "stage_failed", _ACTOR, name,
+                                 status="failed", error=f"{type(e).__name__}: {e}")
             try:
-                custody.record("stage_failed", args=[name, f"{type(e).__name__}: {e}"])
+                custody.record("stage_failed", args=[name, f"{type(e).__name__}: {e}"], activity_seq=seq)
             except Exception:  # noqa: BLE001
                 pass
             return default
@@ -113,8 +186,15 @@ def run(
     def open_case() -> None:
         if brief_text is not None:
             the_case.set_brief(brief_text)
+        seq = activity.event(
+            "system", "case_opened", _ACTOR, "case_opened", message=f"case {case}",
+            inputs=[{"path": str(p)} for p in evidence],
+            outputs=[describe_file(the_case.brief_path, "md")] if brief_text is not None else [])
         custody.record("case_opened", tool="dfir", args=[case, *(str(p) for p in evidence)],
-                       outputs=[str(the_case.brief_path)] if brief_text is not None else [])
+                       outputs=[str(the_case.brief_path)] if brief_text is not None else [],
+                       activity_seq=seq)
+        activity.event("system", "run_started", _ACTOR, "run", message=f"run {activity.run_id}",
+                       details={"case": case, "evidence": [str(p) for p in evidence]})
         _say(f"[case] {the_case.dir}")
 
     stage("case", open_case)
@@ -133,27 +213,55 @@ def run(
         existing = Manifest.load(the_case.manifest_path) if the_case.manifest_path.exists() else None
         manifest = build_manifest(list(evidence), existing=existing)
         manifest.save(the_case.manifest_path)
+        man_seq = activity.event("identification", "artifact_written", "system:intake", "manifest",
+                                 outputs=[describe_file(the_case.manifest_path, "json")],
+                                 message="evidence manifest saved")
+        for it in manifest.items:
+            reason = "; ".join(it.notes) or it.status
+            details = {"kind": it.kind, "encrypted": it.encrypted, "notes": list(it.notes),
+                       "playbook": it.playbook, "status": it.status, "size": it.size,
+                       "segments": [s.name for s in it.segments]}
+            hint = getattr(it, "os_hint", None)
+            if hint:
+                details["os_hint"] = hint
+            activity.event("identification", "step_finished", "system:intake", "identify",
+                           evidence_id=it.evidence_id,
+                           inputs=[{"path": str(it.path), "evidence_id": it.evidence_id}], details=details,
+                           message=f"{it.path.name} → {it.kind} → {it.playbook or reason}")
+        end("identification", details={
+            "items": len(manifest.items),
+            "routed": sum(1 for i in manifest.items if i.playbook is not None),
+            "unsupported": sum(1 for i in manifest.items if i.status == "unsupported"),
+            "encrypted": sum(1 for i in manifest.items if i.encrypted or i.status == "encrypted")})
         if manifest.changed:
             con = open_store(the_case.db_path)
             try:
                 for eid in manifest.changed:
                     it = manifest.get(eid)
+                    chg_seq = activity.event(
+                        "preservation", "artifact_written", "system:intake", "evidence_changed",
+                        evidence_id=eid, status="done",
+                        message=f"{it.path.name} changed since last run",
+                        details={"new_size": it.size, "mtime_ns": it.mtime_ns})
                     custody.record("evidence_changed", tool="dfir", args=[eid, it.path.name],
                                    evidence_id=eid,
-                                   outputs=[f"size:{it.size}", f"mtime_ns:{it.mtime_ns}"])
+                                   outputs=[f"size:{it.size}", f"mtime_ns:{it.mtime_ns}"],
+                                   activity_seq=chg_seq)
                     forget_evidence(the_case, eid)
                     delete_evidence_rows(con, eid)
                     _say(f"[intake] {eid} {it.path.name} changed since last run: re-hashing and re-parsing")
             finally:
                 con.close()
         custody.record("intake", tool="dfir", args=[str(p) for p in evidence],
-                       outputs=[str(the_case.manifest_path)])
+                       outputs=[str(the_case.manifest_path)], activity_seq=man_seq)
         for it in manifest.items:
             _say(f"[intake] {it.evidence_id} {it.path.name} {it.kind} {it.status}"
                  + (f" -> {it.playbook}" if it.playbook else ""))
         return manifest
 
+    begin("identification")
     manifest: Manifest = stage("intake", intake, default=None) or Manifest([])
+    end("identification", "failed" if "intake" in failed_stages else "done")  # no-op once finished
 
     def hash_unplaybooked() -> None:
         """Spec 5.2: every item is hashed at intake. Playbook items get the pipeline's parallel
@@ -162,30 +270,46 @@ def run(
         for it in manifest.items:
             if it.playbook is not None or it.sha256 is not None:
                 continue
+            files = [it.path, *it.segments]
+            act = activity.start("preservation", "step_started", "tool:dfir-hash", "hash",
+                                 evidence_id=it.evidence_id, tool="dfir-hash", tool_version="1",
+                                 inputs=[{"path": str(f), "evidence_id": it.evidence_id} for f in files],
+                                 message=f"hash {it.path.name}")
             try:
-                sha256, md5 = hash_files([it.path, *it.segments])
+                sha256, md5 = hash_files(files)
             except Exception as e:  # noqa: BLE001
                 msg = f"hash {it.evidence_id} ({it.path.name}) failed: {type(e).__name__}: {e}"
                 _say(f"[hash] {msg}")
                 limitations.append(msg)
+                act.finish("failed", error=f"{type(e).__name__}: {e}")
                 continue
+            except BaseException as e:  # Ctrl-C: every start gets a finish
+                act.finish("interrupted", error=type(e).__name__)
+                raise
+            hash_seq = act.finish("done", details={"bytes": it.size, "sha256": sha256, "md5": md5,
+                                                   "segments": len(files)})
             it.sha256, it.md5 = sha256, md5
             changed = True
             custody.record("hash", tool="dfir-hash", tool_version="1", args=[it.path.name],
                            input_sha256=sha256, outputs=[f"sha256:{sha256}", f"md5:{md5}"],
                            evidence_id=it.evidence_id, sha256=sha256, md5=md5,
                            command=["dfir-hash", "sha256+md5", str(it.path),
-                                    *(str(s) for s in it.segments)])
+                                    *(str(s) for s in it.segments)],
+                           activity_seq=hash_seq)
             _say(f"[hash] {it.evidence_id} {it.path.name} sha256={sha256}")
         if changed:
             manifest.save(the_case.manifest_path)
+            activity.event("preservation", "artifact_written", "system:intake", "manifest",
+                           outputs=[describe_file(the_case.manifest_path, "json")],
+                           message="manifest updated with intake hashes")
 
+    begin("preservation")  # stays open: the pipeline's hash steps log under it too
     stage("hash", hash_unplaybooked)
 
     def pipeline() -> list[StepRecord]:
         con = open_store(the_case.db_path)
         try:
-            records = run_pipeline(the_case, manifest, settings, con)
+            records = run_pipeline(the_case, manifest, settings, con, activity=activity)
         finally:
             con.close()
         for r in records:
@@ -193,13 +317,18 @@ def run(
                  + (f" ({'; '.join(r.notes)})" if r.notes and r.status != "done" else ""))
         return records
 
+    begin("examination")
     records: list[StepRecord] = stage("pipeline", pipeline, default=None) or []
+    end("examination", "failed" if "pipeline" in failed_stages else "done",
+        details={"steps": len(records)})
+    end("preservation", "failed" if "hash" in failed_stages else "done")
 
     try:  # make sure the schema exists even if the pipeline stage failed early
         open_store(the_case.db_path).close()
         con = open_agent_store(the_case.db_path)
     except Exception as e:  # noqa: BLE001
         _say(f"error: cannot open case store: {type(e).__name__}: {e}")
+        _log_db(the_case, activity, phases)
         raise typer.Exit(1)
     try:
         def lead() -> AgentResult:
@@ -212,38 +341,129 @@ def run(
                 return AgentResult("skipped", prev.get("final_text", ""), 0,
                                    "lead skipped: no new data since last run")
             rnd = 1 + (con.execute("SELECT coalesce(max(round), 0) FROM findings").fetchone()[0] or 0)
-            res = run_lead(the_case, manifest, records, con, make_router(config), settings, round=rnd)
+            res = run_lead(the_case, manifest, records, con, make_router(config), settings, round=rnd,
+                           activity=activity)
             the_case.save_state("lead", {"status": res.status, "fingerprint": fp, "round": rnd,
                                          "final_text": res.final_text})
             return res
 
+        begin("analysis")
         lead_res: AgentResult = stage("lead", lead, default=None) or AgentResult(
             "failed", "", 0, "lead stage raised (see limitations)")
+        end("analysis", "failed" if "lead" in failed_stages else "done",
+            message=f"lead {lead_res.status}")
         _say(f"[lead] {lead_res.status} after {lead_res.steps} step(s)"
              + (f": {lead_res.error}" if lead_res.error else ""))
 
-        summary = stage("verify", lambda: verify_findings(con))
+        begin("reporting")
+        summary = stage("verify", lambda: verify_findings(con, activity))
         if summary is not None:
             _say(f"[verify] {summary.verified} verified, {summary.rejected} rejected")
 
         _say("[report] start")
+        report_seqs: dict = {}
         try:
-            paths = write_report(the_case, manifest, records, lead_res, con, extra_limitations=limitations)
+            paths = write_report(the_case, manifest, records, lead_res, con, extra_limitations=limitations,
+                                 activity=activity, seqs=report_seqs)
         except Exception as e:  # noqa: BLE001
             _say(f"[report] FAILED: {type(e).__name__}: {e}")
+            activity.event("reporting", "stage_failed", _ACTOR, "report", status="failed",
+                           error=f"{type(e).__name__}: {e}")
             raise typer.Exit(1)
     finally:
-        con.close()
+        try:
+            con.close()
+        finally:
+            _log_db(the_case, activity, phases)  # final DB state, also when lead/verify/report failed
 
     report_md = next((p for p in paths if p.suffix == ".md"), None)
     if report_md is None:
         _say("[report] FAILED: report.md could not be written")
         raise typer.Exit(1)
     try:
-        custody.record("report", tool="dfir", outputs=[str(p) for p in paths])
+        custody.record("report", tool="dfir", outputs=[str(p) for p in paths],
+                       activity_seq=report_seqs.get(report_md))
     except Exception:  # noqa: BLE001
         pass
+    _write_activity_exports(the_case, activity)
+    end("reporting")
+    _log_inventory(the_case, activity)
     typer.echo(str(report_md.resolve()))
+
+
+def _log_db(the_case: Case, activity: ActivityLog, phases: dict) -> None:
+    """Declare case.duckdb once every connection is closed (an open DB can't be hashed on
+    Windows, and lead/verify write to it after the pipeline). Logged under reporting while
+    that phase is open, else under system (an early exit: no orphan reporting record)."""
+    if the_case.db_path.exists():
+        activity.event("reporting" if "reporting" in phases else "system", "artifact_written",
+                       "system:store", "db", outputs=[describe_file(the_case.db_path, "duckdb")])
+
+
+def _write_activity_exports(the_case: Case, activity: ActivityLog) -> None:
+    """Reporting-phase tail: declare state files, write the three activity exports and declare
+    every log file. Never raises (logging must not abort a run)."""
+    state = sorted(p for p in the_case.state_dir.glob("*.json") if p.is_file())
+    if state:
+        activity.event("reporting", "artifact_written", _ACTOR, "state",
+                       outputs=[describe_file(p, "json") for p in state], message="case state files")
+    rdir = the_case.report_dir
+    exports = [("activity_log.csv", "csv", export_csv), ("activity_log.md", "md", export_md),
+               ("phase_logs.zip", "zip", zip_phase_logs)]  # zip last: it holds the other two's records
+    for name, fmt, fn in exports:
+        out = rdir / name
+        try:
+            n = fn(the_case.dir, out)
+        except Exception as e:  # noqa: BLE001
+            _say(f"[report] {name} FAILED: {type(e).__name__}: {e}")
+            activity.event("reporting", "stage_failed", _ACTOR, "export", status="failed",
+                           error=f"{name}: {type(e).__name__}: {e}")
+            continue
+        f = describe_file(out, fmt, rows=n if isinstance(n, int) else None)
+        f.point_in_time = True
+        activity.event("reporting", "artifact_written", "system:report", "export", outputs=[f],
+                       details={"point_in_time": True,
+                                "note": "snapshot of the activity log as of this record; the log "
+                                        "continues after it"})
+    try:
+        logs: list = []
+        for ph, d in PHASE_DIRS.items():
+            pdir = the_case.dir / "logs" / d
+            for name, fmt in (("phase.log", "text"), ("phase.jsonl", "jsonl")):
+                if (pdir / name).is_file():
+                    f = describe_file(pdir / name, fmt)
+                    f.point_in_time = ph == "reporting"  # this record itself is appended to it
+                    logs.append(f)
+        for sub in ("3-examination/tools", "4-analysis/agents"):
+            logs += [describe_file(p, "text") for p in sorted((the_case.dir / "logs" / sub).glob("*.log"))
+                     if p.is_file()]
+        if the_case.custody_path.is_file():
+            f = describe_file(the_case.custody_path, "jsonl")
+            f.point_in_time = True
+            logs.append(f)
+    except Exception as e:  # noqa: BLE001
+        activity.report_failure(e)
+        return
+    activity.event("reporting", "artifact_written", _ACTOR, "logs", outputs=logs,
+                   message="phase, tool and agent logs and the custody log",
+                   details={"point_in_time": True,
+                            "note": "point-in-time: logs/5-reporting/phase.log and phase.jsonl get "
+                                    "this run's later reporting records and custody.log continues "
+                                    "on later runs, so their size/sha256 describe them as of this "
+                                    "record"})
+
+
+def _log_inventory(the_case: Case, activity: ActivityLog) -> None:
+    """Last record before run_finished: any case file no record declares (should be none)."""
+    try:
+        found = inventory_undeclared(the_case.dir, logged_paths(read_activity(the_case.dir)))
+    except Exception as e:  # noqa: BLE001
+        activity.report_failure(e)
+        return
+    if found:
+        _say(f"[report] {len(found)} undeclared file(s) in the case directory (see activity log)")
+        activity.event("system", "artifact_written", _ACTOR, "inventory", outputs=found,
+                       message=f"{len(found)} undeclared file(s)", details={"undeclared": True})
 
 
 @app.command()

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from dfir.activity import OutputFile
 from dfir.intake.manifest import EvidenceItem
 from dfir.settings import Settings
 
@@ -26,6 +27,10 @@ class StepOutput:
     tool: str = ""
     tool_version: str = ""
     command: list[str] = field(default_factory=list)  # real command line / API call (custody)
+    # Files the step wrote, with the format declared by the writer (sha256/size are filled in
+    # the step process before the result is sent; the parent never hashes them).
+    outputs: list[OutputFile] = field(default_factory=list)
+    log_file: Path | None = None  # the tool's raw console log in the work dir
 
 
 class Parser(Protocol):

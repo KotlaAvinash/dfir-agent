@@ -188,7 +188,10 @@ hashing has no timeout).
 | `report\report.md` | executive summary, evidence table with hashes, verified findings with cited events, detection summary, limitations |
 | `report\findings.json` | verified findings with their events |
 | `report\timeline.csv` | cited events in time order |
-| `custody.log` | append-only JSON-lines chain of custody (intake, hashes, every tool run with command line, version, timestamps, outputs) |
+| `activity.jsonl` | **activity log** — one line per action across every run: start/end time (UTC), phase, tool or agent and version, exact command, inputs, and every output file with its path, folder, format, size, SHA-256 and row count |
+| `logs\1-identification\` … `logs\5-reporting\` | **per-phase logs**: `phase.log` (readable, detailed block per action) and `phase.jsonl`; `3-examination\tools\` holds each tool's full console output, `4-analysis\agents\` each agent's step-by-step reasoning log |
+| `report\activity_log.csv`, `report\activity_log.md`, `report\phase_logs.zip` | the activity log exported as a spreadsheet and a per-phase table, and all phase logs zipped for hand-over |
+| `custody.log` | append-only JSON-lines chain of custody (intake, hashes, every tool run with command line, version, timestamps, outputs); each line links to its activity record (`activity_seq`) |
 | `manifest.json` | evidence items: ids, kind, size, mtime, sha256/md5, status |
 | `agents\lead.jsonl` | full lead-agent transcript (model turns, tool calls and results) |
 | `case.duckdb` | the case store (events, detections, findings) |

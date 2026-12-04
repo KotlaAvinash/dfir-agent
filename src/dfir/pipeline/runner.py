@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import importlib
 import multiprocessing as mp
+import os
+import shutil
 import time
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import dfir.parsers  # noqa: F401  (registers built-in parsers)
+from dfir.activity import Action, ActivityLog, OutputFile, describe_file
 from dfir.case import Case
 from dfir.custody import Custody
 from dfir.intake.manifest import EvidenceItem, Manifest
@@ -26,6 +29,8 @@ from dfir.store.loader import delete_rows, load_rows
 _OK = ("done", "partial")
 _POLL_S = 0.02
 _STARTUP_GUARD_S = 120  # spawn + imports must finish within this, no 'started' otherwise
+_TAIL_LINES = 50
+_TAIL_BYTES = 64 * 1024
 
 
 @dataclass
@@ -45,11 +50,47 @@ def _child(conn, parser_name: str, module: str, item: EvidenceItem, ctx: StepCon
             importlib.import_module(module)
         parser = get_parser(parser_name)
         conn.send(("started", None))  # imports done: the parent starts the step clock now
-        conn.send(("ok", parser.run(item, ctx)))
+        out = parser.run(item, ctx)
+        _hash_outputs(out)
+        conn.send(("ok", out))
     except BaseException as e:  # noqa: BLE001
         conn.send(("err", f"{type(e).__name__}: {e}"))
     finally:
         conn.close()
+
+
+def _hash_outputs(out: StepOutput) -> None:
+    """Fill size/sha256 of declared outputs here, in the step process (never in the parent).
+    The rows file is JSONL by the StepOutput contract, so it is declared even if the parser didn't."""
+    filled: list = []
+    for o in getattr(out, "outputs", None) or []:
+        try:
+            if isinstance(o, OutputFile) and not o.sha256:
+                o = describe_file(Path(o.path), o.format, o.rows)
+            elif isinstance(o, (str, os.PathLike)):  # undeclared format: still describe it
+                o = describe_file(Path(o), "unknown")
+        except Exception:  # noqa: BLE001 - the activity log converts what is left
+            pass
+        filled.append(o)
+    rows_file = getattr(out, "rows_file", None)
+    if rows_file and Path(rows_file).is_file():
+        rp = str(Path(rows_file).resolve())
+        if not any(isinstance(o, OutputFile) and o.path == rp for o in filled):
+            filled.append(describe_file(Path(rows_file), "jsonl"))
+    out.outputs = filled
+
+
+def _tail(path: Path, n: int = _TAIL_LINES) -> str:
+    """Last ``n`` lines of a (possibly huge, possibly non-UTF-8) file."""
+    with open(path, "rb") as fh:
+        fh.seek(0, 2)
+        size = fh.tell()
+        fh.seek(max(0, size - _TAIL_BYTES))
+        data = fh.read()
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if size > _TAIL_BYTES and lines:
+        lines = lines[1:]  # first line is probably cut
+    return "\n".join(lines[-n:])
 
 
 def _now() -> str:
@@ -73,8 +114,12 @@ def forget_evidence(case: Case, evidence_id: str) -> None:
             case.save_state(name, state)
 
 
-def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> list[StepRecord]:
+def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
+                 activity: ActivityLog | None = None) -> list[StepRecord]:
+    """Run every playbook step. With ``activity``, each step is also written to the activity
+    log (start when the child signals 'started', finish with outputs and the tool log tail)."""
     custody = Custody(case.custody_path)
+    actions: dict[tuple[str, str], Action] = {}
     steps_state: dict = case.load_state("steps")
     art_state: dict = case.load_state("artifacts")
     playbooks: dict[str, Playbook] = {}
@@ -97,6 +142,10 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
                 records[key] = StepRecord(item.evidence_id, st.id, prev["status"],
                                           list(prev.get("notes", [])))
                 arts[key] = art_state.get(item.evidence_id, {}).get(st.id, {})
+                if activity is not None:  # the new run's view shows every step, reused ones too
+                    activity.event("preservation" if st.parser == "hash" else "examination",
+                                   "step_finished", f"tool:{st.parser}", st.id, status=prev["status"],
+                                   evidence_id=item.evidence_id, message="reused from earlier run")
             else:
                 todo[key] = (item, st)
 
@@ -115,46 +164,114 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
             arts[key] = artifacts
         persist(key, rec, artifacts if status in _OK else None)
 
+    def phase_of(st) -> str:
+        return "preservation" if st.parser == "hash" else "examination"
+
+    def act_start(key, item, st) -> Action | None:
+        if activity is None:
+            return None
+        if key not in actions:
+            if st.parser == "hash":  # the hash covers the image and every segment
+                inputs = [{"path": str(f), "evidence_id": item.evidence_id}
+                          for f in (item.path, *item.segments)]
+            else:
+                inputs = [{"path": str(item.path), "evidence_id": item.evidence_id, "sha256": item.sha256}]
+            actions[key] = activity.start(
+                phase_of(st), "step_started", f"tool:{st.parser}", st.id, evidence_id=item.evidence_id,
+                inputs=inputs)
+        return actions[key]
+
+    def seq_kw(seq: int | None) -> dict:
+        return {} if seq is None else {"activity_seq": seq}
+
+    def copy_tool_log(key, out: StepOutput) -> tuple[list[OutputFile], str | None]:
+        """Stream the tool's raw console log into logs/3-examination/tools; return its tail."""
+        src = getattr(out, "log_file", None)
+        if activity is None or not src:
+            return [], None
+        try:
+            src = Path(src)
+            if not src.is_file():
+                return [], None
+            dest = activity.tool_log_path(key[0], key[1])
+            with open(src, "rb") as fi, open(dest, "wb") as fo:
+                shutil.copyfileobj(fi, fo)
+            return [describe_file(dest, "text")], _tail(dest)
+        except Exception as e:  # noqa: BLE001 - logging must never abort a run
+            activity.report_failure(e)
+            return [], None
+
     def complete(key, item, st, out: StepOutput, started: str = "") -> None:
         status, notes = out.status, list(out.notes)
+        rows_loaded = 0
         if status in _OK:
             try:
                 delete_rows(con, item.evidence_id, st.parser)
                 if out.rows_file and Path(out.rows_file).exists():
                     stats: dict = {}
-                    load_rows(con, Path(out.rows_file), item.evidence_id, st.parser, stats)
+                    rows_loaded = load_rows(con, Path(out.rows_file), item.evidence_id, st.parser,
+                                            stats)
                     if stats.get("skipped"):
                         notes.append(f"{stats['skipped']} malformed row(s) skipped")
             except Exception as e:  # noqa: BLE001
                 status = "failed"
                 notes.append(f"row load failed: {type(e).__name__}: {e}")
         finished = _now()
+        seq = None
+        act = act_start(key, item, st)
+        if act is not None:
+            extra, tail = copy_tool_log(key, out)
+            if status in _OK and st.parser == "hash":  # same shape as the CLI's intake hash record
+                details = {"bytes": item.size, "sha256": out.artifacts.get("sha256"),
+                           "md5": out.artifacts.get("md5"), "segments": 1 + len(item.segments)}
+            else:
+                details = {"rows_loaded": rows_loaded, "notes": notes, "timeout_s": step_timeout(st)}
+            seq = act.finish(
+                status, outputs=list(getattr(out, "outputs", None) or []) + extra,
+                error=None if status in _OK else "; ".join(notes) or "failed",
+                details=details, tail_text=tail, tool=out.tool, tool_version=out.tool_version,
+                command=list(out.command))
         if status in _OK and st.parser == "hash":
             item.sha256 = out.artifacts.get("sha256", item.sha256)
             item.md5 = out.artifacts.get("md5", item.md5)
             manifest.save(case.manifest_path)
+            if activity is not None:  # the manifest now holds the new hashes: log the saved file
+                activity.event("preservation", "artifact_written", "system:pipeline", "manifest",
+                               evidence_id=item.evidence_id,
+                               outputs=[describe_file(case.manifest_path, "json")],
+                               message=f"manifest updated with {item.evidence_id} hashes")
             custody.record(
                 "hash", tool=out.tool, tool_version=out.tool_version,
                 args=[item.path.name, *(s.name for s in item.segments)],
                 input_sha256=item.sha256 or "",
                 outputs=[f"sha256:{item.sha256}", f"md5:{item.md5}"],
                 evidence_id=item.evidence_id, command=list(out.command),
-                started_utc=started, finished_utc=finished, sha256=item.sha256, md5=item.md5)
+                started_utc=started, finished_utc=finished, sha256=item.sha256, md5=item.md5,
+                **seq_kw(seq))
         custody.record(
             "parse", tool=out.tool, tool_version=out.tool_version,
             args=[st.id, st.parser], input_sha256=item.sha256 or "",
             outputs=[str(out.rows_file)] if out.rows_file else [],
             evidence_id=item.evidence_id, step=st.id, status=status, command=list(out.command),
-            started_utc=started, finished_utc=finished,
+            started_utc=started, finished_utc=finished, **seq_kw(seq),
         )
         finish(key, status, notes, out.artifacts)
 
     def fail_unrun(key, item, st, note: str, started: str = "") -> None:
+        act = act_start(key, item, st)  # a step that never signalled 'started' still gets a record
+        seq = None if act is None else act.finish(
+            "failed", error=note, details={"rows_loaded": 0, "notes": [note], "timeout_s": step_timeout(st)})
         custody.record("parse", tool=st.parser, args=[st.id, st.parser],
                        input_sha256=item.sha256 or "", evidence_id=item.evidence_id, step=st.id,
                        status="failed", command=[], started_utc=started or _now(),
-                       finished_utc=_now(), error=note)
+                       finished_utc=_now(), error=note, **seq_kw(seq))
         finish(key, "failed", [note])
+
+    def skip(key, st, note: str) -> None:
+        if activity is not None:
+            activity.event(phase_of(st), "step_finished", f"tool:{st.parser}", st.id, status="skipped",
+                           evidence_id=key[0], message=note)
+        finish(key, "skipped", [note])
 
     def step_timeout(st):
         """Per-step ``timeout_s`` from the playbook (None = no limit), else the global setting."""
@@ -164,6 +281,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
     workers = max(1, settings.workers)
     ready: list = []  # (key, item, st, ctx, module)
     running: list = []  # [key, item, st, proc, conn, spawned_at, run_started_at | None]
+    interrupted = "pipeline stopped before the step finished"
     try:
         while todo or ready or running:
             progressed = True
@@ -175,8 +293,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
                     bad = [d for d in deps if d in records and records[d].status not in _OK]
                     if bad:
                         del todo[key]
-                        finish(key, "skipped",
-                               [f"dependency {bad[0][1]} {records[bad[0]].status}"])
+                        skip(key, st, f"dependency {bad[0][1]} {records[bad[0]].status}")
                         progressed = True
                         continue
                     if not all(d in records for d in deps):
@@ -209,7 +326,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
                 if not ready:
                     for key in list(todo):  # unsatisfiable (cycle)
                         item, st = todo.pop(key)
-                        finish(key, "skipped", ["unresolvable dependencies"])
+                        skip(key, st, "unresolvable dependencies")
                 continue
             time.sleep(_POLL_S)
             for r in list(running):
@@ -224,6 +341,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
                             m = conn.recv()
                             if m[0] == "started":
                                 r[6] = time.monotonic()
+                                act_start(key, item, st)
                             else:
                                 msg = m
                     except (EOFError, OSError):
@@ -261,7 +379,18 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con) -> lis
                     conn.close()
                     fail_unrun(key, item, st,
                                f"worker failed to start within {_STARTUP_GUARD_S}s", started_utc)
+    except BaseException as e:
+        interrupted = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+        raise
     finally:
         for r in running:  # abnormal exit: never leave children behind
-            _stop(r[3])
+            try:
+                _stop(r[3])
+            except Exception:  # noqa: BLE001
+                pass
+        for act in actions.values():  # every start gets a finish (no-op if already finished)
+            try:
+                act.finish("interrupted", error=interrupted)
+            except Exception:  # noqa: BLE001 - logging must never abort a run
+                pass
     return [records[k] for k in order]

@@ -1,3 +1,4 @@
+import csv
 import json
 import shutil
 import subprocess
@@ -216,3 +217,51 @@ def test_log_tail_strips_ansi(tmp_path, evtx, monkeypatch):
                   _Fake(3, None, log_text="\x1b[38;2;255;0;0mERROR\x1b[0m no rules\x1b]0;t\x07\n"))
     note = next(n for n in out.notes if "exited 3" in n)
     assert "\x1b" not in note and "\x07" not in note and "ERROR no rules" in note
+
+
+def test_hayabusa_declares_csv_log_rows(tmp_path, evtx, monkeypatch):
+    out, ctx = _run(tmp_path, evtx, monkeypatch, _Fake(0, FIXTURE.read_text(encoding="utf-8"),
+                                                        log_text="scanning\n"))
+    by = {o.file: o for o in out.outputs}
+    assert by["rows.jsonl"].format == "jsonl" and by["rows.jsonl"].rows == 5
+    assert by["hayabusa.csv"].format == "csv" and by["hayabusa.csv"].rows == 5
+    assert by["hayabusa.log"].format == "text"
+    assert out.log_file == ctx.work_dir.resolve() / "hayabusa.log"
+
+
+def test_hayabusa_failed_run_still_points_at_log(tmp_path, evtx, monkeypatch):
+    out, ctx = _run(tmp_path, evtx, monkeypatch, _Fake(3, None, log_text="boom\n"))
+    assert out.status == "failed" and out.log_file == ctx.work_dir.resolve() / "hayabusa.log"
+
+
+# --- final review fixes (M2): every return path after the run declares what it wrote ------
+
+def _files(out):
+    return {o.file: o.format for o in out.outputs}
+
+
+def test_failure_returns_declare_log(tmp_path, evtx, monkeypatch):
+    out, _ = _run(tmp_path, evtx, monkeypatch, _Fake(3, None, log_text="boom\n"))
+    assert out.status == "failed" and _files(out) == {"hayabusa.log": "text"}
+    out, _ = _run(tmp_path, evtx, monkeypatch, _Fake(raise_timeout=True, log_text="slow\n"), timeout=200)
+    assert out.status == "failed" and _files(out) == {"hayabusa.log": "text"}
+
+
+def test_timeout_with_partial_csv_declares_csv(tmp_path, evtx, monkeypatch):
+    class F(_Fake):
+        def __call__(self, argv, **kw):
+            if argv[1] != "help":
+                Path(argv[argv.index("-o") + 1]).write_text("partial", encoding="utf-8")
+            return super().__call__(argv, **kw)
+    out, _ = _run(tmp_path, evtx, monkeypatch, F(raise_timeout=True), timeout=200)
+    assert out.status == "failed" and _files(out) == {"hayabusa.log": "text", "hayabusa.csv": "csv"}
+
+
+def test_csv_read_failure_declares_log_csv_and_partial_rows(tmp_path, evtx, monkeypatch):
+    def bad_rows(path, eid):
+        yield {"kind": "detection"}
+        raise csv.Error("broken csv")
+    monkeypatch.setattr(hb, "csv_to_rows", bad_rows)
+    out, _ = _run(tmp_path, evtx, monkeypatch, _Fake(0, FIXTURE.read_text(encoding="utf-8")))
+    assert out.status == "failed" and "broken csv" in out.notes[0]
+    assert _files(out) == {"hayabusa.log": "text", "hayabusa.csv": "csv", "rows.jsonl": "jsonl"}

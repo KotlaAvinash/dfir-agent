@@ -266,3 +266,25 @@ def test_real_image(tmp_path):
     ex = DissectEvtxExtract().run(EvidenceItem(evidence_id="E001", path=Path(img)),
                                   StepContext(case_dir=tmp_path, work_dir=tmp_path / "x", settings=st))
     assert list(Path(ex.artifacts["evtx_dir"]).glob("*.evtx"))
+
+
+def test_dissect_declares_rows_and_plugin_log(tmp_path, monkeypatch):
+    item, ctx = _setup(tmp_path, {"prefetch": _gen_ok, "evtx": "unsupported", "runkeys": _gen_boom},
+                       monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert {o.format for o in out.outputs} == {"jsonl", "text"}
+    rows = [o for o in out.outputs if o.format == "jsonl"][0]
+    assert rows.file == "rows.jsonl" and rows.rows == 3
+    log = ctx.work_dir / "dissect.log"
+    assert out.log_file == log and any(Path(o.path) == log.resolve() for o in out.outputs)
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+    assert lines[0] == "plugin=prefetch records=2 status=ok reason=-"
+    assert lines[1].startswith("plugin=evtx records=0 status=skipped reason=") and "nope" in lines[1]
+    assert lines[2].startswith("plugin=runkeys records=1 status=stopped reason=corrupt hive")
+
+
+def test_evtx_extract_declares_evtx_outputs(tmp_path, monkeypatch):
+    item, ctx = _setup(tmp_path, {}, monkeypatch)
+    out = DissectEvtxExtract().run(item, ctx)
+    assert [(o.file, o.format) for o in out.outputs] == [("Security.evtx", "evtx")]

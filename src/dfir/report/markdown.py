@@ -13,6 +13,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from dfir.activity import describe_file
+
 _SEV = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 _EVENT_COLS = ("id", "ts_utc", "host", "user", "artifact", "event_type", "message", "raw_ref", "evidence_id")
 
@@ -50,7 +52,8 @@ def _csv_safe(v):
     return v
 
 
-def _write_all(files: list[tuple[Path, str, str | None]]) -> list[Path]:
+def _write_all(files: list[tuple[Path, str, str | None]],
+               fallbacks: dict[Path, Path] | None = None) -> list[Path]:
     """Write every temp file first, then replace; never raise on a locked target."""
     tmps = []
     written: list[Path] = []
@@ -79,6 +82,8 @@ def _write_all(files: list[tuple[Path, str, str | None]]) -> list[Path]:
                     break
             if target is not None:
                 written.append(target)
+                if fallbacks is not None and target != path:
+                    fallbacks[target] = path
     finally:
         for _, tmp in tmps:
             try:
@@ -135,7 +140,10 @@ def _limitations(manifest, step_records, lead, rejected, extra) -> list[str]:
     return out
 
 
-def write_report(case, manifest, step_records, lead, con, extra_limitations: list[str] | None = None) -> list[Path]:
+def write_report(case, manifest, step_records, lead, con, extra_limitations: list[str] | None = None,
+                 *, activity=None, seqs: dict | None = None) -> list[Path]:
+    """Write the report files. With ``activity`` each written file gets its own artifact_written
+    event; ``seqs`` (if given) is filled with {written path: activity seq}."""
     findings = _load_findings(con)
     rejected = con.execute("SELECT count(*) FROM findings WHERE status = 'rejected'").fetchone()[0]
     detections = con.execute(
@@ -189,6 +197,19 @@ def write_report(case, manifest, step_records, lead, con, extra_limitations: lis
 
     case.report_dir.mkdir(parents=True, exist_ok=True)
     out = [case.report_dir / "report.md", case.report_dir / "findings.json", case.report_dir / "timeline.csv"]
-    return _write_all([(out[0], chr(10).join(md), None),
-                       (out[1], json.dumps(ev_json, indent=2, ensure_ascii=False, default=str), None),
-                       (out[2], buf.getvalue(), "")])
+    fallbacks: dict[Path, Path] = {}
+    written = _write_all([(out[0], chr(10).join(md), None),
+                          (out[1], json.dumps(ev_json, indent=2, ensure_ascii=False, default=str), None),
+                          (out[2], buf.getvalue(), "")], fallbacks)
+    if activity is not None:
+        fmts = {".md": "md", ".json": "json", ".csv": "csv"}
+        for p in written:
+            try:
+                seq = activity.event("reporting", "artifact_written", "system:report", "write",
+                                     outputs=[describe_file(p, fmts.get(p.suffix.lower(), "bin"))],
+                                     details={"fallback_from": str(fallbacks[p])} if p in fallbacks else None)
+                if seqs is not None:
+                    seqs[p] = seq
+            except Exception as e:  # noqa: BLE001 - logging must never abort the report
+                activity.report_failure(e)
+    return written

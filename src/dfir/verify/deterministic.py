@@ -15,7 +15,7 @@ class VerifySummary:
     rejected: int
 
 
-def verify_findings(con) -> VerifySummary:
+def verify_findings(con, activity=None) -> VerifySummary:
     """Mark each draft/verified finding verified or rejected; rejected findings are untouched."""
     rows = con.execute("SELECT id, event_ids, status FROM findings "
                        "WHERE status IN ('draft', 'verified') ORDER BY id").fetchall()
@@ -25,8 +25,10 @@ def verify_findings(con) -> VerifySummary:
         existing = {r[0] for r in con.execute(
             "SELECT id FROM events WHERE id IN (SELECT unnest(?::BIGINT[]))", [wanted]).fetchall()}
     verified = rejected = 0
+    missing: list[int] = []
     for fid, ids, prev in rows:
         ids = [i for i in (ids or []) if i is not None]
+        missing = []
         if not ids:
             status, note = "rejected", "rejected: no event ids"
         else:
@@ -38,6 +40,11 @@ def verify_findings(con) -> VerifySummary:
             else:
                 status, note = "verified", f"ok: {len(set(ids))} events"
         con.execute("UPDATE findings SET status = ?, verify_note = ? WHERE id = ?", [status, note, fid])
+        if activity is not None:
+            activity.event("reporting", "finding_verified", "system:verifier", "verify",
+                           status="done" if status == "verified" else "failed",
+                           details={"finding_id": fid, "decision": status, "verify_note": note,
+                                    "missing_ids": missing})
         if status == "verified":
             verified += 1
         else:

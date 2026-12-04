@@ -220,3 +220,112 @@ def test_playbook_timeout_validation(tmp_path):
     _write_raw_pb(tmp_path, "c", "  - {id: a, parser: hash, timeout_s: null}\n  - {id: b, parser: hash}\n")
     pb = load_playbook("c", dirs=[tmp_path])
     assert pb.steps[0].timeout_s is None and pb.steps[1].timeout_s == runner.USE_SETTINGS
+
+
+# --- Task 3: examination activity logging -------------------------------------------------
+
+from dfir.activity import ActivityLog  # noqa: E402
+
+
+def load_activity(case_dir):
+    out = []
+    for ln in (case_dir / "activity.jsonl").read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(ln))
+        except ValueError:
+            continue
+    return out
+
+
+def _fin(recs, step):
+    return [r for r in recs if r["kind"] == "step_finished" and r["action"] == step]
+
+
+def test_step_records_outputs_and_tool_log(env):
+    case, manifest, settings, con, pbdir, ev = env
+    _write_pb(pbdir, "t", [("ok", "logging_parser", [])])
+    act = ActivityLog(case.dir, "r1")
+    recs_ = run_pipeline(case, manifest, settings, con, activity=act)
+    assert recs_[0].status == "done"
+    recs = load_activity(case.dir)
+    start = [r for r in recs if r["kind"] == "step_started" and r["action"] == "ok"][0]
+    assert start["phase"] == "examination" and start["actor"] == "tool:logging_parser"
+    assert start["status"] == "started" and start["evidence_id"] == "E001"
+    assert start["inputs"] == [{"path": str(ev), "evidence_id": "E001", "sha256": None}]
+    fin = _fin(recs, "ok")[0]
+    assert fin["action_id"] == start["seq"] and fin["status"] == "done"
+    assert fin["tool"] == "fake-log" and fin["tool_version"] == "2.0"
+    assert fin["command"] == ["fake-log", "--in", str(ev)]
+    jl = [o for o in fin["outputs"] if o["format"] == "jsonl"]
+    assert jl and jl[0]["sha256"] and jl[0]["rows"] == 3 and jl[0]["size_bytes"] > 0
+    assert any(o["format"] == "text" and o["file"] == "tool.log" and o["sha256"] for o in fin["outputs"])
+    assert fin["details"]["rows_loaded"] == 3 and fin["details"]["notes"] == ["logged"]
+    assert fin["details"]["timeout_s"] == 60
+    tl = case.dir / "logs/3-examination/tools" / "E001-ok-r1.log"
+    assert tl.exists() and tl.read_bytes() == fake_parsers.LoggingParser.log_bytes
+    assert any(o["path"] == str(tl.resolve()) and o["sha256"] for o in fin["outputs"])
+    phase_log = (case.dir / "logs/3-examination/phase.log").read_text(encoding="utf-8")
+    assert "tail:" in phase_log and "finished ok" in phase_log
+    db = [r for r in recs if r["kind"] == "artifact_written" and r["actor"] == "system:store"]
+    assert db and db[0]["phase"] == "examination" and db[0]["outputs"][0]["format"] == "duckdb"
+    parse = [l for l in _custody(case) if l["action"] == "parse"][0]
+    assert parse["activity_seq"] == fin["seq"]
+
+
+def test_timeout_and_crash_logged_failed(env):
+    case, manifest, settings, con, pbdir, _ = env
+    settings.step_timeout_s = 1
+    _write_pb(pbdir, "t", [("slow", "sleep_parser", []), ("crash", "crash_parser", []),
+                           ("boom", "boom_parser", []), ("x", "nope_parser", []),
+                           ("dep", "ok_parser", ["boom"])])
+    act = ActivityLog(case.dir, "r1")
+    run_pipeline(case, manifest, settings, con, activity=act)
+    recs = load_activity(case.dir)
+    for step, err in [("slow", "timeout after 1s"), ("crash", "worker crashed"), ("boom", "boom"),
+                      ("x", "unknown parser nope_parser")]:
+        fin = _fin(recs, step)
+        assert len(fin) == 1, step
+        assert fin[0]["status"] == "failed" and err in fin[0]["error"] and fin[0]["outputs"] == []
+        starts = [r for r in recs if r["seq"] == fin[0]["action_id"]]
+        assert starts and starts[0]["kind"] == "step_started"
+    dep = _fin(recs, "dep")[0]
+    assert dep["status"] == "skipped" and "boom" in dep["message"]
+    parse = {l["args"][0]: l for l in _custody(case) if l["action"] == "parse"}
+    for step in ("slow", "crash", "boom", "x"):
+        assert parse[step]["activity_seq"] == _fin(recs, step)[0]["seq"]
+    # every started step has a finish: nothing is left 'running'
+    finished = {r["action_id"] for r in recs if r["kind"] == "step_finished"}
+    assert all(r["seq"] in finished for r in recs if r["kind"] == "step_started")
+
+
+def test_non_utf8_tool_log_tail(env):
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("bad", "badlog_parser", [])])
+    act = ActivityLog(case.dir, "r1")
+    assert run_pipeline(case, manifest, settings, con, activity=act)[0].status == "done"
+    tl = case.dir / "logs/3-examination/tools" / "E001-bad-r1.log"
+    assert tl.read_bytes() == fake_parsers.BadLogParser.log_bytes
+    phase_log = (case.dir / "logs/3-examination/phase.log").read_text(encoding="utf-8")
+    assert "\ufffd" in phase_log and "ok line" in phase_log
+
+
+def test_hash_step_logged_under_preservation(env):
+    case, manifest, settings, con, pbdir, ev = env
+    _write_pb(pbdir, "t", [("hash", "hash", [])])
+    act = ActivityLog(case.dir, "r1")
+    run_pipeline(case, manifest, settings, con, activity=act)
+    recs = load_activity(case.dir)
+    fin = _fin(recs, "hash")[0]
+    assert fin["phase"] == "preservation" and fin["status"] == "done" and fin["outputs"] == []
+    assert fin["tool"] == "dfir-hash" and fin["command"][0] == "dfir-hash"
+    h = [l for l in _custody(case) if l["action"] == "hash"][0]
+    assert h["activity_seq"] == fin["seq"]
+    assert (case.dir / "logs/2-preservation/phase.log").exists()
+
+
+def test_no_activity_keeps_custody_unchanged(env):
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("ok", "logging_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    assert not (case.dir / "activity.jsonl").exists()
+    assert all("activity_seq" not in l for l in _custody(case))

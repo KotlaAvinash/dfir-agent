@@ -66,6 +66,12 @@ def describe_file(path: Path, format: str, rows: int | None = None) -> OutputFil
     return OutputFile(str(p), str(p.parent), p.name, format, size, digest, rows)
 
 
+def declare_file(path: Path, format: str, rows: int | None = None) -> OutputFile:
+    """An output declared by its writer, not yet hashed (the step process fills size/sha256)."""
+    p = Path(path).resolve()
+    return OutputFile(str(p), str(p.parent), p.name, format, None, None, rows)
+
+
 def new_run_id(existing: set[str], *, now: datetime | None = None) -> str:
     base = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
     if base not in existing:
@@ -118,6 +124,17 @@ def _fmt_output(o: dict[str, Any]) -> str:
     return f"{o.get('path')} | {o.get('format')} | {size} | sha256 {sha} | rows {rows}"
 
 
+def _fmt_input(i: Any) -> str:
+    if isinstance(i, dict):
+        parts = [str(i.get("path"))]
+        if i.get("evidence_id"):
+            parts.append(str(i["evidence_id"]))
+        if i.get("sha256"):
+            parts.append(f"sha256 {i['sha256']}")
+        return " | ".join(parts)
+    return str(i)
+
+
 def _block(rec: dict[str, Any], tail_text: str | None) -> str:
     who = _one_line(rec["actor"])
     if rec.get("tool_version"):
@@ -130,7 +147,7 @@ def _block(rec: dict[str, Any], tail_text: str | None) -> str:
         cmd = rec["command"]
         parts.append(_field("command", subprocess.list2cmdline([str(c) for c in cmd]) if isinstance(cmd, (list, tuple)) else str(cmd)))
     if rec.get("inputs"):
-        parts.append(_field("inputs", "\n".join(str(i) for i in rec["inputs"])))
+        parts.append(_field("inputs", "\n".join(_fmt_input(i) for i in rec["inputs"])))
     if rec.get("outputs"):
         parts.append(_field("outputs", "\n".join(_fmt_output(o) for o in rec["outputs"])))
     if rec.get("message"):
@@ -156,7 +173,11 @@ class Action:
         self.seq: int = start["seq"]
 
     def finish(self, status: str, *, outputs: list[OutputFile] | None = None, error: str | None = None,
-               message: str | None = None, details: dict | None = None, tail_text: str | None = None) -> int:
+               message: str | None = None, details: dict | None = None, tail_text: str | None = None,
+               tool: str | None = None, tool_version: str | None = None,
+               command: list[str] | None = None) -> int:
+        """``tool``/``tool_version``/``command`` override the start record's values when given
+        (a step learns its real tool and command line only when it finishes)."""
         s = self._start
         t1 = _now()
         rec = {
@@ -169,9 +190,9 @@ class Action:
             "actor": s["actor"],
             "action": s["action"],
             "evidence_id": s["evidence_id"],
-            "tool": s["tool"],
-            "tool_version": s["tool_version"],
-            "command": s["command"],
+            "tool": s["tool"] if tool is None else tool,
+            "tool_version": s["tool_version"] if tool_version is None else tool_version,
+            "command": s["command"] if command is None else command,
             "inputs": s["inputs"],
             "outputs": [o.to_dict() for o in outputs] if outputs else [],
             "status": status,
@@ -328,7 +349,7 @@ class ActivityLog:
     # -- public API --------------------------------------------------------
     def start(self, phase: str, kind: str, actor: str, action: str, *, evidence_id: str | None = None,
               tool: str = "", tool_version: str = "", command: list[str] | None = None,
-              inputs: list[str] | None = None, message: str = "", details: dict | None = None) -> Action:
+              inputs: list[dict] | None = None, message: str = "", details: dict | None = None) -> Action:
         t0 = _now()
         rec = {
             "ts_start": _ts(t0), "ts_end": None, "duration_s": None, "phase": phase, "kind": kind,
@@ -343,7 +364,7 @@ class ActivityLog:
 
     def event(self, phase: str, kind: str, actor: str, action: str, *, status: str = "done",
               evidence_id: str | None = None, tool: str = "", tool_version: str = "",
-              command: list[str] | None = None, inputs: list[str] | None = None,
+              command: list[str] | None = None, inputs: list[dict] | None = None,
               outputs: list[OutputFile] | None = None, message: str = "", error: str | None = None,
               details: dict | None = None, tail_text: str | None = None) -> int:
         ts = _ts(_now())

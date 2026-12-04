@@ -216,3 +216,18 @@ def test_log_tail_strips_ansi(tmp_path, evtx, monkeypatch):
                   _Fake(3, None, log_text="\x1b[38;2;255;0;0mERROR\x1b[0m no rules\x1b]0;t\x07\n"))
     note = next(n for n in out.notes if "exited 3" in n)
     assert "\x1b" not in note and "\x07" not in note and "ERROR no rules" in note
+
+
+def test_hayabusa_declares_csv_log_rows(tmp_path, evtx, monkeypatch):
+    out, ctx = _run(tmp_path, evtx, monkeypatch, _Fake(0, FIXTURE.read_text(encoding="utf-8"),
+                                                        log_text="scanning\n"))
+    by = {o.file: o for o in out.outputs}
+    assert by["rows.jsonl"].format == "jsonl" and by["rows.jsonl"].rows == 5
+    assert by["hayabusa.csv"].format == "csv" and by["hayabusa.csv"].rows == 5
+    assert by["hayabusa.log"].format == "text"
+    assert out.log_file == ctx.work_dir.resolve() / "hayabusa.log"
+
+
+def test_hayabusa_failed_run_still_points_at_log(tmp_path, evtx, monkeypatch):
+    out, ctx = _run(tmp_path, evtx, monkeypatch, _Fake(3, None, log_text="boom\n"))
+    assert out.status == "failed" and out.log_file == ctx.work_dir.resolve() / "hayabusa.log"

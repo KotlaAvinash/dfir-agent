@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
+from dfir.activity import declare_file
 from dfir.intake.manifest import EvidenceItem
 from dfir.pipeline.base import StepContext, StepOutput, register
 
@@ -136,7 +137,7 @@ class Hayabusa:
         out_csv.unlink(missing_ok=True)
         timeout = max(_MIN_TIMEOUT_S, int(ctx.settings.step_timeout_s) - 60)
         argv = build_argv(exe, evtx_dir, out_csv)  # relative ./rules resolves against cwd
-        cmd = {"command": list(argv)}
+        cmd = {"command": list(argv), "log_file": log}
         try:
             with log.open("w", encoding="utf-8", errors="replace") as lf:
                 proc = subprocess.run(argv, timeout=timeout, stdout=lf, stderr=lf,
@@ -171,5 +172,9 @@ class Hayabusa:
             notes.append(f"hayabusa exited {proc.returncode}: {_log_tail(log)}")
         if n == 0:
             notes.append("no detections")
+        outputs = [declare_file(rows_file, "jsonl", rows=n)]
+        if have_csv:
+            outputs.append(declare_file(out_csv, "csv", rows=n))
+        outputs.append(declare_file(log, "text"))
         return StepOutput(status, rows_file, {"csv": str(out_csv), "log": str(log)}, notes,
-                          tool="hayabusa", tool_version=version, **cmd)
+                          tool="hayabusa", tool_version=version, outputs=outputs, **cmd)

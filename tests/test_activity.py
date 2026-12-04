@@ -199,3 +199,25 @@ def test_finish_twice_is_noop(tmp_path):
     s1 = a.finish("done")
     assert a.finish("failed") == s1
     assert len(_master(tmp_path)) == 2
+
+
+def test_finish_overrides_tool_fields_and_renders_inputs(tmp_path):
+    log = ActivityLog(tmp_path, "r1")
+    a = log.start("examination", "step_started", "tool:x", "step", evidence_id="E001",
+                  inputs=[{"path": "C:/ev dir/disk.dd", "evidence_id": "E001", "sha256": "ab" * 32}])
+    a.finish("done", tool="hayabusa", tool_version="4.5.1", command=["hayabusa.exe", "dfir-timeline"])
+    m = _master(tmp_path)
+    assert m[0]["tool"] == "" and m[1]["tool"] == "hayabusa" and m[1]["tool_version"] == "4.5.1"
+    assert m[1]["command"] == ["hayabusa.exe", "dfir-timeline"]
+    a2 = log.start("examination", "step_started", "tool:y", "s2", tool="t", tool_version="1")
+    a2.finish("done")
+    assert _master(tmp_path)[-1]["tool"] == "t"  # no override keeps the start's value
+    text = (tmp_path / "logs" / "3-examination" / "phase.log").read_text(encoding="utf-8")
+    assert "C:/ev dir/disk.dd | E001 | sha256 " + "ab" * 32 in text and "{'path'" not in text
+    assert "dfir-timeline" in text and "tool:x 4.5.1" in text
+
+
+def test_declare_file_has_no_hash():
+    from dfir.activity import declare_file
+    o = declare_file(Path("nope/x.jsonl"), "jsonl", rows=4)
+    assert o.sha256 is None and o.size_bytes is None and o.rows == 4 and Path(o.path).is_absolute()

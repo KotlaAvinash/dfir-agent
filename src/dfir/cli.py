@@ -183,7 +183,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             the_case.set_brief(brief_text)
         seq = activity.event(
             "system", "case_opened", _ACTOR, "case_opened", message=f"case {case}",
-            inputs=[str(p) for p in evidence],
+            inputs=[{"path": str(p)} for p in evidence],
             outputs=[describe_file(the_case.brief_path, "md")] if brief_text is not None else [])
         custody.record("case_opened", tool="dfir", args=[case, *(str(p) for p in evidence)],
                        outputs=[str(the_case.brief_path)] if brief_text is not None else [],
@@ -220,7 +220,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             if hint:
                 details["os_hint"] = hint
             activity.event("identification", "step_finished", "system:intake", "identify",
-                           evidence_id=it.evidence_id, inputs=[str(it.path)], details=details,
+                           evidence_id=it.evidence_id,
+                           inputs=[{"path": str(it.path), "evidence_id": it.evidence_id}], details=details,
                            message=f"{it.path.name} → {it.kind} → {it.playbook or reason}")
         end("identification", details={
             "items": len(manifest.items),
@@ -297,7 +298,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
     def pipeline() -> list[StepRecord]:
         con = open_store(the_case.db_path)
         try:
-            records = run_pipeline(the_case, manifest, settings, con)
+            records = run_pipeline(the_case, manifest, settings, con, activity=activity)
         finally:
             con.close()
         for r in records:

@@ -11,6 +11,7 @@ from pathlib import Path, PureWindowsPath
 
 from dissect.target.target import Target
 
+from dfir.activity import declare_file
 from dfir.intake.manifest import EvidenceItem
 from dfir.pipeline.base import StepContext, StepOutput, register
 
@@ -126,7 +127,7 @@ def _safe_name(raw: str, dest: Path, used: set[str]) -> str | None:
     return cand
 
 
-def _extract_evtx(target, dest: Path, notes: list[str]) -> int:
+def _extract_evtx(target, dest: Path, notes: list[str], written: list[Path] | None = None) -> int:
     dest.mkdir(parents=True, exist_ok=True)
     n = 0
     used: set[str] = set()
@@ -146,6 +147,8 @@ def _extract_evtx(target, dest: Path, notes: list[str]) -> int:
                     with f.open("rb") as src, (dest / name).open("wb") as out:
                         shutil.copyfileobj(src, out)
                     n += 1
+                    if written is not None:
+                        written.append(dest / name)
                 except Exception as e:  # one unreadable log must not stop the rest
                     notes.append(f"evtx {f.name} not copied: {e}")
             break
@@ -214,15 +217,17 @@ class DissectEvtxExtract:
                 return failure
             notes: list[str] = []
             evtx_dir = ctx.work_dir / "evtx"
+            written: list[Path] = []
             try:
-                n = _extract_evtx(target, evtx_dir, notes)
+                n = _extract_evtx(target, evtx_dir, notes, written)
             except Exception as e:
                 evtx_dir.mkdir(parents=True, exist_ok=True)
                 n = 0
                 notes.append(f"evtx extraction failed: {e}")
             return StepOutput("done" if n else "failed", None,
                               {"evtx_dir": str(evtx_dir), "host": host, "count": n}, notes,
-                              tool="dissect.target", tool_version=_version(), command=command)
+                              tool="dissect.target", tool_version=_version(), command=command,
+                              outputs=[declare_file(p, "evtx") for p in written])
         finally:
             _close_all(holder)
 
@@ -249,12 +254,15 @@ class DissectWindows:
 
         ctx.work_dir.mkdir(parents=True, exist_ok=True)
         rows_file = ctx.work_dir / "rows.jsonl"
+        plugin_log = ctx.work_dir / "dissect.log"  # one line per plugin
         notes: list[str] = []
         total = 0
         skipped = False
-        with rows_file.open("w", encoding="utf-8", newline="\n") as out:
+        with rows_file.open("w", encoding="utf-8", newline="\n") as out, \
+                plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog:
             for plugin in ctx.settings.dissect_plugins_fast:
                 n = 0
+                state, reason = "ok", "-"
                 try:
                     it = iter(_call_plugin(target, plugin))
                     while True:
@@ -270,13 +278,21 @@ class DissectWindows:
                     skipped = True
                     if n:
                         notes.append(f"plugin {plugin} stopped after {n} records: {e}")
+                        state = "stopped"
                     else:
                         notes.append(f"plugin {plugin} skipped: {e}")
+                        state = "skipped"
+                    reason = " ".join(str(e).split()) or type(e).__name__
                 total += n
+                plog.write(f"plugin={plugin} records={n} status={state} reason={reason}\n")
+                plog.flush()
 
         if total == 0:
             status = "failed"
         else:
             status = "partial" if skipped else "done"
         return StepOutput(status, rows_file, {"host": host}, notes,
-                          tool=tool, tool_version=version, command=command)
+                          tool=tool, tool_version=version, command=command,
+                          outputs=[declare_file(rows_file, "jsonl", rows=total),
+                                   declare_file(plugin_log, "text")],
+                          log_file=plugin_log)

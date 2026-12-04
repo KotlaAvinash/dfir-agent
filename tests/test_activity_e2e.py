@@ -46,15 +46,21 @@ def test_phases_and_identification_logged(run_cli_fake):
     assert recs[-1]["details"] == {"exit_code": 0}
     opened = [r for r in recs if r["kind"] == "case_opened"][0]
     assert [o["file"] for o in opened["outputs"]] == ["brief.md"] and opened["outputs"][0]["format"] == "md"
+    assert len(opened["inputs"]) == 1 and list(opened["inputs"][0]) == ["path"]
+    assert opened["inputs"][0]["path"].endswith("disk.dd")
+    assert ident[0]["inputs"] == [{"path": ident[0]["inputs"][0]["path"], "evidence_id": "E001"}]
+    step = [r for r in recs if r["phase"] == "examination" and r["kind"] == "step_finished"
+            and r["action"] == "ok"]
+    assert step and step[0]["status"] == "done" and step[0]["tool"] == "fake"
+    assert step[0]["details"]["rows_loaded"] == 3
     assert any(r["kind"] == "run_started" for r in recs)
     man = [r for r in recs if r["kind"] == "artifact_written" and r["phase"] == "identification"]
     assert man and man[0]["outputs"][0]["format"] == "json"
     idf = [r for r in recs if r["phase"] == "identification" and r["kind"] == "phase_finished"][0]
     assert idf["details"] == {"items": 1, "routed": 1, "unsupported": 0, "encrypted": 0}
-    # pipeline-written custody lines (parse, hash steps...) get activity_seq in Task 3
     lines = [l for l in custody_lines(case_dir) if l["action"] in
-             {"case_opened", "intake", "hash", "evidence_changed", "stage_failed", "report"}]
-    assert {l["action"] for l in lines} >= {"case_opened", "intake", "report"}
+             {"case_opened", "intake", "hash", "evidence_changed", "stage_failed", "report", "parse"}]
+    assert {l["action"] for l in lines} >= {"case_opened", "intake", "report", "parse"}
     for line in lines:
         assert "activity_seq" in line
     seqs = {r["seq"] for r in recs}

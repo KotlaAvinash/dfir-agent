@@ -82,3 +82,39 @@ class CtxParser:
     def run(self, item, ctx):
         return StepOutput("done", None, {"work_dir": str(ctx.work_dir), "case_dir": str(ctx.case_dir),
                                          "dep": ctx.dep_artifacts}, [])
+
+
+def _declare(path, fmt, rows=None):
+    from dfir.activity import OutputFile
+
+    p = path.resolve()
+    return OutputFile(str(p), str(p.parent), p.name, fmt, None, None, rows)
+
+
+@register
+class LoggingParser:
+    """Declares rows.jsonl plus a raw tool console log (Task 3 activity logging)."""
+
+    name = "logging_parser"
+    log_bytes = b"starting\nprocessing 3 records\nfinished ok\n"
+
+    def run(self, item, ctx: StepContext) -> StepOutput:
+        ctx.work_dir.mkdir(parents=True, exist_ok=True)
+        rows = ctx.work_dir / "rows.jsonl"
+        with rows.open("w", encoding="utf-8") as f:
+            for i in range(3):
+                f.write(json.dumps({"kind": "event", "ts_utc": f"2024-01-01T00:00:0{i}Z",
+                                    "artifact": "test", "message": f"m{i}"}) + "\n")
+        log = ctx.work_dir / "tool.log"
+        log.write_bytes(self.log_bytes)
+        return StepOutput("done", rows, {"n": 3}, ["logged"], tool="fake-log", tool_version="2.0",
+                          command=["fake-log", "--in", str(item.path)],
+                          outputs=[_declare(rows, "jsonl", 3), _declare(log, "text")], log_file=log)
+
+
+@register
+class BadLogParser(LoggingParser):
+    """Same as LoggingParser but the console log is not valid UTF-8."""
+
+    name = "badlog_parser"
+    log_bytes = b"ok line\n\xff\xfe bad\n"

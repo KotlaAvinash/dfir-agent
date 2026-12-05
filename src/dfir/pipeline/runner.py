@@ -58,7 +58,14 @@ def _child(conn, parser_name: str, module: str, item: EvidenceItem, ctx: StepCon
         if module:
             importlib.import_module(module)
         parser = get_parser(parser_name)
-        conn.send(("started", None))  # imports done: the parent starts the step clock now
+        info = None  # optional describe(): tool / version / command, kept if the step times out
+        describe = getattr(parser, "describe", None)
+        if callable(describe):
+            try:
+                info = describe(item, ctx)
+            except Exception:  # noqa: BLE001
+                info = None
+        conn.send(("started", info))  # imports done: the parent starts the step clock now
         out = parser.run(item, ctx)
         _hash_outputs(out)
         conn.send(("ok", out))
@@ -231,29 +238,47 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
     planned: dict[tuple[str, str], tuple[EvidenceItem, object]] = {}  # every step of the run
     arts: dict[tuple[str, str], dict] = {}
 
+    blocked: dict[tuple[str, str], str] = {}  # group steps not run: stale rows could not be removed
+
     def migrate_expanded(eid: str, pb: Playbook) -> None:
-        """Old cases ran an ``expand`` step (dissect_windows) as one step: its rows are keyed by
-        that id and no step reloads them any more, so they are deleted (else the group steps would
-        double every event) and its state entries dropped. The old work folder is left alone. If the
-        delete fails the state is kept, so the next run tries again; never raises."""
-        for orig, groups in (getattr(pb, "expanded", None) or {}).items():
-            if orig not in steps_state.get(eid, {}):
-                continue
+        """Rows are keyed by step id, so a step id that leaves the playbook leaves its rows behind:
+        the original id of an ``expand`` step (old cases ran dissect_windows as one step) and any
+        group step whose group was renamed or removed (state entries marked ``expanded_from``). Their
+        events and detections are deleted (else the new group steps would load the same events
+        again), their state entries dropped and a ``step_migrated`` event written. Old work folders
+        are left alone. If a delete fails its state entry is kept (the next run tries again) and this
+        run's group steps of that ``expand`` step are skipped with a note, so nothing is duplicated.
+        Database errors never raise from here; a state file that cannot be saved does (as for every
+        other state write of the run)."""
+        expanded = getattr(pb, "expanded", None) or {}
+        ids = {s.id for s in pb.steps}
+        stale: list[tuple[str, str, str]] = []  # (old step id, its expand step id, message)
+        for sid, entry in list(steps_state.get(eid, {}).items()):
+            if sid in expanded:
+                stale.append((sid, sid, f"{sid} split into plugin groups; old rows removed"))
+            elif isinstance(entry, dict) and entry.get("expanded_from") and sid not in ids:
+                stale.append((sid, entry["expanded_from"],
+                              f"{sid} is no longer a plugin group of {entry['expanded_from']}; "
+                              f"old rows removed"))
+        for sid, origin, message in stale:
             try:
-                delete_rows(con, eid, orig)
+                delete_rows(con, eid, sid)
             except Exception as e:  # noqa: BLE001
+                note = (f"not run: old rows of {sid} could not be removed ({type(e).__name__}: {e}); "
+                        f"they would be loaded twice. Run again to retry")
+                for gid in expanded.get(origin, []):
+                    blocked.setdefault((eid, gid), note)
                 if activity is not None:
                     activity.report_failure(e)
                 continue
             for state, name in ((steps_state, "steps"), (art_state, "artifacts")):
-                if orig in state.get(eid, {}):
-                    del state[eid][orig]
+                if sid in state.get(eid, {}):
+                    del state[eid][sid]
                     case.save_state(name, state)
             if activity is not None:
                 try:
-                    activity.event("examination", "step_migrated", "system:pipeline", orig, evidence_id=eid,
-                                   message=f"{orig} split into plugin groups; old rows removed",
-                                   details={"replaced_by": list(groups)})
+                    activity.event("examination", "step_migrated", "system:pipeline", sid, evidence_id=eid,
+                                   message=message, details={"replaced_by": list(expanded.get(origin, []))})
                 except Exception as e:  # noqa: BLE001 - logging must never abort a run
                     activity.report_failure(e)
 
@@ -294,6 +319,9 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         steps_state.setdefault(eid, {})[sid] = {"status": rec.status, "notes": rec.notes}
         if key in step_keys:
             steps_state[eid][sid]["key"] = step_keys[key]
+        origin = getattr(planned.get(key, (None, None))[1], "expanded_from", None)
+        if origin:  # a group step: found and cleaned up if its group is renamed or removed later
+            steps_state[eid][sid]["expanded_from"] = origin
         case.save_state("steps", steps_state)
         if artifacts is not None:
             art_state.setdefault(eid, {})[sid] = artifacts
@@ -364,7 +392,9 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         except Exception as e:  # noqa: BLE001 - never lose the step over its index
             notes.append(f"extraction index not merged: {type(e).__name__}: {e}")
 
-    def complete(key, item, st, out: StepOutput, started: str = "") -> None:
+    def complete(key, item, st, out: StepOutput, started: str = "", timed_out=None) -> None:
+        """``timed_out``: the limit a killed step hit; its partial rows were kept (see
+        timed_out_rows) and the note counts the rows actually loaded."""
         status, notes = out.status, list(out.notes)
         rows_loaded = 0
         merge_extraction_index(key, item, st, notes)
@@ -382,6 +412,13 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             except Exception as e:  # noqa: BLE001
                 status = "failed"
                 notes.append(f"row load failed: {type(e).__name__}: {e}")
+        if timed_out is not None:
+            if status in _OK and rows_loaded:
+                notes.append(f"timed out after {timed_out}s; loaded {rows_loaded} complete rows "
+                             f"written before the timeout")
+            else:
+                status = "failed"
+                notes.append(f"timeout after {timed_out}s")
         verdict = None
         if status in _OK and st.parser == "media_hash":
             try:
@@ -477,25 +514,36 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         """Per-step ``timeout_s`` from the playbook (None = no limit), else the global setting."""
         return settings.step_timeout_s if st.timeout_s == USE_SETTINGS else st.timeout_s
 
-    def timed_out_rows(key, st, limit) -> StepOutput | None:
+    def timed_out_rows(key, st, info) -> StepOutput | None:
         """A killed step that had written rows incrementally keeps its complete lines: the cut-off
         last line is dropped from rows.jsonl and the step is loaded as ``partial`` (None: nothing to
-        keep, the step fails as before). Hash steps never take this path. Never raises."""
+        keep, the step fails as before). The child never declared its files, so rows.jsonl and any
+        *.log in the work dir are declared here (sha256 + md5); tool, version and command are the
+        ones the step reported when it started (``describe``). Hash steps never take this path.
+        Never raises."""
         if st.parser in ("hash", "media_hash"):
             return None
-        rows = case.work_dir / key[0] / key[1] / _ROWS
+        work = case.work_dir / key[0] / key[1]
+        rows = work / _ROWS
         try:
             n = _keep_complete_lines(rows)
         except Exception:  # noqa: BLE001 - an unreadable file just means the step failed
             return None
         if not n:
             return None
-        note = f"timed out after {limit}s; loaded {n} complete rows written before the timeout"
+        outputs: list = []
+        logs: list[Path] = []
         try:
-            outputs = [describe_file(rows, "jsonl", n)]  # the child never got to declare it
+            outputs.append(describe_file(rows, "jsonl", n))
+            logs = sorted(p for p in work.glob("*.log") if p.is_file())
+            outputs.extend(describe_file(p, "text") for p in logs)
         except Exception:  # noqa: BLE001
-            outputs = []
-        return StepOutput("partial", rows, {}, [note], tool=st.parser, outputs=outputs)
+            pass
+        info = info if isinstance(info, dict) else {}
+        return StepOutput("partial", rows, {}, [], tool=str(info.get("tool") or st.parser),
+                          tool_version=str(info.get("tool_version") or ""),
+                          command=[str(c) for c in info.get("command") or []],
+                          outputs=outputs, log_file=logs[0] if logs else None)
 
     def requeue(eid: str) -> None:
         """An answer made the parse steps of ``eid`` stale: drop their results (running ones are
@@ -540,7 +588,8 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
     mpctx = mp.get_context("spawn")
     workers = max(1, settings.workers)
     ready: list = []  # (key, item, st, ctx, module)
-    running: list = []  # [key, item, st, proc, conn, spawned_at, run_started_at | None]
+    # [key, item, st, proc, conn, spawned_at, run_started_at | None, started_utc, describe() info]
+    running: list = []
     interrupted = "pipeline stopped before the step finished"
     try:
         while True:
@@ -552,6 +601,11 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 progressed = False
                 for key in list(todo):
                     item, st = todo[key]
+                    if key in blocked:  # its expand step's stale rows are still in the store
+                        del todo[key]
+                        skip(key, st, blocked[key])
+                        progressed = True
+                        continue
                     deps = [(key[0], n) for n in st.needs]
                     bad = [d for d in deps if d in records and records[d].status not in _OK]
                     if bad:
@@ -609,7 +663,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 except Exception as e:  # noqa: BLE001
                     fail_unrun(key, item, st, f"could not start worker: {type(e).__name__}: {e}")
                     continue
-                running.append([key, item, st, proc, parent_conn, time.monotonic(), None, _now()])
+                running.append([key, item, st, proc, parent_conn, time.monotonic(), None, _now(), None])
             if not running:
                 if not ready:
                     for key in list(todo):  # unsatisfiable (cycle)
@@ -618,7 +672,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 continue
             time.sleep(_POLL_S)
             for r in list(running):
-                key, item, st, proc, conn, spawned, run_started, started_utc = r
+                key, item, st, proc, conn, spawned, run_started, started_utc, _info = r
                 msg = None
                 eof = False
 
@@ -629,6 +683,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                             m = conn.recv()
                             if m[0] == "started":
                                 r[6] = time.monotonic()
+                                r[8] = m[1]  # the step's tool / version / command, if it said
                                 act_start(key, item, st)
                             else:
                                 msg = m
@@ -660,9 +715,9 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                     running.remove(r)
                     _stop(proc)
                     conn.close()
-                    partial = timed_out_rows(key, st, limit)
+                    partial = timed_out_rows(key, st, r[8])
                     if partial is not None:
-                        complete(key, item, st, partial, started_utc)
+                        complete(key, item, st, partial, started_utc, timed_out=limit)
                     else:
                         fail_unrun(key, item, st, f"timeout after {limit}s", started_utc)
                 elif r[6] is None and time.monotonic() - spawned > _STARTUP_GUARD_S:

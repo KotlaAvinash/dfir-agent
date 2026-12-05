@@ -67,15 +67,21 @@ class HangParser:
 
 @register
 class RowsThenHangParser:
-    """Writes 3 complete rows and a cut-off 4th line to rows.jsonl, then hangs past any short timeout."""
+    """Writes 3 good rows, 1 complete but malformed line and a cut-off last line to rows.jsonl plus a
+    tool log, then hangs past any short timeout."""
     name = "rows_then_hang"
+
+    def describe(self, item, ctx):
+        return {"tool": "fake-rows", "tool_version": "3.1", "command": ["fake-rows", "--in", str(item.path)]}
 
     def run(self, item, ctx):
         ctx.work_dir.mkdir(parents=True, exist_ok=True)
+        (ctx.work_dir / "tool.log").write_text("started\n3 rows so far\n", encoding="utf-8")
         with (ctx.work_dir / "rows.jsonl").open("w", encoding="utf-8", newline="\n") as f:
             for i in range(3):
                 f.write(json.dumps({"kind": "event", "ts_utc": f"2024-01-01T00:00:0{i}Z",
                                     "artifact": "test", "message": f"m{i}"}) + "\n")
+            f.write("not json\n")
             f.write('{"kind": "event", "ts_utc": "2024-01-01T00:00:09Z", "artif')
             f.flush()
             time.sleep(60)

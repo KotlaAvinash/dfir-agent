@@ -267,6 +267,44 @@ def _plugins(ctx: StepContext) -> list[str]:
     return list(dict.fromkeys(p for group in ctx.settings.dissect_plugin_groups.values() for p in group))
 
 
+class _UnsplitCommands:
+    """B2: flow.record's ``command`` field type splits its value with ``shlex.split`` while Dissect
+    builds the record INSIDE the plugin's generator (e.g. RunKeyRecord in runkeys), so one value with
+    unbalanced quotes raised there and ended the plugin. While active (only inside the step process,
+    for the duration of the parse), a value that cannot be split is kept whole as the executable with
+    no arguments, as ``command._split`` would return it, and counted. Restored on exit."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self._cls = None
+        self._orig = None
+
+    def __enter__(self):
+        try:
+            from flow.record.fieldtypes import command
+        except Exception:  # noqa: BLE001 - nothing to patch
+            return self
+        orig = command.__dict__.get("_split")
+        if orig is None:
+            return self
+        guard = self
+
+        def _split(cmd, value):
+            try:
+                return orig(cmd, value)
+            except ValueError:  # shlex: "No closing quotation" / "No escaped character"
+                guard.count += 1
+                return cmd._path_type(value), []
+
+        self._cls, self._orig = command, orig
+        command._split = _split
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._cls is not None:
+            self._cls._split = self._orig
+
+
 def _oneline(e: BaseException) -> str:
     return " ".join(str(e).split()) or type(e).__name__
 
@@ -316,7 +354,8 @@ def _run_plugin(target, plugin: str, evidence_id: str, host: str, out, notes: li
         state, reason = "records_skipped", skip_note.split(": ", 1)[1]
     if died is not None:
         if n or bad:
-            notes.append(f"plugin {plugin} stopped after {n} records: {died}; the remaining records "
+            where = f"after {n} records" if n else "before any row was written"
+            notes.append(f"plugin {plugin} stopped {where}: {died}; the remaining records "
                          f"of this plugin are lost (Dissect's record iterator ended)")
             state = "stopped"
         else:
@@ -333,6 +372,13 @@ class DissectWindows:
 
     name = "dissect_windows"
 
+    def describe(self, item: EvidenceItem, ctx: StepContext) -> dict:
+        """Tool, version and command of this step, known before it runs (the runner records them
+        for a step it has to kill on timeout)."""
+        return {"tool": "dissect.target", "tool_version": _version(),
+                "command": ["dissect.target", "Target.open", str(item.path),
+                            "plugins=" + ",".join(_plugins(ctx))]}
+
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         holder: list = []
         try:
@@ -341,10 +387,9 @@ class DissectWindows:
             _close_all(holder)
 
     def _run(self, item: EvidenceItem, ctx: StepContext, holder: list) -> StepOutput:
-        version = _version()
-        tool = "dissect.target"
+        info = self.describe(item, ctx)
+        version, tool, command = info["tool_version"], info["tool"], info["command"]
         plugins = _plugins(ctx)
-        command = ["dissect.target", "Target.open", str(item.path), "plugins=" + ",".join(plugins)]
         target, host, failure = _open_windows(item, holder, command)
         if failure is not None:
             return failure
@@ -358,9 +403,14 @@ class DissectWindows:
         states: list[str] = []
         # rows are written and flushed as they come, so a step killed on timeout keeps them
         with rows_file.open("w", encoding="utf-8", newline="\n") as out, \
-                plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog:
+                plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog, \
+                _UnsplitCommands() as unsplit:
             for plugin in plugins:
+                before = unsplit.count
                 n, state, reason = _run_plugin(target, plugin, item.evidence_id, host, out, notes)
+                if unsplit.count > before:  # values kept whole: the records are all there
+                    notes.append(f"{plugin}: {unsplit.count - before} command value(s) not split "
+                                 f"(unbalanced quotes)")
                 skipped = skipped or state != "ok"
                 states.append(state)
                 total += n

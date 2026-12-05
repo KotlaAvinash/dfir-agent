@@ -272,16 +272,90 @@ def test_timeout_loads_complete_rows_and_marks_partial(env):
     case, manifest, settings, con, pbdir, _ = env
     settings.step_timeout_s = 2
     _write_pb(pbdir, "t", [("slow", "rows_then_hang", []), ("after_slow", "after_parser", ["slow"])])
-    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    act = ActivityLog(case.dir, "r1")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con, activity=act)}
     assert recs["slow"].status == "partial"
-    assert recs["slow"].notes == ["timed out after 2s; loaded 3 complete rows written before the timeout"]
-    assert _count(con) == 3  # the cut-off fourth line is ignored
+    # the count is of rows actually loaded (the complete but malformed line is not one of them)
+    assert recs["slow"].notes == ["1 malformed row(s) skipped",
+                                  "timed out after 2s; loaded 3 complete rows written before the timeout"]
+    assert _count(con) == 3  # the cut-off last line is ignored
     assert recs["after_slow"].status == "done"  # partial satisfies needs
     rows = case.work_dir / "E001" / "slow" / "rows.jsonl"
-    assert rows.read_text(encoding="utf-8").count("\n") == 3 and rows.read_text(encoding="utf-8").endswith("\n")
+    assert rows.read_text(encoding="utf-8").count("\n") == 4 and rows.read_text(encoding="utf-8").endswith("\n")
     parse = [r for r in _custody(case) if r["action"] == "parse" and r["args"][0] == "slow"]
     assert parse[-1]["status"] == "partial"
+    # tool, version and command come from the step (its parser's describe()), not placeholders
+    assert (parse[-1]["tool"], parse[-1]["tool_version"]) == ("fake-rows", "3.1")
+    assert parse[-1]["command"] == ["fake-rows", "--in", str(manifest.items[0].path)]
     assert case.load_state("steps")["E001"]["slow"]["status"] == "partial"
+    fin = _fin(load_activity(case.dir), "slow")[0]
+    assert fin["status"] == "partial" and fin["tool"] == "fake-rows" and fin["tool_version"] == "3.1"
+    by_file = {o["file"]: o for o in fin["outputs"]}
+    data = rows.read_bytes()
+    assert by_file["rows.jsonl"]["sha256"] == hashlib.sha256(data).hexdigest()
+    assert by_file["rows.jsonl"]["md5"] == hashlib.md5(data).hexdigest()
+    assert by_file["rows.jsonl"]["format"] == "jsonl"
+    log = case.work_dir / "E001" / "slow" / "tool.log"
+    assert by_file["tool.log"]["sha256"] == hashlib.sha256(log.read_bytes()).hexdigest()
+    assert by_file["tool.log"]["md5"] == hashlib.md5(log.read_bytes()).hexdigest()
+
+
+def test_renamed_group_leaves_no_orphan_rows_or_duplicates(env):
+    from dfir.activity import ActivityLog
+    case, manifest, settings, con, pbdir, _ = env
+    settings.dissect_plugin_groups = {"g1": ["a"], "browser": ["b"]}
+    (pbdir / "t.yaml").write_text(
+        "name: t\nsteps:\n  - {id: dissect_windows, parser: ok_parser, expand: dissect_plugin_groups, "
+        "expand_id: 'dissect_{group}'}\n", encoding="utf-8")
+    act = ActivityLog(case.dir, "r1")
+    run_pipeline(case, manifest, settings, con, activity=act)
+    assert case.load_state("steps")["E001"]["dissect_browser"]["expanded_from"] == "dissect_windows"
+    settings.dissect_plugin_groups = {"g1": ["a"], "web": ["b"]}  # browser renamed to web
+    recs = {r.step_id: r.status for r in run_pipeline(case, manifest, settings, con, activity=act)}
+    assert recs == {"dissect_g1": "done", "dissect_web": "done"}
+    assert dict(con.execute("select parser, count(*) from events group by 1").fetchall()) == {
+        "dissect_g1": 3, "dissect_web": 3}  # no dissect_browser orphans, nothing doubled
+    assert "dissect_browser" not in case.load_state("steps")["E001"]
+    assert "dissect_browser" not in case.load_state("artifacts")["E001"]
+    mig = [r for r in load_activity(case.dir) if r["kind"] == "step_migrated"]
+    assert [m["action"] for m in mig] == ["dissect_browser"]
+    # removing a group entirely also removes its rows
+    settings.dissect_plugin_groups = {"g1": ["a"]}
+    run_pipeline(case, manifest, settings, con, activity=act)
+    assert dict(con.execute("select parser, count(*) from events group by 1").fetchall()) == {"dissect_g1": 3}
+
+
+def test_failed_migration_delete_skips_the_group_steps(env, monkeypatch, tmp_path):
+    from dfir.store.loader import load_rows
+    case, manifest, settings, con, pbdir, _ = env
+    settings.dissect_plugin_groups = {"g1": ["a"], "g2": ["b"]}
+    (pbdir / "t.yaml").write_text(
+        "name: t\nsteps:\n  - {id: dissect_windows, parser: ok_parser, expand: dissect_plugin_groups, "
+        "expand_id: 'dissect_{group}'}\n  - {id: other, parser: ok_parser}\n", encoding="utf-8")
+    old = tmp_path / "old.jsonl"
+    old.write_text(json.dumps({"kind": "event", "artifact": "prefetch", "message": "old"}) + "\n",
+                   encoding="utf-8")
+    load_rows(con, old, "E001", "dissect_windows")
+    case.save_state("steps", {"E001": {"dissect_windows": {"status": "done", "notes": []}}})
+    real = runner.delete_rows
+
+    def failing(c, eid, key):
+        if key == "dissect_windows":
+            raise RuntimeError("database is locked")
+        return real(c, eid, key)
+    monkeypatch.setattr(runner, "delete_rows", failing)
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    for sid in ("dissect_g1", "dissect_g2"):  # not run: their rows would duplicate the old ones
+        assert recs[sid].status == "skipped"
+        assert "old rows of dissect_windows could not be removed" in recs[sid].notes[0]
+        assert "database is locked" in recs[sid].notes[0]
+    assert recs["other"].status == "done"
+    assert con.execute("select count(*) from events where parser like 'dissect_g%'").fetchone()[0] == 0
+    assert "dissect_windows" in case.load_state("steps")["E001"]  # tried again next run
+    monkeypatch.setattr(runner, "delete_rows", real)
+    recs = {r.step_id: r.status for r in run_pipeline(case, manifest, settings, con)}
+    assert recs == {"dissect_g1": "done", "dissect_g2": "done", "other": "done"}
+    assert con.execute("select count(*) from events where parser='dissect_windows'").fetchone()[0] == 0
 
 
 def test_timeout_without_rows_still_fails(env):

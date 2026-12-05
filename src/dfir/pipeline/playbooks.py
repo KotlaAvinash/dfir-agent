@@ -34,6 +34,7 @@ class PlaybookStep:
     # ordering only: scheduled once these steps have finished with ANY status (never skipped for it)
     after: list[str] = field(default_factory=list)
     params: dict = field(default_factory=dict)  # handed to the parser as StepContext.params
+    expanded_from: str | None = None  # id of the `expand` step this group step came from
 
 
 @dataclass
@@ -112,7 +113,8 @@ def _expand(name: str, raw: list[dict], settings) -> tuple[list[PlaybookStep], d
             ids.append(sid)
             steps.append(PlaybookStep(**{**base, "id": sid, "needs": list(base["needs"]),
                                          "after": list(base["after"])},
-                                      params={"group": group, "plugins": list(plugins)}))
+                                      params={"group": group, "plugins": list(plugins)},
+                                      expanded_from=s["id"]))
         aliases[s["id"]] = ids
     if aliases:
         def resolve(refs: list[str]) -> list[str]:

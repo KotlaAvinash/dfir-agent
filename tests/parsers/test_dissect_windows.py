@@ -260,7 +260,68 @@ def _gen_boom_first():
 
 
 def _gen_only_bad():
-    yield _BadRec()
+    yield _UnconvertibleRec()
+
+
+# ---- B2: the real failure is raised INSIDE Dissect's generator by flow.record's `command` type ----
+
+def _run_key_record():
+    """A record descriptor with a real flow.record `command` field, as RunKeyRecord has."""
+    from flow.record import RecordDescriptor
+    return RecordDescriptor("test/windows/registry/run", [
+        ("datetime", "ts"), ("wstring", "name"), ("command", "command"), ("string", "key")])
+
+
+_B2_VALUES = ["C:\\Windows\\a.exe -x", 'C:\\Program Files\\bad.exe "unclosed arg', "C:\\Windows\\c.exe /q"]
+
+
+def _gen_b2():
+    """Like dissect's RunKeysPlugin.runkeys: the record (and its command field) is built inside
+    the generator, so shlex's "No closing quotation" is raised by the generator itself."""
+    Rec = _run_key_record()
+    for i, v in enumerate(_B2_VALUES):
+        yield Rec(ts=datetime(2024, 1, 1 + i), name=f"k{i}", command=v, key="HKLM\\...\\Run")
+
+
+def test_b2_fixture_really_dies_inside_the_generator():
+    it = _gen_b2()
+    next(it)
+    with pytest.raises(ValueError, match="No closing quotation"):
+        next(it)
+
+
+def test_b2_unbalanced_quotes_keep_the_rest_of_the_plugin(tmp_path, monkeypatch):
+    from flow.record.fieldtypes import command
+    original = command.__dict__["_split"]
+    item, ctx = _setup(tmp_path, {"runkeys": _gen_b2, "prefetch": _gen_ok}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    rows = [json.loads(x) for x in out.rows_file.read_text(encoding="utf-8").splitlines()]
+    assert [r["extra"]["name"] for r in rows if r["artifact"] == "runkeys"] == ["k0", "k1", "k2"]
+    assert 'bad.exe "unclosed arg' in rows[1]["extra"]["command"]  # the value is kept, not split
+    assert "runkeys: 1 command value(s) not split (unbalanced quotes)" in out.notes
+    assert not any("stopped" in n for n in out.notes)
+    assert command.__dict__["_split"] is original  # only patched while the parse runs
+    with pytest.raises(ValueError):  # and really restored
+        list(_gen_b2())
+
+
+def test_dead_iterator_after_only_bad_records_does_not_say_stopped_after_0(tmp_path, monkeypatch):
+    def gen():
+        yield _UnconvertibleRec()
+        raise RuntimeError("corrupt hive")
+    item, ctx = _setup(tmp_path, {"runkeys": gen}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert not any("after 0 records" in n for n in out.notes), out.notes
+    assert any(n.startswith("plugin runkeys stopped before any row was written: corrupt hive")
+               for n in out.notes)
+
+
+def test_describe_gives_tool_version_and_command(tmp_path, monkeypatch):
+    item, ctx = _setup(tmp_path, {"prefetch": _gen_ok}, monkeypatch)
+    ctx.params = {"group": "execution", "plugins": ["prefetch", "shimcache"]}
+    info = DissectWindows().describe(item, ctx)
+    assert info["tool"] == "dissect.target" and info["tool_version"]
+    assert info["command"] == ["dissect.target", "Target.open", str(item.path), "plugins=prefetch,shimcache"]
 
 
 def test_run_non_windows_and_no_logs_dir(tmp_path, monkeypatch):
@@ -333,29 +394,30 @@ def test_dissect_declares_rows_and_plugin_log(tmp_path, monkeypatch):
     assert lines[2].startswith("plugin=runkeys records=1 status=stopped reason=corrupt hive")
 
 
-class _BadRec:
-    """A record whose conversion raises (as a malformed field value does)."""
+class _UnconvertibleRec:
+    """A record that Dissect yielded fine but that our conversion to a row cannot handle (the
+    failure happens in OUR code, after the iterator returned it). Not B2: see the real B2 test."""
 
     def _asdict(self):
-        raise ValueError("No closing quotation")
+        raise ValueError("record cannot be converted to a row")
 
 
 def _gen_one_bad():
     yield _Rec({"ts": datetime(2024, 1, 1), "name": "BEFORE"})
-    yield _BadRec()
+    yield _UnconvertibleRec()
     yield _Rec({"ts": datetime(2024, 1, 2), "name": "AFTER1"})
-    yield _BadRec()
+    yield _UnconvertibleRec()
     yield _Rec({"ts": datetime(2024, 1, 3), "name": "AFTER2"})
 
 
-def test_rf3_bad_record_skipped_and_plugin_continues(tmp_path, monkeypatch):
+def test_rf3_unconvertible_record_skipped_and_plugin_continues(tmp_path, monkeypatch):
     item, ctx = _setup(tmp_path, {"runkeys": _gen_one_bad, "prefetch": _gen_ok}, monkeypatch)
     out = DissectWindows().run(item, ctx)
     rows = [json.loads(x) for x in out.rows_file.read_text(encoding="utf-8").splitlines()]
     names = [r["extra"].get("name") for r in rows]
     assert names == ["BEFORE", "AFTER1", "AFTER2", "A.EXE", "B.EXE"]  # before AND after the bad one
     assert out.status == "partial"
-    assert "runkeys: 2 record(s) skipped (ValueError: No closing quotation)" in out.notes
+    assert "runkeys: 2 record(s) skipped (ValueError: record cannot be converted to a row)" in out.notes
     log = (ctx.work_dir / "dissect.log").read_text(encoding="utf-8").splitlines()
     assert log[0].startswith("plugin=runkeys records=3 status=records_skipped reason=2 record(s) skipped")
     assert log[1] == "plugin=prefetch records=2 status=ok reason=-"

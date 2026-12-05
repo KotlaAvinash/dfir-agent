@@ -27,7 +27,7 @@ def _config(d: Path, hayabusa: Path) -> Path:
     d.mkdir(parents=True, exist_ok=True)
     (d / "settings.yaml").write_text(
         f"workers: 1\ntools:\n  hayabusa: '{hayabusa.as_posix()}'\n"
-        "dissect_plugins_fast: []\nstep_timeout_s: 60\nagent_max_steps: 10\n", encoding="utf-8")
+        "dissect_plugin_groups: {}\nstep_timeout_s: 60\nagent_max_steps: 10\n", encoding="utf-8")
     (d / "models.yaml").write_text("roles:\n  lead:\n    - {provider: fake, model: f1}\n"
                                    "    - {provider: fake2, model: f2}\n", encoding="utf-8")
     return d
@@ -43,7 +43,7 @@ def env(tmp_path, monkeypatch):
     brief.write_text("Suspected intrusion on WS01", encoding="utf-8")
     cfg = _config(tmp_path / "config", tmp_path / "tools" / "hayabusa.exe")
     monkeypatch.setattr(runner, "load_playbook",
-                        lambda name: Playbook(name, [PlaybookStep("ok", "ok_parser")]))
+                        lambda name, **kw: Playbook(name, [PlaybookStep("ok", "ok_parser")]))
     monkeypatch.setattr(cli, "fix_missing", lambda settings: list(ALL_OK))
     monkeypatch.setattr(cli, "probe_disk", lambda item, timeout_s: ProbeResult("WS01", "windows", ["NtfsFilesystem"], None))
     return tmp_path, ev, brief, cfg
@@ -225,7 +225,7 @@ def test_default_relative_cases_dir_gives_absolute_step_paths(env, monkeypatch):
     # another cwd, so every path handed to a step must be absolute.
     tmp_path, ev, brief, cfg = env
     monkeypatch.setattr(runner, "load_playbook",
-                        lambda name: Playbook(name, [PlaybookStep("ctx", "ctx_parser")]))
+                        lambda name, **kw: Playbook(name, [PlaybookStep("ctx", "ctx_parser")]))
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     res = _run(cfg, "--case-dir", "cases/rel", str(ev))
     assert res.exit_code == 0, res.output
@@ -239,7 +239,7 @@ def test_changed_evidence_is_rehashed_and_reparsed(env, monkeypatch):
     import hashlib
     tmp_path, ev, brief, cfg = env
     monkeypatch.setattr(runner, "load_playbook",
-                        lambda name: Playbook(name, [PlaybookStep("hash", "hash"),
+                        lambda name, **kw: Playbook(name, [PlaybookStep("hash", "hash"),
                                                      PlaybookStep("ok", "ok_parser")]))
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
@@ -617,7 +617,7 @@ def test_locked_extracted_dir_does_not_abort_intake_or_keep_stale_results(env, m
     # C1: a changed file whose extracted folder cannot be deleted must still be re-parsed.
     tmp_path, ev, brief, cfg = env
     monkeypatch.setattr(runner, "load_playbook",
-                        lambda name: Playbook(name, [PlaybookStep("hash", "hash"),
+                        lambda name, **kw: Playbook(name, [PlaybookStep("hash", "hash"),
                                                      PlaybookStep("ok", "ok_parser")]))
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 0
@@ -861,7 +861,8 @@ def _real_log_playbooks(monkeypatch):
     from dfir.pipeline.playbooks import load_playbook as real
     fake = runner.load_playbook
     monkeypatch.setattr(runner, "load_playbook",
-                        lambda name: real(name) if name in ("log_source", "evtx_logs") else fake(name))
+                        lambda name, **kw: (real(name, **kw) if name in ("log_source", "evtx_logs")
+                                            else fake(name, **kw)))
 
 
 def _answer(cfg, case_dir, *args):
@@ -1120,9 +1121,9 @@ def _logs_playbooks(monkeypatch):
     from dfir.pipeline.playbooks import load_playbook as real
     fake = runner.load_playbook
 
-    def load(name):
+    def load(name, **kw):
         if name == "log_source":
-            return real(name)
+            return real(name, **kw)
         if name == "evtx_logs":
             return Playbook(name, [PlaybookStep("hash", "hash", timeout_s=None),
                                    PlaybookStep("evtx_parse", "fake_evtx_parse", needs=["hash"])])
@@ -1130,7 +1131,7 @@ def _logs_playbooks(monkeypatch):
             return Playbook(name, [PlaybookStep("hash", "hash", timeout_s=None),
                                    PlaybookStep("media_hash", "media_hash", needs=["hash"],
                                                 when="acquisition_log", timeout_s=None)])
-        return fake(name)
+        return fake(name, **kw)
     monkeypatch.setattr(runner, "load_playbook", load)
 
 

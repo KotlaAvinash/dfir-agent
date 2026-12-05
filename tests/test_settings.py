@@ -7,13 +7,42 @@ def test_load_settings_resolves_tool_paths(tmp_path):
     (tmp_path / "config").mkdir()
     (tmp_path / "config/settings.yaml").write_text(
         "workers: 4\ntools:\n  hayabusa: tools/hayabusa/hayabusa.exe\n"
-        "dissect_plugins_fast: [evtx, prefetch]\n")
+        "dissect_plugin_groups:\n  logs: [evtx]\n  exec: [prefetch, shimcache]\n")
     s = load_settings(tmp_path / "config/settings.yaml")
     assert s.workers == 4
     assert s.tools["hayabusa"] == tmp_path / "tools/hayabusa/hayabusa.exe"
     assert s.sql_row_cap == 200 and s.tool_output_chars == 20000
     assert s.agent_max_steps == 60 and s.step_timeout_s == 7200
-    assert s.dissect_plugins_fast == ["evtx", "prefetch"]
+    assert s.dissect_plugin_groups == {"logs": ["evtx"], "exec": ["prefetch", "shimcache"]}
+    assert list(s.dissect_plugin_groups) == ["logs", "exec"]  # insertion order kept
+
+
+def test_dissect_plugin_groups_default_and_validation(tmp_path):
+    import pytest
+    from dfir.settings import Settings
+    assert Settings(workers=1, tools={}).dissect_plugin_groups == {
+        "evtx": ["evtx"],
+        "execution": ["prefetch", "amcache.applications", "amcache.application_files", "shimcache"],
+        "persistence": ["services", "runkeys", "tasks"],
+        "accounts": ["users"],
+        "filesystem": ["lnk"],
+        "browser": ["browser.history"],
+    }
+    (tmp_path / "config").mkdir()
+    f = tmp_path / "config/settings.yaml"
+    for bad, msg in (("dissect_plugin_groups:\n  bad-name: [evtx]\n", "bad-name"),
+                     ("dissect_plugin_groups:\n  ok: []\n", "ok"),
+                     ("dissect_plugin_groups:\n  ok: evtx\n", "ok"),
+                     ("dissect_plugin_groups:\n  ok: [evtx, '']\n", "ok"),
+                     ("dissect_plugin_groups: [evtx]\n", "dissect_plugin_groups")):
+        f.write_text("workers: 1\n" + bad)
+        with pytest.raises(ValueError, match=msg):
+            load_settings(f)
+    f.write_text("workers: 1\ndissect_plugins_fast: [evtx]\n")  # the old setting names the new one
+    with pytest.raises(ValueError, match="dissect_plugin_groups"):
+        load_settings(f)
+    with pytest.raises(ValueError, match="identifier"):
+        Settings(workers=1, tools={}, dissect_plugin_groups={"a b": ["evtx"]})
 
 
 def test_agent_db_limits_defaults_and_repo_config():
@@ -27,10 +56,13 @@ def test_agent_db_limits_defaults_and_repo_config():
 def test_repo_dissect_plugins_are_real_functions():
     # M2: `amcache` is only a namespace; the config must name real record functions.
     from dissect.target.plugin import find_functions
+    from dfir.settings import Settings
     st = load_settings(Path(__file__).resolve().parents[1] / "config" / "settings.yaml")
-    assert "amcache" not in st.dissect_plugins_fast
-    assert {"amcache.applications", "amcache.application_files"} <= set(st.dissect_plugins_fast)
-    for name in st.dissect_plugins_fast:
+    plugins = [p for group in st.dissect_plugin_groups.values() for p in group]
+    assert "amcache" not in plugins
+    assert {"amcache.applications", "amcache.application_files"} <= set(plugins)
+    assert st.dissect_plugin_groups == Settings(workers=1, tools={}).dissect_plugin_groups
+    for name in plugins:
         found, _ = find_functions(name)
         assert any(f.name == name and f.output == "record" for f in found), name
 

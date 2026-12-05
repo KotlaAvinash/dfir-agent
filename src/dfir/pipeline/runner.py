@@ -2,12 +2,14 @@
 
 At most ``settings.workers`` step processes are alive at once. The timeout clock
 starts when a step's process starts; on timeout the process is terminated (then
-killed) so nothing lingers. A child that dies without a result (crash) fails only
-its own step.
+killed) so nothing lingers; complete lines it had already written to its work dir's
+rows.jsonl are loaded and the step is ``partial`` (else it fails). A child that dies
+without a result (crash) fails only its own step.
 """
 from __future__ import annotations
 
 import importlib
+import json
 import multiprocessing as mp
 import os
 import shutil
@@ -37,6 +39,7 @@ _POLL_S = 0.02
 _STARTUP_GUARD_S = 120  # spawn + imports must finish within this, no 'started' otherwise
 _TAIL_LINES = 50
 _TAIL_BYTES = 64 * 1024
+_ROWS = "rows.jsonl"  # the conventional rows file in a step's work dir (partial load on timeout)
 
 
 @dataclass
@@ -97,6 +100,33 @@ def _tail(path: Path, n: int = _TAIL_LINES) -> str:
     if size > _TAIL_BYTES and lines:
         lines = lines[1:]  # first line is probably cut
     return "\n".join(lines[-n:])
+
+
+def _keep_complete_lines(path: Path) -> int:
+    """Cut ``path`` back to its last newline (a step killed mid-write leaves a partial last line)
+    and return how many non-blank complete lines it holds. 0 when the file is missing."""
+    if not path.is_file():
+        return 0
+    with open(path, "r+b") as fh:
+        end = fh.seek(0, 2)
+        pos = end
+        while pos > 0:
+            step = min(_TAIL_BYTES, pos)
+            fh.seek(pos - step)
+            chunk = fh.read(step)
+            i = chunk.rfind(b"\n")
+            if i >= 0:
+                pos = pos - step + i + 1
+                break
+            pos -= step
+        if pos != end:
+            fh.truncate(pos)
+    n = 0
+    with open(path, "rb") as fh:
+        for line in fh:
+            if line.strip():
+                n += 1
+    return n
 
 
 def _now() -> str:
@@ -163,6 +193,8 @@ def _resume_key(item: EvidenceItem, st, settings: Settings, cache: dict, case: C
     host, so editing the profile or answering a question re-parses the source."""
     if st.parser == "listing_check":
         return acquisition.listing_check_key(case, item) if case is not None else ""
+    if getattr(st, "params", None):  # an expanded group step: editing the group's list reruns it
+        return "params:" + json.dumps(st.params, sort_keys=True)
     if st.parser != "log_parse":
         return ""
     folder = getattr(settings, "log_profiles_dir", None)
@@ -203,7 +235,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         if not item.playbook:
             continue
         pb = playbooks.get(item.playbook) or playbooks.setdefault(
-            item.playbook, load_playbook(item.playbook))
+            item.playbook, load_playbook(item.playbook, settings=settings))
         for st in pb.steps:
             key = (item.evidence_id, st.id)
             order.append(key)
@@ -311,10 +343,12 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         merge_extraction_index(key, item, st, notes)
         if status in _OK:
             try:
-                delete_rows(con, item.evidence_id, st.parser)
+                # rows are keyed by step id (the parser name for every step but expanded group
+                # steps, which share a parser): one group's reload never drops a sibling's rows
+                delete_rows(con, item.evidence_id, st.id)
                 if out.rows_file and Path(out.rows_file).exists():
                     stats: dict = {}
-                    rows_loaded = load_rows(con, Path(out.rows_file), item.evidence_id, st.parser,
+                    rows_loaded = load_rows(con, Path(out.rows_file), item.evidence_id, st.id,
                                             stats, settings=settings)
                     if stats.get("skipped"):
                         notes.append(f"{stats['skipped']} malformed row(s) skipped")
@@ -416,6 +450,26 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         """Per-step ``timeout_s`` from the playbook (None = no limit), else the global setting."""
         return settings.step_timeout_s if st.timeout_s == USE_SETTINGS else st.timeout_s
 
+    def timed_out_rows(key, st, limit) -> StepOutput | None:
+        """A killed step that had written rows incrementally keeps its complete lines: the cut-off
+        last line is dropped from rows.jsonl and the step is loaded as ``partial`` (None: nothing to
+        keep, the step fails as before). Hash steps never take this path. Never raises."""
+        if st.parser in ("hash", "media_hash"):
+            return None
+        rows = case.work_dir / key[0] / key[1] / _ROWS
+        try:
+            n = _keep_complete_lines(rows)
+        except Exception:  # noqa: BLE001 - an unreadable file just means the step failed
+            return None
+        if not n:
+            return None
+        note = f"timed out after {limit}s; loaded {n} complete rows written before the timeout"
+        try:
+            outputs = [describe_file(rows, "jsonl", n)]  # the child never got to declare it
+        except Exception:  # noqa: BLE001
+            outputs = []
+        return StepOutput("partial", rows, {}, [note], tool=st.parser, outputs=outputs)
+
     def requeue(eid: str) -> None:
         """An answer made the parse steps of ``eid`` stale: drop their results (running ones are
         stopped) and queue them again with the item's new settings."""
@@ -507,9 +561,11 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                     work = case.work_dir / item.evidence_id / st.id
                     work.mkdir(parents=True, exist_ok=True)
                     (work / "index_part.csv").unlink(missing_ok=True)  # never merge a stale part
+                    (work / _ROWS).unlink(missing_ok=True)  # never load stale rows on a timeout
                     ctx = StepContext(case.dir, work, settings,
                                       {n: arts.get((key[0], n), {}) for n in st.needs},
-                                      case.extracted_dir / (item.label or item.evidence_id))
+                                      case.extracted_dir / (item.label or item.evidence_id),
+                                      params=dict(getattr(st, "params", None) or {}))
                     ready.append((key, item, st, ctx, type(parser).__module__))
             while ready and len(running) < workers:
                 if ready[0][2].parser in _ANSWER_STEPS:
@@ -577,7 +633,11 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                     running.remove(r)
                     _stop(proc)
                     conn.close()
-                    fail_unrun(key, item, st, f"timeout after {limit}s", started_utc)
+                    partial = timed_out_rows(key, st, limit)
+                    if partial is not None:
+                        complete(key, item, st, partial, started_utc)
+                    else:
+                        fail_unrun(key, item, st, f"timeout after {limit}s", started_utc)
                 elif r[6] is None and time.monotonic() - spawned > _STARTUP_GUARD_S:
                     running.remove(r)
                     _stop(proc)

@@ -26,7 +26,7 @@ def env(tmp_path, monkeypatch):
     pbdir = tmp_path / "pb"
     pbdir.mkdir()
     real = load_playbook
-    monkeypatch.setattr(runner, "load_playbook", lambda n: real(n, dirs=[pbdir]))
+    monkeypatch.setattr(runner, "load_playbook", lambda n, **kw: real(n, dirs=[pbdir], **kw))
     case = Case.open(tmp_path / "cases with space", "C1")
     ev = tmp_path / "ev dir" / "disk.dd"
     ev.parent.mkdir()
@@ -106,21 +106,148 @@ def test_item_without_playbook_has_no_steps(env):
     assert run_pipeline(case, manifest, settings, con) == []
 
 
+_GROUP_STEPS = ["dissect_evtx", "dissect_execution", "dissect_persistence", "dissect_accounts",
+                "dissect_filesystem", "dissect_browser"]
+
+
 def test_default_playbook_loads():
     pb = load_playbook("windows_disk")
-    assert [s.id for s in pb.steps] == ["hash", "dissect_evtx_extract", "extract_triage", "dissect_windows",
+    assert [s.id for s in pb.steps] == ["hash", "dissect_evtx_extract", "extract_triage", *_GROUP_STEPS,
                                        "hayabusa", "media_hash", "listing_check"]
-    assert pb.steps[4].needs == ["dissect_evtx_extract"]
-    mh = pb.steps[5]  # verified after parsing, only when the image has an acquisition log
+    steps = {s.id: s for s in pb.steps}
+    assert steps["hayabusa"].needs == ["dissect_evtx_extract"]
+    mh = steps["media_hash"]  # verified after parsing, only when the image has an acquisition log
     assert (mh.needs, mh.after, mh.when, mh.timeout_s) == (
-        ["hash"], ["dissect_windows", "extract_triage"], "acquisition_log", None)
-    lc = pb.steps[6]
+        ["hash"], [*_GROUP_STEPS, "extract_triage"], "acquisition_log", None)
+    lc = steps["listing_check"]
     assert (lc.needs, lc.after, lc.when) == ([], ["extract_triage"], "acquisition_listing")
     assert pb.steps[0].timeout_s is None  # hashing a huge image is never killed
     assert pb.steps[1].timeout_s == runner.USE_SETTINGS
     import dfir.parsers  # noqa: F401
     assert get_parser("hash").name == "hash"
     assert get_parser("dissect_evtx_extract").name == "dissect_evtx_extract"
+
+
+def test_dissect_step_expands_per_plugin_group():
+    # one step per settings group, all needs: [], same parser, each with its group's plugins
+    pb = load_playbook("windows_disk")
+    groups = Settings(workers=1, tools={}).dissect_plugin_groups
+    expanded = [s for s in pb.steps if s.id in _GROUP_STEPS]
+    assert [s.id for s in expanded] == [f"dissect_{g}" for g in groups]
+    for s, (g, plugins) in zip(expanded, groups.items()):
+        assert (s.parser, s.needs, s.after, s.tier) == ("dissect_windows", [], [], "fast")
+        assert s.params == {"group": g, "plugins": plugins}
+    assert "dissect_windows" not in {s.id for s in pb.steps}
+    # the groups come from the settings handed to the loader
+    st = Settings(workers=1, tools={}, dissect_plugin_groups={"a": ["evtx"], "b": ["lnk", "users"]})
+    pb = load_playbook("windows_disk", settings=st)
+    steps = {s.id: s for s in pb.steps}
+    assert [s.id for s in pb.steps if s.parser == "dissect_windows"] == ["dissect_a", "dissect_b"]
+    assert steps["dissect_b"].params == {"group": "b", "plugins": ["lnk", "users"]}
+    assert steps["media_hash"].after == ["dissect_a", "dissect_b", "extract_triage"]
+
+
+def test_expanded_step_needs_and_after_resolve_to_every_group(tmp_path):
+    (tmp_path / "x.yaml").write_text(
+        "name: x\nsteps:\n"
+        "  - {id: scan, parser: p, needs: [], expand: dissect_plugin_groups, expand_id: 'scan_{group}'}\n"
+        "  - {id: later, parser: q, needs: [scan], after: [scan, other]}\n"
+        "  - {id: other, parser: q}\n", encoding="utf-8")
+    st = Settings(workers=1, tools={}, dissect_plugin_groups={"one": ["a"], "two": ["b", "c"]})
+    pb = load_playbook("x", dirs=[tmp_path], settings=st)
+    steps = {s.id: s for s in pb.steps}
+    assert list(steps) == ["scan_one", "scan_two", "later", "other"]
+    assert steps["later"].needs == ["scan_one", "scan_two"]
+    assert steps["later"].after == ["scan_one", "scan_two", "other"]
+    # an expanded id colliding with another step is a duplicate
+    st2 = Settings(workers=1, tools={}, dissect_plugin_groups={"x": ["a"]})
+    (tmp_path / "y.yaml").write_text(
+        "name: y\nsteps:\n  - {id: scan, parser: p, expand: dissect_plugin_groups, expand_id: 'scan_{group}'}\n"
+        "  - {id: scan_x, parser: q}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate step id"):
+        load_playbook("y", dirs=[tmp_path], settings=st2)
+    (tmp_path / "z.yaml").write_text(
+        "name: z\nsteps:\n  - {id: scan, parser: p, expand: not_a_setting}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="expand"):
+        load_playbook("z", dirs=[tmp_path], settings=st)
+
+
+def test_expanded_groups_run_with_their_params(env):
+    case, manifest, settings, con, pbdir, _ = env
+    settings.workers = 3
+    settings.dissect_plugin_groups = {"g1": ["a"], "g2": ["b"], "g3": ["c"]}
+    (pbdir / "t.yaml").write_text(
+        "name: t\nsteps:\n"
+        "  - {id: grp, parser: sleep2_parser, needs: [], expand: dissect_plugin_groups, "
+        "expand_id: 'grp_{group}'}\n"
+        "  - {id: par, parser: params_parser, needs: [], expand: dissect_plugin_groups, "
+        "expand_id: 'par_{group}'}\n"
+        "  - {id: last, parser: after_parser, after: [grp]}\n", encoding="utf-8")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert all(r.status == "done" for r in recs.values()), recs
+    arts = case.load_state("artifacts")["E001"]
+    assert arts["par_g2"] == {"params": {"group": "g2", "plugins": ["b"]}}
+    # `after: [grp]` waited for every group step
+    order = [r["args"][0] for r in _custody(case) if r["action"] == "parse"]
+    assert order.index("last") > max(order.index(f"grp_g{i}") for i in (1, 2, 3))
+
+
+def test_changed_group_plugins_rerun_the_group_step(env):
+    # adding a plugin to a group (a quick win) reruns that group's step on an existing case
+    case, manifest, settings, con, pbdir, _ = env
+    settings.dissect_plugin_groups = {"g1": ["a"], "g2": ["b"]}
+    (pbdir / "t.yaml").write_text(
+        "name: t\nsteps:\n  - {id: par, parser: params_parser, expand: dissect_plugin_groups, "
+        "expand_id: 'par_{group}'}\n", encoding="utf-8")
+    run_pipeline(case, manifest, settings, con)
+    settings.dissect_plugin_groups = {"g1": ["a", "z"], "g2": ["b"]}
+    run_pipeline(case, manifest, settings, con)
+    arts = case.load_state("artifacts")["E001"]
+    assert arts["par_g1"]["params"]["plugins"] == ["a", "z"]
+    runs = [r["args"][0] for r in _custody(case) if r["action"] == "parse"]
+    assert runs.count("par_g1") == 2 and runs.count("par_g2") == 1
+
+
+def test_group_steps_keep_each_others_rows(env):
+    # rows are keyed by step: one group step's reload must not delete a sibling group's rows
+    case, manifest, settings, con, pbdir, _ = env
+    settings.dissect_plugin_groups = {"g1": ["a"], "g2": ["b"]}
+    (pbdir / "t.yaml").write_text(
+        "name: t\nsteps:\n  - {id: rows, parser: ok_parser, expand: dissect_plugin_groups, "
+        "expand_id: 'rows_{group}'}\n", encoding="utf-8")
+    run_pipeline(case, manifest, settings, con)
+    assert _count(con) == 6
+    assert dict(con.execute("select parser, count(*) from events group by 1").fetchall()) == {
+        "rows_g1": 3, "rows_g2": 3}
+
+
+def test_timeout_loads_complete_rows_and_marks_partial(env):
+    case, manifest, settings, con, pbdir, _ = env
+    settings.step_timeout_s = 2
+    _write_pb(pbdir, "t", [("slow", "rows_then_hang", []), ("after_slow", "after_parser", ["slow"])])
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["slow"].status == "partial"
+    assert recs["slow"].notes == ["timed out after 2s; loaded 3 complete rows written before the timeout"]
+    assert _count(con) == 3  # the cut-off fourth line is ignored
+    assert recs["after_slow"].status == "done"  # partial satisfies needs
+    rows = case.work_dir / "E001" / "slow" / "rows.jsonl"
+    assert rows.read_text(encoding="utf-8").count("\n") == 3 and rows.read_text(encoding="utf-8").endswith("\n")
+    parse = [r for r in _custody(case) if r["action"] == "parse" and r["args"][0] == "slow"]
+    assert parse[-1]["status"] == "partial"
+    assert case.load_state("steps")["E001"]["slow"]["status"] == "partial"
+
+
+def test_timeout_without_rows_still_fails(env):
+    case, manifest, settings, con, pbdir, _ = env
+    settings.step_timeout_s = 1
+    work = case.work_dir / "E001" / "slow"
+    work.mkdir(parents=True)
+    (work / "rows.jsonl").write_text('{"kind": "event", "message": "stale"}\n', encoding="utf-8")
+    _write_pb(pbdir, "t", [("slow", "sleep_parser", [])])
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    # a rows file left by an earlier run is never loaded as this run's partial output
+    assert recs["slow"].status == "failed" and recs["slow"].notes == ["timeout after 1s"]
+    assert _count(con) == 0
 
 
 def _add_item(manifest, tmp_path, eid="E002"):

@@ -258,7 +258,7 @@ def test_latest_logged_hash_matches_every_file(env, monkeypatch):
     from dfir.pipeline import runner
     from dfir.pipeline.playbooks import Playbook, PlaybookStep
     tmp_path, ev, brief, cfg = env
-    monkeypatch.setattr(runner, "load_playbook", lambda name: Playbook(
+    monkeypatch.setattr(runner, "load_playbook", lambda name, **kw: Playbook(
         name, [PlaybookStep("hash", "hash"), PlaybookStep("ok", "ok_parser")]))
     txt = tmp_path / "evidence dir" / "notes.txt"
     txt.write_text("just some text\n", encoding="utf-8")

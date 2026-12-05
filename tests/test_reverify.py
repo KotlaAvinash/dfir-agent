@@ -145,7 +145,7 @@ def _run_case(env, monkeypatch, *extra):
     tmp_path, ev, brief, cfg = env
     from dfir.pipeline import runner
     from dfir.pipeline.playbooks import Playbook, PlaybookStep
-    monkeypatch.setattr(runner, "load_playbook", lambda name: Playbook(
+    monkeypatch.setattr(runner, "load_playbook", lambda name, **kw: Playbook(
         name, [PlaybookStep("ok", "ok_parser"), PlaybookStep("hash", "hash")]))  # hashed at the end of the pipeline
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     res = _run(cfg, "--case-dir", "cases/t 1", "--brief", str(brief), *extra, str(ev))

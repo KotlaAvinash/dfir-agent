@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import math
+import time
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 
@@ -20,6 +21,7 @@ _PATH_KEYS = ("path", "target_path", "filename", "source")
 _MSG_SKIP = {"hostname", "domain"}
 _MAX_MSG_FIELDS = 8
 _EVTX_DIRS = ("sysvol/windows/system32/winevt/logs", "c:/windows/system32/winevt/logs")
+_FLUSH_S = 1.0  # rows reach the file at least this often (kept if the step is killed on timeout)
 
 
 def _json_safe(v):
@@ -256,8 +258,76 @@ class DissectEvtxExtract:
             _close_all(holder)
 
 
+def _plugins(ctx: StepContext) -> list[str]:
+    """The step's plugin group (playbook params); without one, every configured plugin in order."""
+    plugins = (ctx.params or {}).get("plugins")
+    if plugins:
+        return list(plugins)
+    return list(dict.fromkeys(p for group in ctx.settings.dissect_plugin_groups.values() for p in group))
+
+
+def _oneline(e: BaseException) -> str:
+    return " ".join(str(e).split()) or type(e).__name__
+
+
+def _run_plugin(target, plugin: str, evidence_id: str, host: str, out, notes: list[str]):
+    """Write one plugin's rows; return (rows written, state, reason) for the plugin log.
+
+    A record that cannot be converted or written is counted and skipped; the plugin goes on.
+    An exception from Dissect's own record iterator ends it (a generator that raised is finished
+    and cannot be resumed): the rows before it are kept, the rest of that plugin is lost."""
+    n = bad = 0
+    first: BaseException | None = None
+    last_flush = time.monotonic()
+    try:
+        it = iter(_call_plugin(target, plugin))
+    except Exception as e:
+        notes.append(f"plugin {plugin} skipped: {e}")
+        return 0, "skipped", _oneline(e)
+    died: BaseException | None = None
+    while True:
+        try:
+            rec = next(it)
+        except StopIteration:
+            break
+        except Exception as e:
+            died = e
+            break
+        try:
+            row = record_to_row(rec._asdict() if hasattr(rec, "_asdict") else dict(rec),
+                                plugin, evidence_id, host)
+            out.write(json.dumps(row, ensure_ascii=True) + "\n")
+            n += 1
+        except Exception as e:  # one bad record must not cost the plugin's other records
+            bad += 1
+            first = first or e
+            continue
+        if time.monotonic() - last_flush >= _FLUSH_S:
+            out.flush()
+            last_flush = time.monotonic()
+    out.flush()
+    state, reason = "ok", "-"
+    if bad:
+        skip_note = f"{plugin}: {bad} record(s) skipped ({type(first).__name__}: {_oneline(first)})"
+        notes.append(skip_note)
+        state, reason = "records_skipped", skip_note.split(": ", 1)[1]
+    if died is not None:
+        if n or bad:
+            notes.append(f"plugin {plugin} stopped after {n} records: {died}; the remaining records "
+                         f"of this plugin are lost (Dissect's record iterator ended)")
+            state = "stopped"
+        else:
+            notes.append(f"plugin {plugin} skipped: {died}")
+            state = "skipped"
+        reason = _oneline(died)
+    return n, state, reason
+
+
 @register
 class DissectWindows:
+    """Record plugins of one group (``ctx.params["plugins"]``, set by the playbook's per-group
+    expansion) -> event rows. Each group step opens the image itself (steps are processes)."""
+
     name = "dissect_windows"
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
@@ -270,8 +340,8 @@ class DissectWindows:
     def _run(self, item: EvidenceItem, ctx: StepContext, holder: list) -> StepOutput:
         version = _version()
         tool = "dissect.target"
-        command = ["dissect.target", "Target.open", str(item.path),
-                   "plugins=" + ",".join(ctx.settings.dissect_plugins_fast)]
+        plugins = _plugins(ctx)
+        command = ["dissect.target", "Target.open", str(item.path), "plugins=" + ",".join(plugins)]
         target, host, failure = _open_windows(item, holder, command)
         if failure is not None:
             return failure
@@ -282,31 +352,12 @@ class DissectWindows:
         notes: list[str] = []
         total = 0
         skipped = False
+        # rows are written and flushed as they come, so a step killed on timeout keeps them
         with rows_file.open("w", encoding="utf-8", newline="\n") as out, \
                 plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog:
-            for plugin in ctx.settings.dissect_plugins_fast:
-                n = 0
-                state, reason = "ok", "-"
-                try:
-                    it = iter(_call_plugin(target, plugin))
-                    while True:
-                        try:
-                            rec = next(it)
-                        except StopIteration:
-                            break
-                        row = record_to_row(rec._asdict() if hasattr(rec, "_asdict") else dict(rec),
-                                            plugin, item.evidence_id, host)
-                        out.write(json.dumps(row, ensure_ascii=True) + "\n")
-                        n += 1
-                except Exception as e:
-                    skipped = True
-                    if n:
-                        notes.append(f"plugin {plugin} stopped after {n} records: {e}")
-                        state = "stopped"
-                    else:
-                        notes.append(f"plugin {plugin} skipped: {e}")
-                        state = "skipped"
-                    reason = " ".join(str(e).split()) or type(e).__name__
+            for plugin in plugins:
+                n, state, reason = _run_plugin(target, plugin, item.evidence_id, host, out, notes)
+                skipped = skipped or state != "ok"
                 total += n
                 plog.write(f"plugin={plugin} records={n} status={state} reason={reason}\n")
                 plog.flush()

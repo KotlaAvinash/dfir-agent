@@ -322,7 +322,7 @@ def test_live_answer_picked_up_mid_run(tmp_path, monkeypatch):
     settings = _settings(log_profiles_dir=tmp_path / "profiles")
     Q.raise_questions(case, manifest, settings, PROFILES)
     assert _qid(case, "timezone") == "Q1"
-    monkeypatch.setattr(runner, "load_playbook", lambda name: Playbook(name, [
+    monkeypatch.setattr(runner, "load_playbook", lambda name, **kw: Playbook(name, [
         PlaybookStep("hash", "hash", timeout_s=None),
         PlaybookStep("log_parse", "log_parse", ["hash"]),
         PlaybookStep("hook", "answer_hook", ["log_parse"])]))

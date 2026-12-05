@@ -4,6 +4,11 @@
 ``null`` -> no timeout (e.g. hashing a multi-TB image); a number -> that many seconds.
 ``after`` is optional: step ids that must have finished (any status) first; ordering only.
 ``when`` is optional: an evidence item attribute; while it is falsy the step is skipped.
+``expand`` is optional: the name of a settings mapping of group name -> list (e.g.
+``dissect_plugin_groups``). The step is replaced by one step per group, id ``expand_id`` with
+``{group}`` filled in (default ``<id>_{group}``), same parser, needs, after, tier, timeout and
+when, and ``params = {"group": <name>, "plugins": <list>}``. A ``needs`` or ``after`` naming the
+original id resolves to all of the group steps.
 """
 from __future__ import annotations
 
@@ -11,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
+
+from dfir.settings import Settings, check_plugin_groups
 
 USE_SETTINGS = -1  # PlaybookStep.timeout_s marker: use settings.step_timeout_s
 DEFAULT_DIR = Path(__file__).resolve().parent.parent / "playbooks"
@@ -26,6 +33,7 @@ class PlaybookStep:
     when: str | None = None  # EvidenceItem attribute: the step is skipped while it is falsy
     # ordering only: scheduled once these steps have finished with ANY status (never skipped for it)
     after: list[str] = field(default_factory=list)
+    params: dict = field(default_factory=dict)  # handed to the parser as StepContext.params
 
 
 @dataclass
@@ -72,23 +80,55 @@ def _check_cycles(name: str, steps: list) -> None:
         visit(sid, [])
 
 
-def load_playbook(name: str, dirs: list[Path] | None = None) -> Playbook:
+def _groups(name: str, s: dict, settings) -> dict[str, list[str]]:
+    setting = s["expand"]
+    groups = getattr(settings, setting, None) if isinstance(setting, str) else None
+    if groups is None:
+        raise ValueError(f"playbook {name}: step {s.get('id')} expand must name a settings group mapping, "
+                         f"not {setting!r}")
+    return check_plugin_groups(groups, setting)
+
+
+def _expand(name: str, raw: list[dict], settings) -> list[PlaybookStep]:
+    """Build the steps; an ``expand`` step becomes one step per settings group and every
+    ``needs`` / ``after`` naming it is rewritten to all of them."""
+    steps: list[PlaybookStep] = []
+    aliases: dict[str, list[str]] = {}
+    for s in raw:
+        base = dict(id=s["id"], parser=s["parser"], needs=list(s.get("needs") or []),
+                    after=list(s.get("after") or []), tier=s.get("tier", "fast"),
+                    timeout_s=_timeout(name, s), when=_when(name, s))
+        if "expand" not in s:
+            steps.append(PlaybookStep(**base))
+            continue
+        pattern = str(s.get("expand_id") or f"{s['id']}_{{group}}")
+        if "{group}" not in pattern:
+            raise ValueError(f"playbook {name}: step {s['id']} expand_id must contain {{group}}")
+        ids = []
+        for group, plugins in _groups(name, s, settings).items():
+            sid = pattern.replace("{group}", group)
+            ids.append(sid)
+            steps.append(PlaybookStep(**{**base, "id": sid, "needs": list(base["needs"]),
+                                         "after": list(base["after"])},
+                                      params={"group": group, "plugins": list(plugins)}))
+        aliases[s["id"]] = ids
+    if aliases:
+        def resolve(refs: list[str]) -> list[str]:
+            return list(dict.fromkeys(r for ref in refs for r in aliases.get(ref, [ref])))
+        for st in steps:
+            st.needs, st.after = resolve(st.needs), resolve(st.after)
+    return steps
+
+
+def load_playbook(name: str, dirs: list[Path] | None = None, settings=None) -> Playbook:
+    """Load a playbook; ``expand`` steps take their groups from ``settings`` (None: the defaults)."""
+    if settings is None:
+        settings = Settings(workers=1, tools={})
     for d in dirs if dirs is not None else [DEFAULT_DIR]:
         path = Path(d) / f"{name}.yaml"
         if path.is_file():
             data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            steps = [
-                PlaybookStep(
-                    id=s["id"],
-                    parser=s["parser"],
-                    needs=list(s.get("needs") or []),
-                    after=list(s.get("after") or []),
-                    tier=s.get("tier", "fast"),
-                    timeout_s=_timeout(name, s),
-                    when=_when(name, s),
-                )
-                for s in data.get("steps", [])
-            ]
+            steps = _expand(name, data.get("steps", []), settings)
             ids = {s.id for s in steps}
             if len(ids) != len(steps):
                 raise ValueError(f"playbook {name}: duplicate step id")

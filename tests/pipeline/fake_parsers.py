@@ -66,6 +66,31 @@ class HangParser:
 
 
 @register
+class RowsThenHangParser:
+    """Writes 3 complete rows and a cut-off 4th line to rows.jsonl, then hangs past any short timeout."""
+    name = "rows_then_hang"
+
+    def run(self, item, ctx):
+        ctx.work_dir.mkdir(parents=True, exist_ok=True)
+        with (ctx.work_dir / "rows.jsonl").open("w", encoding="utf-8", newline="\n") as f:
+            for i in range(3):
+                f.write(json.dumps({"kind": "event", "ts_utc": f"2024-01-01T00:00:0{i}Z",
+                                    "artifact": "test", "message": f"m{i}"}) + "\n")
+            f.write('{"kind": "event", "ts_utc": "2024-01-01T00:00:09Z", "artif')
+            f.flush()
+            time.sleep(60)
+        return StepOutput("done", ctx.work_dir / "rows.jsonl", {}, [])
+
+
+@register
+class ParamsParser:
+    name = "params_parser"
+
+    def run(self, item, ctx):
+        return StepOutput("done", None, {"params": dict(ctx.params)}, [])
+
+
+@register
 class CrashParser:
     name = "crash_parser"
 

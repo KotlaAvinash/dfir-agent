@@ -158,8 +158,9 @@ def _setup(tmp_path, plugins, monkeypatch, osname="windows", logs=True):
     _FakeTarget.os = osname
     _FakeTarget.with_logs = logs
     monkeypatch.setattr(dw, "Target", _FakeTarget)
-    st = Settings(workers=1, tools={}, dissect_plugins_fast=list(plugins))
-    ctx = StepContext(case_dir=tmp_path, work_dir=tmp_path / "work", settings=st)
+    st = Settings(workers=1, tools={}, dissect_plugin_groups={"all": list(plugins)} if plugins else {})
+    ctx = StepContext(case_dir=tmp_path, work_dir=tmp_path / "work", settings=st,
+                      params={"group": "all", "plugins": list(plugins)})
     item = EvidenceItem(evidence_id="E001", path=tmp_path / "x.E01")
     return item, ctx
 
@@ -284,6 +285,71 @@ def test_dissect_declares_rows_and_plugin_log(tmp_path, monkeypatch):
     assert lines[0] == "plugin=prefetch records=2 status=ok reason=-"
     assert lines[1].startswith("plugin=evtx records=0 status=skipped reason=") and "nope" in lines[1]
     assert lines[2].startswith("plugin=runkeys records=1 status=stopped reason=corrupt hive")
+
+
+class _BadRec:
+    """A record whose conversion raises (as a malformed field value does)."""
+
+    def _asdict(self):
+        raise ValueError("No closing quotation")
+
+
+def _gen_one_bad():
+    yield _Rec({"ts": datetime(2024, 1, 1), "name": "BEFORE"})
+    yield _BadRec()
+    yield _Rec({"ts": datetime(2024, 1, 2), "name": "AFTER1"})
+    yield _BadRec()
+    yield _Rec({"ts": datetime(2024, 1, 3), "name": "AFTER2"})
+
+
+def test_rf3_bad_record_skipped_and_plugin_continues(tmp_path, monkeypatch):
+    item, ctx = _setup(tmp_path, {"runkeys": _gen_one_bad, "prefetch": _gen_ok}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    rows = [json.loads(x) for x in out.rows_file.read_text(encoding="utf-8").splitlines()]
+    names = [r["extra"].get("name") for r in rows]
+    assert names == ["BEFORE", "AFTER1", "AFTER2", "A.EXE", "B.EXE"]  # before AND after the bad one
+    assert out.status == "partial"
+    assert "runkeys: 2 record(s) skipped (ValueError: No closing quotation)" in out.notes
+    log = (ctx.work_dir / "dissect.log").read_text(encoding="utf-8").splitlines()
+    assert log[0].startswith("plugin=runkeys records=3 status=records_skipped reason=2 record(s) skipped")
+    assert log[1] == "plugin=prefetch records=2 status=ok reason=-"
+
+
+def test_rf3_dead_iterator_keeps_rows_before_and_other_plugins_run(tmp_path, monkeypatch):
+    item, ctx = _setup(tmp_path, {"runkeys": _gen_boom, "prefetch": _gen_ok}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    rows = [json.loads(x) for x in out.rows_file.read_text(encoding="utf-8").splitlines()]
+    assert [r["artifact"] for r in rows] == ["runkeys", "prefetch", "prefetch"]
+    assert out.status == "partial"
+    note = next(n for n in out.notes if n.startswith("plugin runkeys stopped after 1 records:"))
+    assert "corrupt hive" in note and "remaining records of this plugin are lost" in note
+
+
+def test_group_params_choose_the_plugins(tmp_path, monkeypatch):
+    # each group step runs only its own plugin list (ctx.params), not every configured plugin
+    item, ctx = _setup(tmp_path, {"prefetch": _gen_ok, "runkeys": _gen_boom}, monkeypatch)
+    ctx.params = {"group": "execution", "plugins": ["prefetch"]}
+    out = DissectWindows().run(item, ctx)
+    assert out.status == "done"
+    assert out.command[-1] == "plugins=prefetch"
+    assert {json.loads(x)["artifact"] for x in out.rows_file.read_text(encoding="utf-8").splitlines()} \
+        == {"prefetch"}
+
+
+def test_rows_are_flushed_while_the_plugin_runs(tmp_path, monkeypatch):
+    # R2: rows written before a timeout must be on disk while the step is still running
+    seen = []
+
+    def gen():
+        yield _Rec({"ts": datetime(2024, 1, 1), "name": "A"})
+        dw._FLUSH_S = 0  # force the time-based flush on the next record
+        yield _Rec({"ts": datetime(2024, 1, 2), "name": "B"})
+        seen.append((ctx.work_dir / "rows.jsonl").read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(dw, "_FLUSH_S", 3600.0)
+    item, ctx = _setup(tmp_path, {"prefetch": gen}, monkeypatch)
+    DissectWindows().run(item, ctx)
+    assert seen and seen[0].count("\n") == 2 and seen[0].endswith("\n")
 
 
 def test_evtx_extract_declares_evtx_outputs(tmp_path, monkeypatch):

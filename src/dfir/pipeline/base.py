@@ -17,6 +17,7 @@ class StepContext:
     settings: Settings
     dep_artifacts: dict[str, dict] = field(default_factory=dict)  # dep step id -> artifacts
     extract_dir: Path | None = None  # 02_extracted/<label>: where extraction steps may write files
+    params: dict = field(default_factory=dict)  # the step's playbook params (e.g. a plugin group)
 
 
 @dataclass
@@ -36,7 +37,11 @@ class StepOutput:
 
 class Parser(Protocol):
     """Must be picklable, importable at module top level, and side-effect free
-    outside ``ctx.work_dir`` (extraction steps may also write under ``ctx.extract_dir``)."""
+    outside ``ctx.work_dir`` (extraction steps may also write under ``ctx.extract_dir``).
+
+    A parser that writes its rows incrementally to ``ctx.work_dir / "rows.jsonl"`` (and flushes
+    as it goes) keeps them on a timeout: the runner loads the complete lines already written and
+    marks the step ``partial``."""
 
     name: str
 

@@ -1,7 +1,15 @@
 workers: 8
 tools:
   hayabusa: tools/hayabusa/hayabusa.exe
-dissect_plugins_fast: [evtx, prefetch, amcache.applications, amcache.application_files, shimcache, services, runkeys, tasks, users, lnk, browser.history]
+# Dissect record plugins by group: each group is its own pipeline step `dissect_<group>` (all run in
+# parallel, each opens the image itself). Add a plugin to a group, or a new group, to parse more.
+dissect_plugin_groups:
+  evtx: [evtx]
+  execution: [prefetch, amcache.applications, amcache.application_files, shimcache]
+  persistence: [services, runkeys, tasks]
+  accounts: [users]
+  filesystem: [lnk]
+  browser: [browser.history]
 sql_row_cap: 200
 tool_output_chars: 20000
 agent_max_steps: 60

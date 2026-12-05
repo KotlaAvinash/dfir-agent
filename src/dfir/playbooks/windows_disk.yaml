@@ -13,10 +13,14 @@ steps:
     parser: extract_triage
     needs: []
     tier: fast
+  # one step per settings.dissect_plugin_groups entry: dissect_<group>, all needs: [] so they run
+  # in parallel (each opens the image itself). `dissect_windows` in a needs/after means all of them.
   - id: dissect_windows
     parser: dissect_windows
     needs: []
     tier: fast
+    expand: dissect_plugin_groups
+    expand_id: "dissect_{group}"
   - id: hayabusa
     parser: hayabusa
     needs: [dissect_evtx_extract]

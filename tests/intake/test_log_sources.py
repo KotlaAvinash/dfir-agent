@@ -260,7 +260,7 @@ def test_runner_records_duplicates_on_item(tmp_path, monkeypatch):
     m, _ = _intake([ev])
     case = Case.at(tmp_path / "case")
     monkeypatch.setattr(runner, "load_playbook",
-                        lambda name: Playbook(name, [PlaybookStep("hash", "hash", timeout_s=None)]))
+                        lambda name, **kw: Playbook(name, [PlaybookStep("hash", "hash", timeout_s=None)]))
     con = open_store(case.db_path)
     try:
         recs = runner.run_pipeline(case, m, Settings(workers=1, tools={}), con)

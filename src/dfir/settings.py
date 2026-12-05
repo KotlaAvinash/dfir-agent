@@ -25,6 +25,34 @@ DEFAULT_TRIAGE_TARGETS = [
     "Windows/System32/wbem/Repository/*",
 ]
 
+# Dissect record plugins, one pipeline step per group (`dissect_<group>`, all run in parallel).
+# A new plugin is just a new entry; a new group is a new step.
+DEFAULT_DISSECT_PLUGIN_GROUPS = {
+    "evtx": ["evtx"],
+    "execution": ["prefetch", "amcache.applications", "amcache.application_files", "shimcache"],
+    "persistence": ["services", "runkeys", "tasks"],
+    "accounts": ["users"],
+    "filesystem": ["lnk"],
+    "browser": ["browser.history"],
+}
+
+
+def check_plugin_groups(groups, name: str = "dissect_plugin_groups") -> dict[str, list[str]]:
+    """Validate a group name -> plugin list mapping (order kept); return a copy. Group names
+    become step ids, so they must be identifiers; every group needs at least one plugin."""
+    if not isinstance(groups, dict):
+        raise ValueError(f"settings: {name} must be a mapping of group name to plugin list")
+    out: dict[str, list[str]] = {}
+    for g, plugins in groups.items():
+        if not isinstance(g, str) or not g.isascii() or not g.isidentifier():
+            raise ValueError(f"settings: {name} group name {g!r} must be an identifier (letters, digits, _)")
+        if (not isinstance(plugins, list) or not plugins
+                or not all(isinstance(p, str) and p.strip() for p in plugins)):
+            raise ValueError(f"settings: {name} group {g} must be a non-empty list of plugin names")
+        out[g] = list(plugins)
+    return out
+
+
 DEFAULT_ARTIFACT_CATEGORIES = {
     "evtx": "eventlogs", "hayabusa": "eventlogs",
     "prefetch": "execution", "amcache": "execution", "shimcache": "execution", "bam": "execution",
@@ -49,7 +77,8 @@ DEFAULT_CATEGORY_FAMILIES = {
 class Settings:
     workers: int
     tools: dict[str, Path]
-    dissect_plugins_fast: list[str] = field(default_factory=list)
+    dissect_plugin_groups: dict[str, list[str]] = field(
+        default_factory=lambda: {g: list(p) for g, p in DEFAULT_DISSECT_PLUGIN_GROUPS.items()})
     sql_row_cap: int = 200
     tool_output_chars: int = 20000
     agent_max_steps: int = 60
@@ -79,6 +108,9 @@ class Settings:
     media_hash: str = "auto"  # auto: hash the image content when an acquisition log is attached; off: skip
     reverify_evidence: str = "auto"  # auto: re-hash all evidence at the end of the run; off: skip
 
+    def __post_init__(self) -> None:
+        self.dissect_plugin_groups = check_plugin_groups(self.dissect_plugin_groups)
+
     def llm_model_defaults(self) -> dict:
         """Per-model config defaults handed to the model factories (entries in models.yaml win)."""
         return {"context_trigger_tokens": self.llm_context_trigger_tokens,
@@ -91,6 +123,9 @@ def load_settings(path: Path) -> Settings:
     path = Path(path)
     root = path.parent.parent
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if "dissect_plugins_fast" in data:
+        raise ValueError("settings: dissect_plugins_fast was replaced by dissect_plugin_groups "
+                         "(group name -> plugin list; one parallel step per group)")
     tools = {}
     for name, p in (data.pop("tools", None) or {}).items():
         p = Path(p)

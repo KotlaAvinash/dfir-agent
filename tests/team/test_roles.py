@@ -1,0 +1,78 @@
+from __future__ import annotations
+
+import re
+
+import pytest
+
+from dfir.team.roles import (
+    FAMILIES, ROLES, load_prompt, load_voter_prompt, plan_roster, role_by_name, specialist,
+)
+
+ALWAYS = {"lead", "evidence_officer", "examiner", "researcher", "reviewer",
+          "quality_auditor", "report_writer"}
+
+
+def test_ten_roles_defined():
+    assert set(ROLES) == ALWAYS | {"malware_analyst", "correlation_analyst"}
+    assert len(ROLES) + 1 == 10  # plus the per-family specialist
+    assert specialist("eventlogs").base == "specialist"
+    assert role_by_name("lead") is ROLES["lead"]
+    assert role_by_name("specialist-browser").family == "browser"
+
+
+def test_plan_roster_from_families():
+    names = {r.name for r in plan_roster({"eventlogs": 5, "browser": 0, "other": 9})}
+    assert names == ALWAYS | {"specialist-eventlogs"}
+    names = {r.name for r in plan_roster({"eventlogs": 5, "browser": 2, None: 3, "x": 1})}
+    assert names == ALWAYS | {"specialist-eventlogs", "specialist-browser", "correlation_analyst"}
+    assert "malware_analyst" not in names
+    names = {r.name for r in plan_roster({}, suspicious_binaries=2)}
+    assert "malware_analyst" in names
+    order = [r.name for r in plan_roster({"cloud": 1, "eventlogs": 1}) if r.family]
+    assert order == ["specialist-eventlogs", "specialist-cloud"]
+
+
+def test_specialist_unknown_family_raises():
+    with pytest.raises(ValueError):
+        specialist("other")
+    with pytest.raises(ValueError):
+        role_by_name("nobody")
+
+
+def test_every_role_has_prompt_with_common_section():
+    roles = list(ROLES.values()) + [specialist(f) for f in FAMILIES]
+    for role in roles:
+        text = load_prompt(role)
+        assert text.startswith(f"Role: {role.title}")
+        assert "<evidence_data>" in text
+        assert "{family}" not in text
+    assert load_voter_prompt().startswith("Role: Voter")
+    assert "<evidence_data>" in load_voter_prompt()
+
+
+def test_prompt_json_contracts_present():
+    lead = load_prompt(ROLES["lead"])
+    for key in ('"hypotheses"', '"decisions"', '"reconsider"', '"objections_not_adopted"'):
+        assert key in lead
+    assert "needs_more_work" in load_voter_prompt()
+    assert '"lessons"' in load_prompt(ROLES["quality_auditor"])
+    assert '"position"' in load_prompt(ROLES["reviewer"])
+    spec = load_prompt(specialist("eventlogs"))
+    assert '"for" | "against" | "neutral"' in spec
+
+
+def test_role_names_path_safe():
+    for role in list(ROLES.values()) + [specialist(f) for f in FAMILIES]:
+        assert re.fullmatch(r"[a-z0-9_-]+", role.name)
+
+
+def test_specialist_prompt_names_family():
+    text = load_prompt(specialist("browser"))
+    assert "browser" in text
+    assert "Role: Specialist Analyst (browser)" in text
+
+
+def test_tools_match_design():
+    assert ROLES["reviewer"].tools == ("sql", "search", "timeline", "detections", "load_skill")
+    assert "web_lookup" in ROLES["researcher"].tools
+    assert ROLES["report_writer"].tools == ("findings", "load_skill")

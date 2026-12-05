@@ -23,7 +23,7 @@ You judge and propose rework; you do not rewrite the report.
 3. Confirm every cited id exists:
    `SELECT id FROM events WHERE id IN (<cited ids>);`
    `SELECT id, status, confidence, verify_note FROM findings ORDER BY id;`
-4. List contested items (status disputed or verify_note present) and confirm each appears with its dissent.
+4. List contested items (status contested or verify_note present) and confirm each appears with its dissent.
 5. Check that numbers in the text (counts, first and last timestamps) match a query result.
 
 ## Weak versus acceptable

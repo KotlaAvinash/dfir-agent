@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 
+from dissect.target.exceptions import UnsupportedPluginError
 from dissect.target.target import Target
 
 from dfir.activity import declare_file
@@ -275,7 +276,9 @@ def _run_plugin(target, plugin: str, evidence_id: str, host: str, out, notes: li
 
     A record that cannot be converted or written is counted and skipped; the plugin goes on.
     An exception from Dissect's own record iterator ends it (a generator that raised is finished
-    and cannot be resumed): the rows before it are kept, the rest of that plugin is lost."""
+    and cannot be resumed): the rows before it are kept, the rest of that plugin is lost.
+    State ``unsupported``: Dissect raised UnsupportedPluginError before any record (the artifact is
+    not on this image), from ``Target.get_function`` or from the iterator's first step."""
     n = bad = 0
     first: BaseException | None = None
     last_flush = time.monotonic()
@@ -283,7 +286,7 @@ def _run_plugin(target, plugin: str, evidence_id: str, host: str, out, notes: li
         it = iter(_call_plugin(target, plugin))
     except Exception as e:
         notes.append(f"plugin {plugin} skipped: {e}")
-        return 0, "skipped", _oneline(e)
+        return 0, "unsupported" if isinstance(e, UnsupportedPluginError) else "skipped", _oneline(e)
     died: BaseException | None = None
     while True:
         try:
@@ -318,7 +321,7 @@ def _run_plugin(target, plugin: str, evidence_id: str, host: str, out, notes: li
             state = "stopped"
         else:
             notes.append(f"plugin {plugin} skipped: {died}")
-            state = "skipped"
+            state = "unsupported" if isinstance(died, UnsupportedPluginError) else "skipped"
         reason = _oneline(died)
     return n, state, reason
 
@@ -352,17 +355,23 @@ class DissectWindows:
         notes: list[str] = []
         total = 0
         skipped = False
+        states: list[str] = []
         # rows are written and flushed as they come, so a step killed on timeout keeps them
         with rows_file.open("w", encoding="utf-8", newline="\n") as out, \
                 plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog:
             for plugin in plugins:
                 n, state, reason = _run_plugin(target, plugin, item.evidence_id, host, out, notes)
                 skipped = skipped or state != "ok"
+                states.append(state)
                 total += n
                 plog.write(f"plugin={plugin} records={n} status={state} reason={reason}\n")
                 plog.flush()
 
-        if total == 0:
+        if total == 0 and states and all(s == "unsupported" for s in states):
+            # Dissect says none of the group's artifacts exist on this image: nothing failed
+            status = "done"
+            notes = [f"no data: {', '.join(plugins)} not present on this image"]
+        elif total == 0:
             status = "failed"
         else:
             status = "partial" if skipped else "done"

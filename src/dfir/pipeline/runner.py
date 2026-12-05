@@ -231,11 +231,38 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
     planned: dict[tuple[str, str], tuple[EvidenceItem, object]] = {}  # every step of the run
     arts: dict[tuple[str, str], dict] = {}
 
+    def migrate_expanded(eid: str, pb: Playbook) -> None:
+        """Old cases ran an ``expand`` step (dissect_windows) as one step: its rows are keyed by
+        that id and no step reloads them any more, so they are deleted (else the group steps would
+        double every event) and its state entries dropped. The old work folder is left alone. If the
+        delete fails the state is kept, so the next run tries again; never raises."""
+        for orig, groups in (getattr(pb, "expanded", None) or {}).items():
+            if orig not in steps_state.get(eid, {}):
+                continue
+            try:
+                delete_rows(con, eid, orig)
+            except Exception as e:  # noqa: BLE001
+                if activity is not None:
+                    activity.report_failure(e)
+                continue
+            for state, name in ((steps_state, "steps"), (art_state, "artifacts")):
+                if orig in state.get(eid, {}):
+                    del state[eid][orig]
+                    case.save_state(name, state)
+            if activity is not None:
+                try:
+                    activity.event("examination", "step_migrated", "system:pipeline", orig, evidence_id=eid,
+                                   message=f"{orig} split into plugin groups; old rows removed",
+                                   details={"replaced_by": list(groups)})
+                except Exception as e:  # noqa: BLE001 - logging must never abort a run
+                    activity.report_failure(e)
+
     for item in manifest.items:
         if not item.playbook:
             continue
         pb = playbooks.get(item.playbook) or playbooks.setdefault(
             item.playbook, load_playbook(item.playbook, settings=settings))
+        migrate_expanded(item.evidence_id, pb)
         for st in pb.steps:
             key = (item.evidence_id, st.id)
             order.append(key)

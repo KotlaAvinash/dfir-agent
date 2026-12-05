@@ -212,9 +212,55 @@ def test_evtx_extract_independent_of_plugins(tmp_path, monkeypatch):
 def test_run_done_when_all_ok_and_failed_when_no_rows(tmp_path, monkeypatch):
     item, ctx = _setup(tmp_path, {"prefetch": _gen_ok}, monkeypatch)
     assert DissectWindows().run(item, ctx).status == "done"
-    item, ctx = _setup(tmp_path / "b", {"prefetch": "unsupported"}, monkeypatch)
+
+    def crash():
+        raise SystemError("plugin blew up")
+    item, ctx = _setup(tmp_path / "b", {"prefetch": crash}, monkeypatch)
     out = DissectWindows().run(item, ctx)
     assert out.status == "failed" and out.notes
+
+
+def test_group_with_only_unsupported_plugins_is_done_no_data(tmp_path, monkeypatch):
+    # "unsupported" makes the fake Target.get_function raise dissect.target's real
+    # UnsupportedPluginError, as Target.get_function does when no plugin fits the image
+    item, ctx = _setup(tmp_path, {"browser.history": "unsupported", "lnk": "unsupported"}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert out.status == "done"
+    assert out.notes == ["no data: browser.history, lnk not present on this image"]
+    assert out.rows_file.read_text(encoding="utf-8") == ""
+    log = (ctx.work_dir / "dissect.log").read_text(encoding="utf-8").splitlines()
+    assert log[0].startswith("plugin=browser.history records=0 status=unsupported reason=nope")
+    # the same when the unsupported error is raised by the record iterator (namespace plugins)
+
+    def lazy():
+        from dissect.target.exceptions import UnsupportedPluginError
+        raise UnsupportedPluginError("No browser history found")
+        yield  # noqa: unreachable - makes this a generator
+    item, ctx = _setup(tmp_path / "b", {"browser.history": lazy}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert (out.status, out.notes) == ("done", ["no data: browser.history not present on this image"])
+
+
+def test_zero_rows_with_any_other_error_still_fails(tmp_path, monkeypatch):
+    from dissect.target.exceptions import PluginError
+    for other in (_gen_boom_first, lambda: (_ for _ in ()).throw(PluginError("broken"))):
+        item, ctx = _setup(tmp_path / str(id(other)), {"lnk": "unsupported", "users": other}, monkeypatch)
+        out = DissectWindows().run(item, ctx)
+        assert out.status == "failed", out.notes
+        assert not any(n.startswith("no data:") for n in out.notes)
+    # a bad record (skipped) in an otherwise empty group is not "no data" either
+    item, ctx = _setup(tmp_path / "c", {"lnk": "unsupported", "users": _gen_only_bad}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert out.status == "failed" and not any(n.startswith("no data:") for n in out.notes)
+
+
+def _gen_boom_first():
+    raise RuntimeError("corrupt hive")
+    yield  # noqa: unreachable - makes this a generator
+
+
+def _gen_only_bad():
+    yield _BadRec()
 
 
 def test_run_non_windows_and_no_logs_dir(tmp_path, monkeypatch):
@@ -283,7 +329,7 @@ def test_dissect_declares_rows_and_plugin_log(tmp_path, monkeypatch):
     lines = log.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 3
     assert lines[0] == "plugin=prefetch records=2 status=ok reason=-"
-    assert lines[1].startswith("plugin=evtx records=0 status=skipped reason=") and "nope" in lines[1]
+    assert lines[1].startswith("plugin=evtx records=0 status=unsupported reason=") and "nope" in lines[1]
     assert lines[2].startswith("plugin=runkeys records=1 status=stopped reason=corrupt hive")
 
 

@@ -40,6 +40,8 @@ class PlaybookStep:
 class Playbook:
     name: str
     steps: list[PlaybookStep]
+    # original id of each `expand` step -> its group step ids (old cases may hold the original)
+    expanded: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _timeout(name: str, s: dict):
@@ -89,9 +91,9 @@ def _groups(name: str, s: dict, settings) -> dict[str, list[str]]:
     return check_plugin_groups(groups, setting)
 
 
-def _expand(name: str, raw: list[dict], settings) -> list[PlaybookStep]:
+def _expand(name: str, raw: list[dict], settings) -> tuple[list[PlaybookStep], dict[str, list[str]]]:
     """Build the steps; an ``expand`` step becomes one step per settings group and every
-    ``needs`` / ``after`` naming it is rewritten to all of them."""
+    ``needs`` / ``after`` naming it is rewritten to all of them. Also returns original id -> group ids."""
     steps: list[PlaybookStep] = []
     aliases: dict[str, list[str]] = {}
     for s in raw:
@@ -117,7 +119,7 @@ def _expand(name: str, raw: list[dict], settings) -> list[PlaybookStep]:
             return list(dict.fromkeys(r for ref in refs for r in aliases.get(ref, [ref])))
         for st in steps:
             st.needs, st.after = resolve(st.needs), resolve(st.after)
-    return steps
+    return steps, aliases
 
 
 def load_playbook(name: str, dirs: list[Path] | None = None, settings=None) -> Playbook:
@@ -128,7 +130,7 @@ def load_playbook(name: str, dirs: list[Path] | None = None, settings=None) -> P
         path = Path(d) / f"{name}.yaml"
         if path.is_file():
             data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            steps = _expand(name, data.get("steps", []), settings)
+            steps, expanded = _expand(name, data.get("steps", []), settings)
             ids = {s.id for s in steps}
             if len(ids) != len(steps):
                 raise ValueError(f"playbook {name}: duplicate step id")
@@ -140,5 +142,5 @@ def load_playbook(name: str, dirs: list[Path] | None = None, settings=None) -> P
                     if n not in ids:
                         raise ValueError(f"playbook {name}: step {s.id} is after unknown step {n}")
             _check_cycles(name, steps)
-            return Playbook(name=data.get("name", name), steps=steps)
+            return Playbook(name=data.get("name", name), steps=steps, expanded=expanded)
     raise FileNotFoundError(f"playbook not found: {name}")

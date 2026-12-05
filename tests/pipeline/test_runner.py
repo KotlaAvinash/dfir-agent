@@ -221,6 +221,53 @@ def test_group_steps_keep_each_others_rows(env):
         "rows_g1": 3, "rows_g2": 3}
 
 
+def test_old_dissect_windows_step_is_migrated_without_duplicate_events(env, tmp_path):
+    from dfir.activity import ActivityLog
+    from dfir.store.loader import load_rows
+    case, manifest, settings, con, pbdir, _ = env
+    settings.dissect_plugin_groups = {"g1": ["a"], "g2": ["b"]}
+    (pbdir / "t.yaml").write_text(
+        "name: t\nsteps:\n  - {id: dissect_windows, parser: ok_parser, expand: dissect_plugin_groups, "
+        "expand_id: 'dissect_{group}'}\n  - {id: other, parser: ok_parser}\n", encoding="utf-8")
+    # an old case: one finished dissect_windows step, its events and a detection loaded under that key
+    old = tmp_path / "old_rows.jsonl"
+    old.write_text("".join(json.dumps({"kind": "event", "ts_utc": f"2024-01-01T00:00:0{i}Z",
+                                       "artifact": "prefetch", "message": f"old{i}"}) + "\n" for i in range(3))
+                   + json.dumps({"kind": "detection", "rule_id": "r1", "rule_name": "R", "severity": "high",
+                                 "event": {"ts_utc": "2024-01-01T00:00:09Z", "message": "d"}}) + "\n",
+                   encoding="utf-8")
+    load_rows(con, old, "E001", "dissect_windows")
+    load_rows(con, old, "E009", "dissect_windows")  # another case item: not in this manifest, untouched
+    case.save_state("steps", {"E001": {"dissect_windows": {"status": "done", "notes": []}}})
+    case.save_state("artifacts", {"E001": {"dissect_windows": {"host": "H"}}})
+    old_work = case.work_dir / "E001" / "dissect_windows"
+    old_work.mkdir(parents=True)
+    (old_work / "rows.jsonl").write_bytes(old.read_bytes())
+    before = _count(con)
+
+    act = ActivityLog(case.dir, "r1")
+    recs = {r.step_id: r.status for r in run_pipeline(case, manifest, settings, con, activity=act)}
+    assert recs == {"dissect_g1": "done", "dissect_g2": "done", "other": "done"}
+
+    def n(sql, *a):
+        return con.execute(sql, list(a)).fetchone()[0]
+    assert n("select count(*) from events where evidence_id='E001' and parser='dissect_windows'") == 0
+    assert n("select count(*) from detections where evidence_id='E001' and parser='dissect_windows'") == 0
+    assert n("select count(*) from events where evidence_id='E009' and parser='dissect_windows'") == 4
+    assert n("select count(*) from events where evidence_id='E001'") == 9  # 3 per step, nothing doubled
+    assert _count(con) == before - 4 + 9
+    assert "dissect_windows" not in case.load_state("steps")["E001"]
+    assert "dissect_windows" not in case.load_state("artifacts")["E001"]
+    assert old_work.is_dir() and (old_work / "rows.jsonl").is_file()  # the old work folder is left alone
+    mig = [r for r in load_activity(case.dir) if r["kind"] == "step_migrated"]
+    assert len(mig) == 1 and mig[0]["evidence_id"] == "E001" and mig[0]["action"] == "dissect_windows"
+    assert mig[0]["message"] == "dissect_windows split into plugin groups; old rows removed"
+    # a second run has nothing to migrate and reuses the group steps
+    run_pipeline(case, manifest, settings, con, activity=act)
+    assert len([r for r in load_activity(case.dir) if r["kind"] == "step_migrated"]) == 1
+    assert n("select count(*) from events where evidence_id='E001'") == 9
+
+
 def test_timeout_loads_complete_rows_and_marks_partial(env):
     case, manifest, settings, con, pbdir, _ = env
     settings.step_timeout_s = 2

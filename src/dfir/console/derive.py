@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from dfir.activity import PHASE_DIRS
+from dfir.console.caseread import case_rel
 
 TOOL_LOG_PREFIX = "logs/3-examination/tools/"
 AGENT_LOG_PREFIX = "logs/4-analysis/agents/"
@@ -18,17 +19,6 @@ LOG_TAIL_BYTES = 65536
 
 
 # -- helpers ------------------------------------------------------------------
-def _case_rel(case_dir: Path, abs_path: str | Path) -> str | None:
-    """POSIX path of ``abs_path`` relative to ``case_dir``, or None when it is not under it."""
-    base = os.path.normpath(str(case_dir))
-    target = os.path.normpath(str(abs_path))
-    nbase, ntarget = os.path.normcase(base), os.path.normcase(target)
-    if not ntarget.startswith(nbase.rstrip(os.sep) + os.sep):
-        return None
-    rel = target[len(base.rstrip(os.sep)) + 1:]
-    return rel.replace(os.sep, "/") if rel else None
-
-
 def _parse_ts(value) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
@@ -230,7 +220,7 @@ def steps(run_recs: list[dict], case_dir: Path, live: bool, now: datetime | None
         outputs = list(finish.get("outputs") or []) if finish else []
         log_rel = None
         for o in outputs:
-            rel = _case_rel(case_dir, o.get("path") or "") if isinstance(o, dict) else None
+            rel = case_rel(case_dir, o.get("path") or "") if isinstance(o, dict) else None
             if rel and rel.startswith(TOOL_LOG_PREFIX):
                 log_rel = rel
                 break
@@ -301,7 +291,7 @@ def agents(records: list[dict], case_dir: Path, live_run: str | None) -> list[di
             current = f"{last.get('kind')}: {last.get('action')}"
         log_rel = None
         for o in (finish.get("outputs") if finish else None) or []:
-            rel = _case_rel(case_dir, o.get("path") or "") if isinstance(o, dict) else None
+            rel = case_rel(case_dir, o.get("path") or "") if isinstance(o, dict) else None
             if rel and rel.startswith(AGENT_LOG_PREFIX):
                 log_rel = rel
                 break

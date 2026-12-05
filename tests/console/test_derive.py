@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from dfir.console import derive
+from dfir.console.caseread import case_rel
 from dfir.console.index import ActivityIndex
 from .conftest import RUN_ID, VERIFY_NOTE_2, make_case
 
@@ -114,10 +115,10 @@ def test_steps_open_run_running_and_interrupted(case_root):
 
 def test_case_rel_behaviour(tmp_path):
     case = tmp_path / "c"
-    assert derive._case_rel(case, case / "logs" / "x.log") == "logs/x.log"
-    assert derive._case_rel(case, tmp_path / "other" / "x.log") is None
-    assert derive._case_rel(case, tmp_path / "cc" / "x.log") is None
-    assert derive._case_rel(case, case) is None
+    assert case_rel(case, case / "logs" / "x.log") == "logs/x.log"
+    assert case_rel(case, tmp_path / "other" / "x.log") is None
+    assert case_rel(case, tmp_path / "cc" / "x.log") is None
+    assert case_rel(case, case) is None
 
 
 def test_agents_and_trail(case_root):

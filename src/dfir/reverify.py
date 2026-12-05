@@ -38,7 +38,7 @@ def reverify_manifest(manifest: Manifest) -> list[Reverified]:
     Merged items are hashed as members of their log source, so they are skipped."""
     out: list[Reverified] = []
     for it in manifest.items:
-        if it.status == "merged":
+        if it.status in ("merged", "missing"):  # a missing file is reported as such, not re-hashed
             continue
         base = dict(evidence_id=it.evidence_id, name=it.path.name,
                     expected_sha256=it.sha256 or "", expected_md5=it.md5 or "")

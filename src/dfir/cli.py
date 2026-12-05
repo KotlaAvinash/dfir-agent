@@ -38,7 +38,7 @@ from dfir.intake.archives import expand_archives
 from dfir.intake.labels import assign_labels
 from dfir.intake.log_sources import (Hints, apply_log_sources, check_tz, check_year,
                                      load_log_hints, parse_hint_flags)
-from dfir.intake.manifest import DISK_KINDS, Manifest, build_manifest
+from dfir.intake.manifest import DISK_KINDS, Manifest, apply_os_routing, build_manifest
 from dfir.intake.probe import probe_disk
 from dfir.intake.register import write_member_lists, write_register
 from dfir.logs.profiles import load_profiles
@@ -473,7 +473,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
 
         group_logs()
         for it in manifest.items:
-            if (it.kind in DISK_KINDS and it.status not in ("unsupported", "encrypted")
+            if (it.kind in DISK_KINDS and it.status not in ("unsupported", "encrypted", "missing")
                     and not it.encrypted and not it.probed):
                 res = probe_disk(it, settings.probe_timeout_s)
                 if res.error is None:
@@ -486,7 +486,24 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
                                details={"host": res.host, "os": res.os, "error": res.error,
                                         "filesystems": res.filesystems},
                                message=f"probe {it.path.name}: " + (res.error or f"{res.host} / {res.os}"))
+        for it in manifest.items:  # after the probe, before the playbooks run: one OS, one route
+            if apply_os_routing(it):
+                activity.event("identification", "step_finished", "system:intake", "os_routing",
+                               evidence_id=it.evidence_id, status="done",
+                               message=f"{it.path.name}: OS {it.os}: no playbook yet",
+                               details={"os": it.os, "status": it.status})
         assign_labels(manifest)
+        for it in manifest.items:  # matched by content this run (a note exists only on that run)
+            if it.moved_from and any(n.startswith("moved from ") for n in it.notes):
+                mv_seq = activity.event(
+                    "identification", "artifact_written", "system:intake", "evidence_moved",
+                    evidence_id=it.evidence_id, status="done",
+                    message=f"{it.label or it.evidence_id}: moved from {it.moved_from} to {it.path}",
+                    details={"moved_from": it.moved_from, "path": str(it.path)})
+                custody.record("evidence_moved", tool="dfir", args=[it.evidence_id, it.path.name],
+                               evidence_id=it.evidence_id, outputs=[f"from:{it.moved_from}",
+                                                                    f"to:{it.path}"],
+                               activity_seq=mv_seq)
         handled: set[str] = set()
 
         def reset_changed() -> None:
@@ -667,7 +684,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
         hash step instead (no double-hashing of large images)."""
         changed = False
         for it in manifest.items:
-            if it.playbook is not None or it.sha256 is not None or it.status == "merged":
+            if (it.playbook is not None or it.sha256 is not None
+                    or it.status in ("merged", "missing")):
                 continue  # a merged file is hashed as a member of its log source
             files = [it.path, *it.segments]
             act = activity.start("preservation", "step_started", "tool:dfir-hash", "hash",

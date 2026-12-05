@@ -515,6 +515,41 @@ def test_rerun_does_not_reprobe_and_keeps_labels(env, monkeypatch):
     assert calls == ["E001"] and man2["items"][0]["label"] == "E001_disk"
 
 
+def test_linux_image_is_unsupported_with_note(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    monkeypatch.setattr(cli, "probe_disk",
+                        lambda item, timeout_s: ProbeResult("web01", "linux", ["ExtFilesystem"], None))
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    target = tmp_path / "linux case"
+    res = _run(cfg, "--case-dir", str(target), str(ev))
+    assert res.exit_code == 0, res.output
+    it = json.loads((target / "_system" / "manifest.json").read_text(encoding="utf-8"))["items"][0]
+    assert it["status"] == "unsupported" and it["playbook"] is None
+    assert "OS linux: no playbook yet (Linux playbook planned)" in it["notes"]
+    assert "[pipeline] E001" not in res.stderr
+    report = (target / "07_reports" / "final" / "report.md").read_text(encoding="utf-8")
+    assert "OS linux: no playbook yet (Linux playbook planned)" in report
+
+
+def test_moved_image_keeps_id_and_is_not_parsed_again(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    target = tmp_path / "mv case"
+    assert _run(cfg, "--case-dir", str(target), str(ev)).exit_code == 0
+    new = tmp_path / "other drive" / ev.name
+    new.parent.mkdir()
+    ev.rename(new)
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case-dir", str(target), str(new))
+    assert res.exit_code == 0, res.output
+    items = json.loads((target / "_system" / "manifest.json").read_text(encoding="utf-8"))["items"]
+    assert [i["evidence_id"] for i in items] == ["E001"] and items[0]["moved_from"]
+    assert "[pipeline] E001 ok done" in res.stderr  # reused step, same evidence id
+    actions = [json.loads(l)["action"] for l in
+               (target / "01_evidence" / "custody.log").read_text(encoding="utf-8").splitlines()]
+    assert "evidence_moved" in actions and "evidence_changed" not in actions
+
+
 def test_register_failure_is_a_limitation(env, monkeypatch):
     tmp_path, ev, brief, cfg = env
     _router(monkeypatch, {"fake": lambda c: _good_model()})

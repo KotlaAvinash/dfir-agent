@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from dfir.intake.identify import Identification, identify
@@ -26,8 +26,10 @@ class EvidenceItem:
     sha256: str | None = None
     md5: str | None = None
     playbook: str | None = None
-    status: str = "pending"  # pending | unsupported | encrypted | listed | unpacked | attached | merged
+    # pending | unsupported | encrypted | listed | unpacked | attached | merged | missing
+    status: str = "pending"
     notes: list[str] = field(default_factory=list)
+    moved_from: str | None = None  # previous path of an item matched by content after a move
     label: str | None = None
     host: str | None = None
     os: str | None = None
@@ -170,6 +172,63 @@ def _stat(p: Path, notes: list[str]) -> tuple[int, int]:
         return 0, 0
 
 
+MOVABLE_KINDS = DISK_KINDS | {"memory", "archive"}  # matched by content when their path changes
+MISSING_NOTE = "evidence missing: not found on this run"
+
+
+def _exists(p: Path) -> bool:
+    try:
+        return p.exists()
+    except OSError:
+        return False
+
+
+def _tail_match(a: Path, b: Path) -> int:
+    """Number of trailing path components two paths share (name first)."""
+    n = 0
+    for x, y in zip(reversed(a.parts), reversed(b.parts)):
+        if x.lower() != y.lower():
+            break
+        n += 1
+    return n
+
+
+def match_moved(pool: list[EvidenceItem], path: Path, kind: str, size: int,
+                sha256: str | None = None) -> EvidenceItem | None:
+    """The previous item a file at a new path is the same evidence as: same kind, file name and
+    size, and the same sha256 when it is known on both sides. Several candidates are told apart
+    by how much of the old path they share; a tie matches nothing (a new item is safer than a
+    wrong identity). ``sha256`` is normally None here: the file is not hashed yet in this run, so
+    name + size decide, and the end-of-run re-verification (dfir.reverify) catches a content
+    change the match could not see."""
+    cands = []
+    for c in pool:
+        if (c.kind != kind or c.size != size or c.path.name.lower() != path.name.lower()
+                or (sha256 and c.sha256 and sha256.lower() != c.sha256.lower())):
+            continue
+        cands.append(c)
+    if not cands:
+        return None
+    scores = sorted(((_tail_match(c.path, path), i) for i, c in enumerate(cands)), reverse=True)
+    if len(scores) > 1 and scores[0][0] == scores[1][0]:
+        return None
+    return cands[scores[0][1]]
+
+
+def apply_os_routing(item: EvidenceItem) -> bool:
+    """A probed disk whose OS is known and is not Windows has no playbook yet: unsupported, with
+    the reason. An unknown or empty OS (probe failed) keeps today's behaviour. True if changed."""
+    os_ = (item.os or "").strip()
+    if (not os_ or os_.lower() == "windows" or item.kind not in DISK_KINDS
+            or item.status == "encrypted" or item.encrypted):
+        return False
+    note = f"OS {os_}: no playbook yet (Linux playbook planned)"
+    item.playbook, item.status = None, "unsupported"
+    if note not in item.notes:
+        item.notes.append(note)
+    return True
+
+
 def build_manifest(inputs: list[Path], existing: Manifest | None = None,
                    exclude: set[Path] | None = None) -> Manifest:
     """``exclude``: resolved file paths that are not evidence (e.g. an unpack index)."""
@@ -190,17 +249,34 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None,
 
     items: list[EvidenceItem] = []
     changed: list[str] = []
+    # previous items whose file is gone from their old path and was not found there again: a file
+    # with the same kind, name and size at a new path is the same evidence (moved), keeping its id
+    file_set = set(files)
+    pool = [i for i in old_items
+            if not i.source_key and i.status != "merged" and i.kind in MOVABLE_KINDS
+            and i.path.resolve() not in file_set and not _exists(i.path)]
+    moved_ids: set[str] = set()
 
     def make(p: Path, segments: list[Path]) -> EvidenceItem:
         nonlocal next_n
         idn = ident[p]
+        notes = list(idn.notes)
+        stats = [_stat(x, notes) for x in (p, *segments)]
+        size = sum(x[0] for x in stats)
+        mtime_ns = max(x[1] for x in stats)
         prev = known.get(p)
+        moved = False
+        if prev is None and pool:
+            prev = match_moved(pool, p, idn.kind, size)
+            if prev is not None:
+                moved = True
+                pool.remove(prev)
+                moved_ids.add(prev.evidence_id)
         if prev:
             eid = prev.evidence_id
         else:
             eid = f"E{next_n:03d}"
             next_n += 1
-        notes = list(idn.notes)
         playbook: str | None = None
         if idn.encrypted:
             status = "encrypted"
@@ -217,15 +293,16 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None,
             elif idn.kind == "raw_segment":
                 notes.append("orphan raw segment")
             notes.append(f"no M1 playbook for {idn.kind}")
-        stats = [_stat(x, notes) for x in (p, *segments)]
-        size = sum(x[0] for x in stats)
-        mtime_ns = max(x[1] for x in stats)
         sha256, md5 = (prev.sha256, prev.md5) if prev else (None, None)
-        if prev and (prev.size != size or (prev.mtime_ns and prev.mtime_ns != mtime_ns)):
+        # a moved copy has a new mtime by nature; its size matched, content is re-verified at the end
+        if prev and (prev.size != size or (not moved and prev.mtime_ns and prev.mtime_ns != mtime_ns)):
             sha256 = md5 = None
             changed.append(eid)
             notes.append(f"evidence changed since last intake (size {prev.size} -> {size}, "
                          f"mtime_ns {prev.mtime_ns} -> {mtime_ns}): re-hashed and re-parsed")
+        moved_from = str(prev.path) if moved else (prev.moved_from if prev else None)
+        if moved:
+            notes.append(f"moved from {prev.path} (same name and size)")
         label = prev.label if prev else None  # a label never changes once saved
         host = os_ = None
         filesystems: list[str] = []
@@ -240,6 +317,7 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None,
             media_md5=prev.media_md5 if prev and eid not in changed else None,
             media_sha1=prev.media_sha1 if prev and eid not in changed else None,
             media_sha256=prev.media_sha256 if prev and eid not in changed else None,
+            moved_from=moved_from,
             path=p,
             segments=segments,
             kind=idn.kind,
@@ -281,8 +359,16 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None,
 
     discovered = {i.path for i in items}
     if existing:
-        items += [i for i in existing.items
-                  if i.source_key or i.path.resolve() not in discovered]
+        for i in existing.items:
+            if i.evidence_id in moved_ids:
+                continue  # carried by its new path
+            if not i.source_key and i.path.resolve() in discovered:
+                continue
+            if (not i.source_key and i.status not in ("merged", "missing") and not _exists(i.path)):
+                # gone and not found elsewhere: kept (id, label, hashes) but never parsed again
+                i = replace(i, status="missing", playbook=None,
+                            notes=[*i.notes, MISSING_NOTE])
+            items.append(i)
     out = Manifest(items)
     out.changed = changed
     if existing:

@@ -134,6 +134,9 @@ def _limitations(manifest, step_records, lead, rejected, extra) -> list[str]:
     for it in manifest.items:
         if it.status == "unsupported":
             unsupported.setdefault(it.kind or "unknown", []).append(it)
+        elif it.status == "missing":  # one line per item, never rolled up with unsupported kinds
+            out.append(f"{it.label or it.evidence_id} {it.path.name}: evidence missing at "
+                       f"{it.path} (not found on this run)")
         elif it.status == "encrypted":
             notes = "; ".join(it.notes) if it.notes else "no details"
             out.append(f"Evidence {it.evidence_id} ({it.path.name}) {it.status}: {notes}")

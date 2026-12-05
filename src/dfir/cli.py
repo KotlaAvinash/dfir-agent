@@ -503,6 +503,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
                 custody.record("evidence_moved", tool="dfir", args=[it.evidence_id, it.path.name],
                                evidence_id=it.evidence_id, outputs=[f"from:{it.moved_from}",
                                                                     f"to:{it.path}"],
+                               input_sha256=it.sha256 or "", sha256=it.sha256, md5=it.md5,
                                activity_seq=mv_seq)
         handled: set[str] = set()
 

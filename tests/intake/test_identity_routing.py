@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from dfir.agents.loop import AgentResult
 from dfir.intake.manifest import (EvidenceItem, Manifest, apply_os_routing, build_manifest,
                                   match_moved)
+from dfir.intake.hashing import hash_files
 from dfir.report.markdown import _limitations
 
 MBR = b"\x00" * 510 + b"\x55\xaa"
@@ -21,7 +22,8 @@ def test_drive_letter_move_keeps_id_label_and_state(tmp_path):
     m = build_manifest([old.parent])
     it = m.items[0]
     it.label, it.host, it.os, it.probed = "D1_WS01", "WS01", "windows", True
-    it.sha256, it.md5 = "a" * 64, "b" * 32
+    it.sha256, it.md5 = hash_files([old])
+    sha, md5 = it.sha256, it.md5
     new = tmp_path / "E" / "case" / "disk.dd"
     new.parent.mkdir(parents=True)
     old.rename(new)
@@ -31,7 +33,7 @@ def test_drive_letter_move_keeps_id_label_and_state(tmp_path):
     j = m2.items[0]
     assert j.evidence_id == it.evidence_id and j.label == "D1_WS01"
     assert j.path == new.resolve() and j.moved_from == str(old.resolve())
-    assert (j.sha256, j.md5, j.host, j.os, j.probed) == ("a" * 64, "b" * 32, "WS01", "windows", True)
+    assert (j.sha256, j.md5, j.host, j.os, j.probed) == (sha, md5, "WS01", "windows", True)
     assert j.status == "pending" and j.playbook == "windows_disk"
     assert m2.changed == []  # not re-parsed: events are tied to the evidence id
     assert any("moved from" in n for n in j.notes)
@@ -50,6 +52,62 @@ def test_different_size_is_not_a_move(tmp_path):
     assert by[new.resolve()].evidence_id != m.items[0].evidence_id
     assert by[new.resolve()].moved_from is None
     assert by[old.resolve()].status == "missing"
+
+
+def test_same_name_and_size_but_different_content_is_not_a_move(tmp_path):
+    old = _disk(tmp_path / "a" / "disk.dd", b"\x01" * 512)
+    m = build_manifest([old.parent])
+    m.items[0].sha256, m.items[0].md5 = hash_files([old])
+    eid = m.items[0].evidence_id
+    old.unlink()
+    new = _disk(tmp_path / "b" / "disk.dd", b"\x02" * 512)  # same name and size, other content
+    m2 = build_manifest([new.parent], existing=m)
+    fresh = next(i for i in m2.items if i.path == new.resolve())
+    assert fresh.evidence_id != eid and fresh.moved_from is None and fresh.sha256 is None
+    assert m2.get(eid).status == "missing"
+
+
+def test_same_content_is_a_move_and_hash_is_reused(tmp_path):
+    old = _disk(tmp_path / "a" / "disk.dd", b"\x01" * 512)
+    m = build_manifest([old.parent])
+    m.items[0].sha256, m.items[0].md5 = hash_files([old])
+    eid, sha = m.items[0].evidence_id, m.items[0].sha256
+    new = tmp_path / "b" / "disk.dd"
+    new.parent.mkdir()
+    old.rename(new)
+    j = build_manifest([new.parent], existing=m).items[0]
+    assert j.evidence_id == eid and j.sha256 == sha and j.md5 and j.moved_from
+
+
+def test_unhashed_previous_item_matches_on_name_and_size(tmp_path):
+    old = _disk(tmp_path / "a" / "disk.dd")
+    m = build_manifest([old.parent])  # never hashed
+    new = tmp_path / "b" / "disk.dd"
+    new.parent.mkdir()
+    old.rename(new)
+    j = build_manifest([new.parent], existing=m).items[0]
+    assert j.evidence_id == m.items[0].evidence_id and j.sha256 is None
+
+
+def test_missing_linux_item_stays_missing_and_notes_do_not_grow(tmp_path):
+    a = _disk(tmp_path / "ev" / "a.dd")
+    m = build_manifest([a.parent])
+    m.items[0].os, m.items[0].probed = "linux", True
+    eid = m.items[0].evidence_id
+    a.unlink()
+    m2 = build_manifest([tmp_path / "ev"], existing=m)
+    assert apply_os_routing(m2.get(eid)) is False
+    m3 = build_manifest([tmp_path / "ev"], existing=m2)
+    apply_os_routing(m3.get(eid))
+    it = m3.get(eid)
+    assert it.status == "missing" and it.playbook is None
+    assert len(it.notes) == len(m2.get(eid).notes)
+    assert sum("missing" in n for n in it.notes) == 1
+
+
+def test_os_default_is_unknown_not_unsupported():
+    it = EvidenceItem("E001", None, kind="raw_disk", status="pending", playbook="windows_disk", os="default")
+    assert apply_os_routing(it) is False and it.playbook == "windows_disk" and it.status == "pending"
 
 
 def test_ambiguous_candidates_are_not_matched(tmp_path):

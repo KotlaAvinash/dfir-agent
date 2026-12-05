@@ -8,6 +8,7 @@ import re
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
+from dfir.intake.hashing import hash_files
 from dfir.intake.identify import Identification, identify
 
 DISK_KINDS = {"ewf", "raw_disk", "vmdk", "vhd", "vhdx"}
@@ -217,10 +218,11 @@ def match_moved(pool: list[EvidenceItem], path: Path, kind: str, size: int,
 
 def apply_os_routing(item: EvidenceItem) -> bool:
     """A probed disk whose OS is known and is not Windows has no playbook yet: unsupported, with
-    the reason. An unknown or empty OS (probe failed) keeps today's behaviour. True if changed."""
+    the reason. An unknown OS (empty: probe failed; "default": dissect did not recognise it) keeps
+    today's behaviour; a missing item stays missing. True if changed."""
     os_ = (item.os or "").strip()
-    if (not os_ or os_.lower() == "windows" or item.kind not in DISK_KINDS
-            or item.status == "encrypted" or item.encrypted):
+    if (not os_ or os_.lower() in ("windows", "default") or item.kind not in DISK_KINDS
+            or item.status in ("encrypted", "missing") or item.encrypted):
         return False
     note = f"OS {os_}: no playbook yet (Linux playbook planned)"
     item.playbook, item.status = None, "unsupported"
@@ -266,12 +268,21 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None,
         mtime_ns = max(x[1] for x in stats)
         prev = known.get(p)
         moved = False
+        moved_hash: tuple[str, str] | None = None
         if prev is None and pool:
             prev = match_moved(pool, p, idn.kind, size)
             if prev is not None:
                 moved = True
-                pool.remove(prev)
-                moved_ids.add(prev.evidence_id)
+                if prev.sha256:
+                    # the previous item was hashed: the single candidate is hashed too (same file
+                    # set and algorithms as intake) and accepted only on an equal sha256
+                    try:
+                        moved_hash = hash_files([p, *segments])
+                    except Exception:  # noqa: BLE001  unreadable: not the same evidence
+                        moved_hash = None
+                    if moved_hash is None or moved_hash[0].lower() != prev.sha256.lower():
+                        prev, moved = None, False
+                        moved_hash = None
         if prev:
             eid = prev.evidence_id
         else:
@@ -294,6 +305,8 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None,
                 notes.append("orphan raw segment")
             notes.append(f"no M1 playbook for {idn.kind}")
         sha256, md5 = (prev.sha256, prev.md5) if prev else (None, None)
+        if moved_hash:
+            sha256, md5 = moved_hash  # computed for the match: the pipeline need not hash it again
         # a moved copy has a new mtime by nature; its size matched, content is re-verified at the end
         if prev and (prev.size != size or (not moved and prev.mtime_ns and prev.mtime_ns != mtime_ns)):
             sha256 = md5 = None
@@ -330,6 +343,9 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None,
             status=status,
             notes=notes,
         )
+        if moved:  # claimed only once the item is built
+            pool.remove(prev)
+            moved_ids.add(prev.evidence_id)
         return item
 
     def make_safe(p: Path, segments: list[Path]) -> EvidenceItem:

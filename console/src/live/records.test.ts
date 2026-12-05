@@ -154,6 +154,16 @@ describe("real-shape records (blank strings, not null)", () => {
     expect(recordText(rec(5, { message: "hello" }))).toBe("hello");
   });
 
+  it("truncates long summaries with a real ellipsis (U+2026)", () => {
+    const long = "x".repeat(300);
+    const step = recordText(rec(1, { kind: "agent_step", message: "", details: { text: long } }));
+    expect(step).toBe(`${"x".repeat(199)}…`);
+    const call = recordText(rec(2, { kind: "agent_tool_call", action: "q", message: "", details: { arguments: { a: long } } }));
+    expect(call.endsWith("…)")).toBe(true);
+    expect(call).not.toContain("�");
+    expect(call.length).toBe("q(".length + 80 + ")".length);
+  });
+
   it("an interrupted record closes the step with its action_id (a crashed step after resume)", () => {
     const recs = [
       rec(1, { run_id: "r1", tool: "mft", action: "s1" }),

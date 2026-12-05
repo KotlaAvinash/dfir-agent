@@ -281,6 +281,7 @@ describe("feed hold policy", () => {
       for (let i = 1; i <= 5; i++) push(record(LAST + i, { message: `held ${i}` }));
     });
     await waitFor(() => expect(holdBar()).toHaveTextContent(/5 new records/i));
+    expect(holdBar()!.textContent).toBe("5 new records — show");
     expect(within(feed()).queryByText("held 5")).not.toBeInTheDocument();
     expect(feedRows()).toHaveLength(rows.length);
     expect(feedRows()[0]).toBe(first);

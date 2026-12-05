@@ -99,7 +99,7 @@ export function LiveFeed({
     <>
       {held > 0 && (
         <button type="button" className="feed-new" onClick={hold.showNew}>
-          {held} new {held === 1 ? "record" : "records"} — show
+          {held} new {held === 1 ? "record" : "records"} â€” show
         </button>
       )}
       {shown.length === 0 ? (

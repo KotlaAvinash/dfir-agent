@@ -12,7 +12,7 @@ function argsSummary(args: unknown): string {
   const text = Object.entries(args as Record<string, unknown>)
     .map(([k, v]) => `${k}=${typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(v)}`)
     .join(", ");
-  return text.length > SUMMARY_MAX ? `${text.slice(0, SUMMARY_MAX - 1)}…` : text;
+  return text.length > SUMMARY_MAX ? `${text.slice(0, SUMMARY_MAX - 1)}â€¦` : text;
 }
 
 /** One line describing a record: its message, else error, else what it did (tool call + arguments). */
@@ -25,7 +25,7 @@ export function recordText(r: ActivityRecord): string {
     return args ? `${r.action}(${args})` : r.action;
   }
   if (r.kind === "agent_step" && typeof d?.text === "string" && d.text !== "") {
-    return d.text.length > 200 ? `${d.text.slice(0, 199)}…` : d.text;
+    return d.text.length > 200 ? `${d.text.slice(0, 199)}â€¦` : d.text;
   }
   return nonEmpty(r.error) ?? r.action;
 }

@@ -1029,5 +1029,23 @@ def doctor(
     raise typer.Exit(run_doctor(config, fix))
 
 
+@app.command("console")
+def console(
+    cases_dir: Optional[Path] = typer.Option(
+        None, "--cases-dir", help="Folder holding the case folders (default: the configured cases root)."),
+    port: int = typer.Option(0, "--port", help="Port on 127.0.0.1 (0 picks a free one)."),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Print the URL but do not open a browser."),
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Directory with settings.yaml (default: the repo's config/, else ./config)."),
+) -> None:
+    """Open the analyst console (local web UI, 127.0.0.1 only)."""
+    from dfir import doctor as _doctor
+    from dfir.console.server import serve
+
+    config =Path(config) if config is not None else _doctor.default_config_dir()
+    root = cases_dir if cases_dir is not None else default_cases_root(load_settings(config / "settings.yaml"))
+    serve(root.resolve(), port=port, open_browser=not no_browser, config=config)
+
+
 if __name__ == "__main__":
     app()

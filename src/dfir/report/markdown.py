@@ -154,7 +154,8 @@ def _limitations(manifest, step_records, lead, rejected, extra) -> list[str]:
 
 
 def write_report(case, manifest, step_records, lead, con, extra_limitations: list[str] | None = None,
-                 *, activity=None, seqs: dict | None = None) -> list[Path]:
+                 *, activity=None, seqs: dict | None = None,
+                 integrity: list[str] | None = None) -> list[Path]:
     """Write the report files. With ``activity`` each written file gets its own artifact_written
     event; ``seqs`` (if given) is filled with {written path: activity seq}."""
     findings = _load_findings(con)
@@ -208,6 +209,8 @@ def write_report(case, manifest, step_records, lead, con, extra_limitations: lis
     md += ["", "## Limitations", ""]
     md += [f"- {_esc(x)}".replace("\n", " ") for x in lims] if lims else ["None recorded."]
     md.append("")
+    if integrity:
+        md += ["## Integrity", ""] + [x.replace("\n", " ") for x in integrity] + [""]
 
     ev_json = [{k: v for k, v in f.items()} for f in findings]
     for f in ev_json:

@@ -122,7 +122,8 @@ def verify_custody(path: Path) -> CustodyCheck:
 
     Known limitation: modifying, deleting or truncating only the final line (or the
     whole tail) is undetectable, since no later line commits to it. Closing that needs
-    an external anchor (Plan H2 adds an end-of-run anchor).
+    an external anchor: see ``anchor`` / ``check_anchor`` (the end-of-run anchor, kept in
+    logs/activity.jsonl and the report, checked by ``dfir verify-custody``).
     """
     path = Path(path)
     if not path.exists():
@@ -158,3 +159,54 @@ def verify_custody(path: Path) -> CustodyCheck:
     if bad:
         return CustodyCheck(False, n, bad[0], bad[1], chained)
     return CustodyCheck(True, n, None, "ok" if chained or n == 0 else "legacy log (no chain)", chained)
+
+
+# ---- end-of-run anchor ---------------------------------------------------------------------
+def anchor_state(path: Path) -> tuple[str, int]:
+    """(sha256 hex, byte length) of the whole custody file, from one read. An absent file is
+    the empty file."""
+    path = Path(path)
+    h = hashlib.sha256()
+    n = 0
+    if path.exists():
+        with path.open("rb") as f:
+            while block := f.read(1 << 20):
+                h.update(block)
+                n += len(block)
+    return h.hexdigest(), n
+
+
+def anchor(path: Path) -> str:
+    """The custody anchor: SHA-256 (hex) of the whole custody file, i.e. a commitment to the
+    chain head that includes the last line. Recorded outside the file (activity log, report)."""
+    return anchor_state(path)[0]
+
+
+@dataclass
+class AnchorCheck:
+    status: str  # match | mismatch | truncated
+    lines_after: int = 0  # non-blank lines appended after the anchored length
+    detail: str = ""
+
+
+def check_anchor(path: Path, sha256: str, length: int) -> AnchorCheck:
+    """Compare the anchored prefix (``length`` bytes) of the custody file with ``sha256``.
+    Read-only. A file grown since the anchor still matches; the records after it are counted."""
+    path = Path(path)
+    if not path.exists():
+        return AnchorCheck("truncated", 0, "custody log is missing")
+    h = hashlib.sha256()
+    left = length
+    with path.open("rb") as f:
+        while left > 0:
+            block = f.read(min(1 << 20, left))
+            if not block:
+                break
+            h.update(block)
+            left -= len(block)
+        if left > 0:
+            return AnchorCheck("truncated", 0, f"custody log is {length - left} bytes, anchored {length}")
+        rest = f.read()
+    if h.hexdigest() != sha256:
+        return AnchorCheck("mismatch", 0, "custody log differs from the anchored content")
+    return AnchorCheck("match", sum(1 for ln in rest.split(b"\n") if ln.strip()))

@@ -77,6 +77,7 @@ class Settings:
     max_open_questions: int = 10  # open analyst questions shown in full; the rest are rolled up
     log_profiles_dir: Path | None = None  # user log profiles (config/log_profiles); None = built-ins only
     media_hash: str = "auto"  # auto: hash the image content when an acquisition log is attached; off: skip
+    reverify_evidence: str = "auto"  # auto: re-hash all evidence at the end of the run; off: skip
 
     def llm_model_defaults(self) -> dict:
         """Per-model config defaults handed to the model factories (entries in models.yaml win)."""
@@ -105,4 +106,9 @@ def load_settings(path: Path) -> Settings:
     if mh not in ("auto", "off"):
         raise ValueError(f"settings: media_hash must be auto or off, not {data['media_hash']!r}")
     data["media_hash"] = mh
+    rv = data.get("reverify_evidence", "auto")
+    rv = {False: "off", True: "auto"}.get(rv, rv)
+    if rv not in ("auto", "off"):
+        raise ValueError(f"settings: reverify_evidence must be auto or off, not {data['reverify_evidence']!r}")
+    data["reverify_evidence"] = rv
     return Settings(tools=tools, **data)

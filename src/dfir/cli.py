@@ -24,7 +24,8 @@ from dfir.agents.loop import AgentResult
 from dfir.case import Case
 from dfir.case_folder import (check_case_folder, default_case_folder, default_cases_root,
                               repo_root)
-from dfir.custody import Custody
+from dfir.custody import Custody, anchor_state, check_anchor, verify_custody
+from dfir.reverify import bind_step_inputs, reverify_manifest
 from dfir.deps import fix_missing
 from dfir import questions as qmod
 from dfir.export.readme import write_case_readme
@@ -131,7 +132,7 @@ def _write_case_json(the_case: Case, case: str, evidence, investigator: str | No
 
 _STAGE_PHASE = {"case": "system", "deps": "system", "intake": "identification",
                 "hash": "preservation", "pipeline": "examination", "export": "examination", "lead": "analysis",
-                "verify": "reporting", "report": "reporting"}
+                "verify": "reporting", "report": "reporting", "verify_evidence": "preservation"}
 _ACTOR = "system:dfir"
 
 
@@ -808,15 +809,91 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
         if summary is not None:
             _say(f"[verify] {summary.verified} verified, {summary.rejected} rejected")
 
+        reverify_results: list = []
+
+        def verify_evidence() -> None:
+            """End of run: bind every parse step to its input hash, then re-hash all evidence
+            (read-only) and compare with the intake hashes. A mismatch is a limitation."""
+            try:
+                bound = bind_step_inputs(custody, manifest)
+                if bound:
+                    activity.event("preservation", "artifact_written", _ACTOR, "step_input_bound",
+                                   message=f"{bound} step input hash(es) bound in custody",
+                                   details={"bound": bound})
+            except Exception as e:  # noqa: BLE001
+                limitations.append(f"step input hashes not bound: {type(e).__name__}: {e}")
+            if getattr(settings, "reverify_evidence", "auto") == "off":
+                activity.event("preservation", "step_finished", _ACTOR, "verify_evidence",
+                               status="skipped",
+                               message="evidence re-verification skipped: reverify_evidence: off",
+                               details={"reason": "reverify_evidence: off"})
+                _say("[verify_evidence] skipped (reverify_evidence: off)")
+                return
+            act = activity.start("preservation", "step_started", _ACTOR, "verify_evidence",
+                                 tool="dfir-hash", tool_version="1",
+                                 inputs=[{"path": str(i.path), "evidence_id": i.evidence_id}
+                                         for i in manifest.items if i.status != "merged"],
+                                 message="re-hash evidence and compare with the intake hashes")
+            try:
+                results = reverify_manifest(manifest)
+                reverify_results.extend(results)
+            except BaseException as e:  # Ctrl-C: every start gets a finish
+                act.finish("interrupted", error=type(e).__name__)
+                raise
+            bad = [r for r in results if r.result in ("mismatch", "unreadable")]
+            seq = act.finish("failed" if bad else "done", details={
+                "checked": len(results), "mismatch": sum(r.result == "mismatch" for r in results),
+                "unreadable": sum(r.result == "unreadable" for r in results),
+                "not_hashed": sum(r.result == "not hashed at intake" for r in results)})
+            for r in results:
+                try:
+                    custody.record("evidence_reverified", tool="dfir-hash", tool_version="1",
+                                   args=[r.name], input_sha256=r.found_sha256,
+                                   outputs=[f"result:{r.result}"], evidence_id=r.evidence_id,
+                                   result=r.result, expected_sha256=r.expected_sha256,
+                                   expected_md5=r.expected_md5, found_sha256=r.found_sha256,
+                                   found_md5=r.found_md5, error=r.error, activity_seq=seq)
+                except Exception:  # noqa: BLE001
+                    pass
+                if r.result == "mismatch":
+                    limitations.append(
+                        f"Evidence {r.evidence_id} ({r.name}) changed during the run: its hash at the "
+                        f"end (sha256 {r.found_sha256}) differs from the intake hash "
+                        f"({r.expected_sha256}); results may not describe the original evidence.")
+                elif r.result == "unreadable":
+                    limitations.append(f"Evidence {r.evidence_id} ({r.name}) could not be re-read at the "
+                                       f"end of the run: {r.error}")
+                _say(f"[verify_evidence] {r.evidence_id} {r.name} {r.result}")
+
+        stage("verify_evidence", verify_evidence)
+        integrity: list[str] = []
+        try:  # commitment to the custody chain as of the report; the final anchor follows the run
+            a_sha, a_len = anchor_state(custody.path)
+            integrity = [
+                f"- Custody log SHA-256 at report time: `{a_sha}` ({a_len} bytes).",
+                "- The final anchor (after the report's own custody record) is the `custody_anchor` "
+                "event in `logs/activity.jsonl`; check with `dfir verify-custody --case-dir <case>`."]
+        except Exception as e:  # noqa: BLE001
+            limitations.append(f"custody anchor not computed: {type(e).__name__}: {e}")
+        if reverify_results:
+            tally: dict[str, int] = {}
+            for r in reverify_results:
+                tally[r.result] = tally.get(r.result, 0) + 1
+            integrity.append("- Evidence re-hashed at the end of the run: "
+                             + ", ".join(f"{n} {k}" for k, n in sorted(tally.items())) + ".")
+        elif getattr(settings, "reverify_evidence", "auto") == "off":
+            integrity.append("- Evidence re-verification was off (reverify_evidence: off).")
+
         _say("[report] start")
         report_seqs: dict = {}
         try:
             paths = write_report(the_case, manifest, records, lead_res, con, extra_limitations=limitations,
-                                 activity=activity, seqs=report_seqs)
+                                 activity=activity, seqs=report_seqs, integrity=integrity)
         except Exception as e:  # noqa: BLE001
             _say(f"[report] FAILED: {type(e).__name__}: {e}")
             activity.event("reporting", "stage_failed", _ACTOR, "report", status="failed",
                            error=f"{type(e).__name__}: {e}")
+            _log_anchor(custody, activity)
             raise typer.Exit(1)
     finally:
         try:
@@ -834,10 +911,63 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
     except Exception:  # noqa: BLE001
         pass
     _write_register(the_case, manifest, activity, "reporting", limitations)  # final hashes/status
+    _log_anchor(custody, activity)  # last custody write of the run: nothing below touches custody
     _write_activity_exports(the_case, activity)
     end("reporting")
     _log_inventory(the_case, activity)
     typer.echo(str(report_md.resolve()))
+
+
+def _log_anchor(custody: Custody, activity: ActivityLog) -> None:
+    """Record the custody anchor (sha256 + byte length of the whole custody file) in the activity
+    log. It lives outside the custody file, so tampering with even its last line shows. Never raises."""
+    try:
+        sha, n = anchor_state(custody.path)
+        activity.event("reporting", "custody_anchor", _ACTOR, "custody_anchor",
+                       message=f"custody anchor sha256 {sha} over {n} bytes",
+                       details={"sha256": sha, "bytes": n, "path": str(custody.path)})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _last_anchor(case_dir: Path) -> dict | None:
+    last = None
+    for r in read_activity(case_dir):
+        d = r.get("details")
+        if r.get("action") == "custody_anchor" and isinstance(d, dict) and d.get("sha256"):
+            last = d
+    return last
+
+
+@app.command("verify-custody")
+def verify_custody_cmd(
+    case_dir: Path = typer.Option(..., "--case-dir", help="The case folder."),
+) -> None:
+    """Check a case's custody log: its hash chain, and the whole file against the last end-of-run
+    anchor in logs/activity.jsonl. Read-only; exit 1 if anything fails."""
+    folder = Path(case_dir).expanduser().resolve()
+    path = folder / "01_evidence" / "custody.log"
+    if not (folder / "case.json").is_file():
+        raise _fail(f"{folder} is not a case folder (no case.json)")
+    chk = verify_custody(path)
+    typer.echo(f"ok: {chk.ok}")
+    typer.echo(f"chained: {chk.chained}")
+    typer.echo(f"first_bad_line: {chk.first_bad_line}")
+    typer.echo(f"lines: {chk.lines} ({chk.reason})")
+    failed = not chk.ok
+    a = _last_anchor(folder)
+    if a is None:
+        typer.echo("anchor: no anchor recorded (case predates the custody anchor, or the run did not finish)")
+    else:
+        res = check_anchor(path, str(a["sha256"]), int(a.get("bytes") or 0))
+        if res.status == "match":
+            typer.echo(f"anchor: match ({a.get('bytes')} bytes)")
+            if res.lines_after:
+                typer.echo(f"anchor: {res.lines_after} line(s) after last anchor (not covered by it)")
+        else:
+            failed = True
+            typer.echo(f"anchor: {'MISMATCH' if res.status == 'mismatch' else 'TRUNCATED'} - {res.detail}")
+    raise typer.Exit(1 if failed else 0)
 
 
 def _log_answers_applied(activity, custody, applied) -> None:

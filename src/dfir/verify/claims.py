@@ -9,6 +9,7 @@ Normalisation is deliberately forgiving (case, ``\\`` vs ``/``, ``DOMAIN\\user``
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -29,13 +30,14 @@ _FILE_EXTS = {
 
 _VERSION_BEFORE = re.compile(r"(?:version|ver|build|release|rev)[\s:=]*$", re.I)
 _TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?")
-_WIN_PATH_RE = re.compile(r"(?<![\w\\])[A-Za-z]:[\\/][^\s\"'<>|*?]+")
-_UNC_RE = re.compile(r"(?<![\w\\])\\\\[\w.$-]+\\[^\s\"'<>|*?]+")
+# backtick and `*` end a path (markdown code/emphasis); `_` can lead one (``_C:\x_``)
+_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9\\])[A-Za-z]:[\\/][^\s\"'<>|*?`]+")
+_UNC_RE = re.compile(r"(?<![A-Za-z0-9\\])\\\\[\w.$-]+\\[^\s\"'<>|*?`]+")
 _UNIX_PATH_RE = re.compile(r"(?<![\w/:.\\-])/(?:[\w.~$@%+-]+/)+[\w.~$@%+-]+")
 _EMAIL_RE = re.compile(r"\b[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 _DOMUSER_RE = re.compile(r"(?<![\w\\])([A-Za-z0-9][\w.-]*)\\([\w.$-]+)(?![\w\\])")
 _HIVE = r"(?:HKLM|HKCU|HKU|HKCR|HKCC|HKEY_[A-Z_]+)"
-_REG_RE = re.compile(r"(?<![\w\\])(?i:" + _HIVE + r")(?:\\[^\s\"'<>|*?\\]+)+")
+_REG_RE = re.compile(r"(?<![A-Za-z0-9\\])(?i:" + _HIVE + r")(?:\\[^\s\"'<>|*?`\\]+)+")
 _HIVE_ALIAS = {"hkey_local_machine": "hklm", "hkey_current_user": "hkcu", "hkey_users": "hku",
                "hkey_classes_root": "hkcr", "hkey_current_config": "hkcc"}
 # left-hand names marking a relative path (System32\drivers), not a DOMAIN\user
@@ -46,6 +48,9 @@ _IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w]|\.\d)")
 _IPV6_RE = re.compile(r"(?<![\w:])[0-9A-Fa-f:]{2,45}(?![\w:])")
 _HASH_RE = re.compile(r"(?<![0-9A-Za-z])(?:[0-9A-Fa-f]{64}|[0-9A-Fa-f]{40}|[0-9A-Fa-f]{32})(?![0-9A-Za-z])")
 _DOMAIN_RE = re.compile(r"(?<![\w.@-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z][A-Za-z0-9-]*[A-Za-z0-9]\b")
+_URL_HOST_RE = re.compile(
+    r"(?i:\b[a-z][a-z0-9+.-]*://(?:[^/\s@]*@)?|\b(?:host|hostname|domain|fqdn|query|queryname|qname)\s*[=:]\s*[\"']?)"
+    r"([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)")
 
 
 @dataclass
@@ -74,7 +79,7 @@ def _aliases(s: str) -> str:
 
 
 def norm_path(p: str) -> str:
-    p = p.strip().rstrip(".,;:)]}'\"").lower().replace("\\", "/")
+    p = p.strip().strip("`*_").rstrip(".,;:)]}'\"`*_").lower().replace("\\", "/")  # strip markdown wrappers + prose punctuation
     return _aliases(re.sub(r"/+", "/", p))
 
 
@@ -150,6 +155,13 @@ def extract_claims(text: str) -> Claims:
     c.ips = _uniq(ips)
 
     domains = []
+    # hosts named by URL or by an explicit host/domain/query field are domain claims whatever
+    # their TLD (a .cc/.co/.app C2 host); the TLD list below only guards bare tokens
+    for m in _URL_HOST_RE.finditer(work):
+        h = m.group(1).lower().strip(".")
+        if "." in h and not h.rsplit(".", 1)[1].isdigit():
+            domains.append(h)
+    work = _blank(work, _URL_HOST_RE)
     for m in _DOMAIN_RE.finditer(work):
         raw = m.group(0)
         if re.fullmatch(r"[A-Z][a-z0-9]+\.NET", raw):
@@ -213,7 +225,15 @@ def _haystack(con, ids) -> tuple[str, list[datetime]]:
                 continue
             if col == "ts_utc" and isinstance(v, datetime):
                 stamps.append(v if v.tzinfo else v.replace(tzinfo=timezone.utc))
-            parts.append(v.isoformat() if isinstance(v, datetime) else str(v))
+            s = v.isoformat() if isinstance(v, datetime) else str(v)
+            parts.append(s)
+            if isinstance(v, str) and v[:1] in "{[":
+                # JSON columns (extra) are stored with ensure_ascii=True, so "Ü" stands for "Ü";
+                # add the decoded form so non-ASCII values in extra can be matched
+                try:
+                    parts.append(json.dumps(json.loads(v), ensure_ascii=False))
+                except ValueError:
+                    pass
     return _norm_hay("\n".join(parts)), stamps
 
 

@@ -202,3 +202,42 @@ def test_ok_note_with_supported_claims(con):
     verify_findings(con)
     note = con.execute("SELECT verify_note FROM findings").fetchone()[0]
     assert note == "ok: 1 events, 1 claims supported"
+
+
+# --- final-review fixes -------------------------------------------------------------------
+
+def test_backticked_path_and_registry_key_verify(con):
+    r = check_finding(con, _f(r"Ran `C:\Windows\System32\cmd.exe`. Also **C:\Windows\System32\cmd.exe**, "
+                              r"and `HKLM\Software\Run`."))
+    assert r.unsupported == ["hklm/software/run"]
+    c = extract_claims(r"Ran `C:\Windows\Temp\evil.exe`. Key `HKCU\Software\X`.")
+    assert set(c.paths) == {"c:/windows/temp/evil.exe", "hkcu/software/x"}
+
+
+def test_underscore_emphasis_stripped_from_path():
+    c = extract_claims(r"Ran _C:\Windows\Temp\evil.exe_ today")
+    assert c.paths == ["c:/windows/temp/evil.exe"]
+
+
+def test_non_ascii_value_in_extra_verifies(tmp_path):
+    con = open_store(tmp_path / "u.duckdb")
+    con.execute("INSERT INTO events(ts_utc,host,message,extra) VALUES (?,?,?,?)",
+                ["2024-01-01T00:00:00Z", "H", "m", json.dumps({"image": r"C:\Users\Ünïcode\a.exe"})])
+    r = check_finding(con, _f(r"Ran C:\Users\Ünïcode\a.exe", ids=[1]))
+    assert r.unsupported == [] and r.checkable == 1
+    con.close()
+
+
+def test_url_host_with_unlisted_tld_is_a_domain_claim():
+    c = extract_claims("Beacon to https://evil.cc:8443/x and host=c2.app, domain=bad.co, query=drop.zzz")
+    assert {"evil.cc", "c2.app", "bad.co", "drop.zzz"} <= set(c.domains)
+    assert "x" not in c.domains
+
+
+def test_url_host_checked_against_events(tmp_path):
+    con = open_store(tmp_path / "d.duckdb")
+    con.execute("INSERT INTO events(ts_utc,host,message,extra) VALUES (?,?,?,?)",
+                ["2024-01-01T00:00:00Z", "H", "GET http://good.cc/a", "{}"])
+    assert check_finding(con, _f("Fetched http://evil.cc/a", ids=[1])).unsupported == ["evil.cc"]
+    assert check_finding(con, _f("Fetched http://good.cc/a", ids=[1])).unsupported == []
+    con.close()

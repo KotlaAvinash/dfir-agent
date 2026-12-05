@@ -1,5 +1,6 @@
 import hashlib
 import json
+import time
 
 import pytest
 
@@ -1029,19 +1030,31 @@ def test_failed_load_fails_the_step_and_it_reloads_next_run(env, monkeypatch):
 
 
 def test_interrupt_while_a_load_waits_leaves_the_step_unfinished(env, monkeypatch):
-    """Ctrl-C while a's rows are being inserted: the loader is abandoned, a is not recorded as done
-    (the next run loads it again) and its activity record is finished as interrupted."""
+    """Ctrl-C while a's rows are being inserted: the load is cancelled and NOT committed, a is not
+    recorded as done (its state says its rows are pending) and its activity record is finished as
+    interrupted. The next run loads a's saved rows instead of running a again (a crash between a
+    step's finish and its load resumes by loading)."""
     import threading
     import dfir.store.loader as ld
     case, manifest, settings, con, pbdir, _ = env
     _write_pb(pbdir, "t", [("a", "ok_parser", [])])
     in_load = threading.Event()
     real = ld.replace_rows
+    seen: dict = {}
 
     def slow(c, rows_file, eid, key, *a, **k):
         in_load.set()
-        threading.Event().wait(1.0)
-        return real(c, rows_file, eid, key, *a, **k)
+        cancel = k["cancel"]
+        end = time.monotonic() + 20
+        pause = threading.Event()
+        while not cancel() and time.monotonic() < end:  # the run is stopped meanwhile
+            pause.wait(0.01)  # (time.sleep is patched below to stop the main loop)
+        seen["cancelled"] = cancel()
+        try:
+            return real(c, rows_file, eid, key, *a, **k)  # must not commit anything now
+        except ld.LoadCancelled:
+            seen["raised"] = True
+            raise
     monkeypatch.setattr(ld, "replace_rows", slow)
     real_sleep = runner.time.sleep
 
@@ -1056,15 +1069,57 @@ def test_interrupt_while_a_load_waits_leaves_the_step_unfinished(env, monkeypatc
         (_ for _ in ()).throw(KeyboardInterrupt) if in_load.is_set() else real_get(self, timeout)))
     with pytest.raises(KeyboardInterrupt):
         run_pipeline(case, manifest, settings, con, activity=act)
-    assert "a" not in case.load_state("steps").get("E001", {})
+    assert not [t for t in threading.enumerate() if t.name.startswith("dfir-loader") and t.is_alive()]
+    assert seen == {"cancelled": True, "raised": True}
+    assert _count(con) == 0  # the abandoned load committed nothing
+    st = case.load_state("steps")["E001"]["a"]
+    assert st["status"] == "pending_load" and st["pending"]["rows_file"].endswith("rows.jsonl")
     fin = _fin(load_activity(case.dir), "a")
     assert len(fin) == 1 and fin[0]["status"] == "interrupted"
-    assert not [t for t in threading.enumerate() if t.name.startswith("dfir-loader") and t.is_alive()]
     monkeypatch.setattr(ld, "replace_rows", real)
     monkeypatch.setattr(ld.RowLoader, "get", real_get)
     monkeypatch.setattr(runner.time, "sleep", real_sleep)
+    # the next run loads a's saved rows: it does not run a again (its parser would now fail)
+    _write_pb(pbdir, "t", [("a", "boom_parser", [])])
+    act2 = ActivityLog(case.dir, "r2")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con, activity=act2)}
+    assert recs["a"].status == "done" and recs["a"].notes == ["ok"] and _count(con) == 3
+    st = case.load_state("steps")["E001"]["a"]
+    assert st["status"] == "done" and "pending" not in st
+    assert case.load_state("artifacts")["E001"]["a"] == {"n": 3}
+    parse = [r for r in _custody(case) if r["action"] == "parse" and r["args"][0] == "a"]
+    assert parse[-1]["status"] == "done" and parse[-1]["tool"] == "fake"
+
+
+def test_long_rowless_step_does_not_hold_back_other_steps(env):
+    """A step that never writes rows (a long hash) takes no place in the load order: b, which
+    sorts after it, is loaded and saved as done while it still runs."""
+    case, manifest, settings, con, pbdir, _ = env
+    settings.workers = 2
+    _write_pb(pbdir, "t", [("a", "wait_norows_parser", []), ("b", "ok_parser", [])])
     recs = {r.step_id: r.status for r in run_pipeline(case, manifest, settings, con)}
-    assert recs == {"a": "done"} and _count(con) == 3
+    assert recs == {"a": "done", "b": "done"}
+    assert case.load_state("artifacts")["E001"]["a"] == {"b_done_while_running": True}
+    assert _count(con) == 3
+
+
+def test_requeue_style_delete_only_goes_through_the_loader(env, monkeypatch):
+    """A row-emitting step that finishes without a rows file has its old rows removed by the
+    loader (in queue order), not on the scheduler's connection."""
+    import dfir.store.loader as ld
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("a", "ok_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    assert _count(con) == 3
+    calls = []
+    real = ld.replace_rows
+    monkeypatch.setattr(ld, "replace_rows", lambda c, rows, eid, key, *a, **k: (
+        calls.append((key, rows)), real(c, rows, eid, key, *a, **k))[1])
+    monkeypatch.setattr(runner, "delete_rows", lambda *a: (_ for _ in ()).throw(AssertionError("main-thread delete")))
+    _write_pb(pbdir, "t", [("a", "after_parser", [])])  # same step id, now without rows
+    case.save_state("steps", {})
+    recs = {r.step_id: r.status for r in run_pipeline(case, manifest, settings, con)}
+    assert recs == {"a": "done"} and calls == [("a", None)] and _count(con) == 0
 
 
 def test_loader_spills_under_case_tmp_with_configured_limit(env):

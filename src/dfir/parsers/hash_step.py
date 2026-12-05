@@ -17,6 +17,7 @@ _CHUNK = 8 << 20
 @register
 class HashStep:
     name = "hash"
+    emits_rows = False  # never writes rows.jsonl: takes no slot in the loader's order
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         if item.members:

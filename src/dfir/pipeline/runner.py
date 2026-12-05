@@ -48,6 +48,35 @@ _STARTUP_GUARD_S = 120  # spawn + imports must finish within this, no 'started' 
 _TAIL_LINES = 50
 _TAIL_BYTES = 64 * 1024
 _ROWS = "rows.jsonl"  # the conventional rows file in a step's work dir (partial load on timeout)
+# step state of a step whose process finished OK but whose rows were not yet loaded: the next run
+# loads them from the saved rows file (in key order) instead of running the step again
+_PENDING = "pending_load"
+
+
+def _pending_payload(out: StepOutput, rows: Path | None, started: str, timed_out, status: str,
+                     notes: list[str]) -> dict:
+    """What recording a finished step needs once its rows are in (JSON for the step state)."""
+    return {"status": status, "notes": list(notes), "rows_file": str(rows) if rows else None,
+            "artifacts": out.artifacts, "tool": out.tool, "tool_version": out.tool_version,
+            "command": [str(c) for c in out.command],
+            "outputs": [o.to_dict() if isinstance(o, OutputFile) else str(o)
+                        for o in getattr(out, "outputs", None) or []],
+            "log_file": str(out.log_file) if getattr(out, "log_file", None) else None,
+            "started": started, "timed_out": timed_out}
+
+
+def _restore_output(p: dict) -> StepOutput:
+    outputs = []
+    for o in p.get("outputs") or []:
+        try:
+            outputs.append(OutputFile(**o) if isinstance(o, dict) else o)
+        except TypeError:
+            outputs.append(str(o))
+    return StepOutput(p.get("status", "done"), Path(p["rows_file"]) if p.get("rows_file") else None,
+                      dict(p.get("artifacts") or {}), list(p.get("notes") or []),
+                      tool=p.get("tool") or "", tool_version=p.get("tool_version") or "",
+                      command=list(p.get("command") or []), outputs=outputs,
+                      log_file=Path(p["log_file"]) if p.get("log_file") else None)
 
 
 @dataclass
@@ -245,6 +274,8 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
     settled: dict[tuple[str, str], str] = {}
     # steps whose rows the loader thread is inserting: key -> (token, what complete() saw)
     awaiting: dict[tuple[str, str], tuple[object, tuple]] = {}
+    # steps an earlier run finished whose rows were still waiting to be loaded (state "pending_load")
+    resumed: dict[tuple[str, str], tuple[EvidenceItem, object, dict]] = {}
     loader: RowLoader | None = None
     order: list[tuple[str, str]] = []
     todo: dict[tuple[str, str], tuple[EvidenceItem, object]] = {}  # not yet decided
@@ -309,7 +340,14 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             want = _resume_key(item, st, settings, profiles_by_dir, case)
             if want:
                 step_keys[key] = want
-            if prev and prev.get("status") in _OK and (not want or prev.get("key") == want):
+            pend = prev.get("pending") if prev and prev.get("status") == _PENDING else None
+            if (isinstance(pend, dict) and (not want or prev.get("key") == want)
+                    and (not pend.get("rows_file") or Path(pend["rows_file"]).is_file())):
+                # finished in an earlier run, rows not yet in the store: load them, do not rerun
+                resumed[key] = (item, st, pend)
+                settled[key] = pend.get("status", "done")
+                arts[key] = dict(pend.get("artifacts") or {})
+            elif prev and prev.get("status") in _OK and (not want or prev.get("key") == want):
                 records[key] = StepRecord(item.evidence_id, st.id, prev["status"],
                                           list(prev.get("notes", [])))
                 settled[key] = prev["status"]
@@ -329,14 +367,19 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             arts.pop(key, None)
             todo[key] = planned[key]
 
-    def persist(key, rec: StepRecord, artifacts: dict | None) -> None:
+    def state_entry(key, status: str, notes: list[str]) -> dict:
         eid, sid = key
-        steps_state.setdefault(eid, {})[sid] = {"status": rec.status, "notes": rec.notes}
+        entry = steps_state.setdefault(eid, {})[sid] = {"status": status, "notes": notes}
         if key in step_keys:
-            steps_state[eid][sid]["key"] = step_keys[key]
+            entry["key"] = step_keys[key]
         origin = getattr(planned.get(key, (None, None))[1], "expanded_from", None)
         if origin:  # a group step: found and cleaned up if its group is renamed or removed later
-            steps_state[eid][sid]["expanded_from"] = origin
+            entry["expanded_from"] = origin
+        return entry
+
+    def persist(key, rec: StepRecord, artifacts: dict | None) -> None:
+        eid, sid = key
+        state_entry(key, rec.status, rec.notes)
         case.save_state("steps", steps_state)
         if artifacts is not None:
             art_state.setdefault(eid, {})[sid] = artifacts
@@ -423,12 +466,12 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         if status in _OK:
             # rows are keyed by step id (the parser name for every step but expanded group
             # steps, which share a parser): one group's reload never drops a sibling's rows
-            if out.rows_file and Path(out.rows_file).exists():
-                token = object()
-                awaiting[key] = (token, (item, st, out, started, timed_out, status, notes))
-                settled[key] = status  # dependants may start; the record waits for the rows
-                arts[key] = out.artifacts
-                loader.submit(key, Path(out.rows_file), token)
+            rows = Path(out.rows_file) if out.rows_file and Path(out.rows_file).exists() else None
+            if rows is not None or emits_rows(st):  # no rows file: the loader only removes old rows
+                payload = _pending_payload(out, rows, started, timed_out, status, notes)
+                state_entry(key, _PENDING, list(notes))["pending"] = payload
+                case.save_state("steps", steps_state)  # a crash from here on loads, not reruns
+                queue_load(key, item, st, out, rows, started, timed_out, status, notes)
                 return
             try:
                 delete_rows(con, item.evidence_id, st.id)  # rows an earlier run of the step loaded
@@ -436,6 +479,20 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 status = "failed"
                 notes.append(f"row load failed: {type(e).__name__}: {e}")
         settle(key, item, st, out, started, timed_out, status, notes, 0)
+
+    def emits_rows(st) -> bool:
+        """False for parsers that never write rows (``emits_rows = False``): no slot in the load order."""
+        try:
+            return bool(getattr(get_parser(st.parser), "emits_rows", True))
+        except KeyError:
+            return False
+
+    def queue_load(key, item, st, out, rows, started, timed_out, status, notes) -> None:
+        token = object()
+        awaiting[key] = (token, (item, st, out, started, timed_out, status, notes))
+        settled[key] = status  # dependants may start; the record waits for the rows
+        arts[key] = out.artifacts
+        loader.submit(key, rows, token)
 
     def loaded(res: LoadResult) -> None:
         """A load result from the loader thread: record its step (ignored if the step was queued
@@ -452,7 +509,9 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         else:
             rows_loaded = res.rows
             if res.skipped:
-                notes.append(f"{res.skipped} malformed row(s) skipped")
+                why = (f" ({res.surrogates} for an unpaired UTF-16 surrogate escape the store cannot hold)"
+                       if res.surrogates else "")
+                notes.append(f"{res.skipped} malformed row(s) skipped{why}")
         settle(res.key, item, st, out, started, timed_out, status, notes, rows_loaded)
 
     def settle(key, item, st, out: StepOutput, started, timed_out, status, notes, rows_loaded) -> None:
@@ -646,7 +705,19 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
 
     normal_exit = False
     try:
-        loader = RowLoader(con, list(todo), settings=settings, tmp_dir=case.tmp_dir)
+        # only steps that can write rows take a place in the load order (a long hash holds nothing up)
+        loader = RowLoader(con, [k for k, (_i, st) in todo.items() if emits_rows(st)] + list(resumed),
+                           settings=settings, tmp_dir=case.tmp_dir, db_path=case.db_path)
+        if loader.setup_errors and activity is not None:
+            try:
+                activity.event("examination", "loader_settings", "system:pipeline", "loader",
+                               status="failed", error="; ".join(loader.setup_errors))
+            except Exception as e:  # noqa: BLE001 - logging must never abort a run
+                activity.report_failure(e)
+        for key, (item, st, pend) in resumed.items():
+            out = _restore_output(pend)
+            queue_load(key, item, st, out, out.rows_file, pend.get("started") or "",
+                       pend.get("timed_out"), pend.get("status", "done"), list(pend.get("notes") or []))
         while True:
             pickup()  # between scheduling waves (also once more after the last step finished)
             take_loads()

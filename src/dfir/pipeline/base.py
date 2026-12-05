@@ -42,7 +42,11 @@ class Parser(Protocol):
     A parser that writes its rows incrementally to ``ctx.work_dir / "rows.jsonl"`` (and flushes
     as it goes) keeps them on a timeout: the runner loads the complete lines already written and
     marks the step ``partial``. An optional ``describe(item, ctx) -> {"tool", "tool_version",
-    "command"}`` lets the runner record the real tool and command for such a step."""
+    "command"}`` lets the runner record the real tool and command for such a step.
+
+    ``emits_rows = False`` declares that the parser never writes a rows file (hashing, extraction,
+    comparisons): its step takes no place in the loader's id order, so a long hash never holds back
+    the loading and saving of other steps. Parsers without the attribute are assumed to emit rows."""
 
     name: str
 

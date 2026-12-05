@@ -28,40 +28,57 @@ and joined back by ordinal; parsers write integers and strings, so there are nor
 
 **Malformed lines** (bad JSON, non-objects, unknown or missing ``kind``, a detection without an
 ``event``) are skipped and counted in ``stats["skipped"]`` (non-blank lines minus rows loaded), as
-before. Two edge cases differ from the old Python reader: a line with invalid UTF-8 is skipped
-(it was decoded with replacement characters) and an object with duplicate keys keeps the first
-value (Python kept the last). Parsers write ``ensure_ascii`` JSON from Python dicts, which has
-neither.
+before. Some lines differ from the old Python reader. A line with invalid UTF-8 is skipped
+(Python decoded it with replacement characters). An object with duplicate keys keeps the first
+value (Python kept the last); parsers write Python dicts, which have no duplicates. A line holding
+an unpaired UTF-16 surrogate escape (``\\udc80``) is skipped: ``json.dumps(..., ensure_ascii=True)``
+writes one for a lone surrogate in a Python string (e.g. text decoded with
+``errors="surrogateescape"``), DuckDB rejects it, and the store could not hold the string anyway.
+Such lines are counted in ``stats["surrogates"]`` so the skip note can name the cause.
 
 **Determinism across a run (``RowLoader``).** Ids stay small sequential integers (agents and
 reports cite them), so they depend on the order loads are applied. The runner hands every
-finished step to one loader thread: ``submit`` (rows to replace) or ``release`` (nothing to load:
-failed, skipped, no rows file). The thread keeps a reorder buffer and applies a step's load only
-once every step planned in this run that sorts before it in ``(evidence_id, step_id)`` order has
-finished, whatever its status. A step that finished again later (re-queued by an analyst answer)
-is applied when it arrives. So loading the same rows into a fresh case database gives the same
-ids however the steps' processes happen to finish. Only database insertion waits: step execution
-is never blocked, the scheduler keeps starting steps while a load runs. A load that fails becomes
-that step's failure; it never stops the thread and still releases its slot.
+finished row-emitting step to one loader thread: ``submit`` (rows to replace, or None to only
+remove a step's old rows) or ``release`` (nothing to load: failed, skipped). The thread keeps a
+reorder buffer and applies a step's load only once every step planned in this run that sorts
+before it in ``(evidence_id, step_id)`` order has finished, whatever its status. Steps whose parser
+never writes rows (``emits_rows = False``: hashing, extraction, comparisons) are not in that order
+at all, so a long hash never holds back other steps' loads. A step that finished again later
+(re-queued by an analyst answer) is applied when it arrives; a newer submit of a step replaces its
+load still waiting in the buffer. So loading the same rows into a fresh case database gives the
+same ids however the steps' processes happen to finish. Only database insertion waits: step
+execution is never blocked, the scheduler keeps starting steps while a load runs. A load that
+fails becomes that step's failure; it never stops the thread and still releases its slot.
 
-The loader thread works on its own cursor of the runner's connection (one process; DuckDB allows
-concurrent connections of one database instance) with ``TimeZone = 'UTC'``, ``memory_limit``
-(setting ``loader_memory_limit``) and ``temp_directory`` (``<case>/_system/tmp``), where DuckDB
-spills sorts and windows of big loads.
+**Connection.** The loader thread owns its connection: a second ``duckdb.connect`` to the case
+database (same process, same database instance, so it is safe and the runner's connection may be
+closed while it still runs; a cursor of the given connection if that is not possible). It runs
+with ``TimeZone = 'UTC'``, ``memory_limit`` (setting ``loader_memory_limit``; a value DuckDB
+refuses keeps DuckDB's default rather than stopping the run) and ``temp_directory``
+(``<case>/_system/tmp``). ``_system/tmp`` holds scratch only: DuckDB's spill files for big sorts
+and windows, and the loader's short-lived spools of rows that need Python formatting. Nothing
+there is a case output and it is not part of the case inventory.
+
+**Stopping.** ``close(abandon=True)`` sets a flag that every load checks before each statement (it
+raises, so the transaction rolls back), re-sends DuckDB ``interrupt()`` until the thread has
+ended (an interrupt sent between queries is lost) and drops loads still waiting.
 """
 from __future__ import annotations
 
 import json
 import os
 import queue
+import re
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
 
 from dfir.export.parsed import categorise
+from dfir.settings import memory_limit_bytes
 
 _EVENT_FIELDS = (
     "ts_utc", "ts_source_tz", "host", "artifact", "event_type", "user", "process",
@@ -154,13 +171,21 @@ def _json(v):
     return None if v is None else json.dumps(v, separators=(",", ":"))
 
 
-def _count_lines(rows_file: Path) -> int:
-    n = 0
+_HI = rb"\\u[dD][89abAB][0-9a-fA-F]{2}"
+_LO = rb"\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+_LONE_SURROGATE = re.compile(_HI + rb"(?!" + _LO + rb")|(?<!" + _HI + rb")" + _LO)
+
+
+def _count_lines(rows_file: Path) -> tuple[int, int]:
+    """(non-blank lines, lines holding an unpaired surrogate escape, which DuckDB rejects)."""
+    n = sur = 0
     with rows_file.open("rb") as f:
         for line in f:
             if line.strip():
                 n += 1
-    return n
+                if (b"\\ud" in line or b"\\uD" in line) and _LONE_SURROGATE.search(line):
+                    sur += 1
+    return n, sur
 
 
 def _temp_path(tmp_dir, suffix: str) -> Path:
@@ -191,6 +216,8 @@ def _build_fixes(con, path: str, tmp_dir) -> tuple[bool, set]:
             for line in fi:
                 if not line.strip():
                     continue
+                if n % 10_000 == 0:
+                    _check(con)
                 rec = json.loads(line)
                 out = {"ord": rec["ord"]}
                 for c in (*_EVENT_FIELDS, *_RULE_FIELDS):
@@ -329,6 +356,34 @@ def _rollback(con) -> None:
         pass
 
 
+class LoadCancelled(Exception):
+    """A load was abandoned (the run is stopping); its transaction is rolled back."""
+
+
+class _Guarded:
+    """The connection, checking ``cancel()`` before every statement (raises LoadCancelled)."""
+
+    def __init__(self, con, cancel):
+        self._con, self._cancel = con, cancel
+
+    def check(self) -> None:
+        if self._cancel():
+            raise LoadCancelled("load abandoned: the pipeline is stopping")
+
+    def execute(self, *a, **k):
+        self.check()
+        return self._con.execute(*a, **k)
+
+    def executemany(self, *a, **k):
+        self.check()
+        return self._con.executemany(*a, **k)
+
+
+def _check(con) -> None:
+    if isinstance(con, _Guarded):
+        con.check()
+
+
 def load_rows(con: duckdb.DuckDBPyConnection, rows_file: Path, evidence_id: str,
               parser: str, stats: dict | None = None, settings=None, tmp_dir=None) -> int:
     """Insert events (and detections) from ``rows_file``; return events inserted.
@@ -343,24 +398,29 @@ def load_rows(con: duckdb.DuckDBPyConnection, rows_file: Path, evidence_id: str,
 
 def replace_rows(con: duckdb.DuckDBPyConnection, rows_file: Path | None, evidence_id: str,
                  parser: str, stats: dict | None = None, settings=None, tmp_dir=None,
-                 delete: bool = True) -> int:
+                 delete: bool = True, cancel=None) -> int:
     """One transaction: remove the key's old rows (``delete``) and load ``rows_file`` (None: only
-    remove). Returns events inserted; rolls everything back on any error."""
-    nlines = 0
+    remove). Returns events inserted; rolls everything back on any error. ``cancel``: a callable
+    checked before every statement (and the COMMIT); when it returns true the load raises
+    ``LoadCancelled`` and nothing is committed. ``stats`` gets ``skipped`` (malformed lines) and
+    ``surrogates`` (lines skipped for an unpaired surrogate escape)."""
+    nlines = sur = 0
     if rows_file is not None:
         rows_file = Path(rows_file)
-        nlines = _count_lines(rows_file)  # also raises early when the file is missing
-    con.execute("BEGIN")
+        nlines, sur = _count_lines(rows_file)  # also raises early when the file is missing
+    c = _Guarded(con, cancel) if cancel is not None else con
+    c.execute("BEGIN")
     try:
         if delete:
-            _delete(con, evidence_id, parser)
-        n = _insert(con, rows_file, evidence_id, parser, settings, tmp_dir) if rows_file is not None else 0
-        con.execute("COMMIT")
+            _delete(c, evidence_id, parser)
+        n = _insert(c, rows_file, evidence_id, parser, settings, tmp_dir) if rows_file is not None else 0
+        c.execute("COMMIT")
     except BaseException:
         _rollback(con)
         raise
     if stats is not None:
         stats["skipped"] = nlines - n
+        stats["surrogates"] = min(sur, nlines - n)
     return n
 
 
@@ -392,33 +452,33 @@ def delete_evidence_rows(con: duckdb.DuckDBPyConnection, evidence_id: str) -> No
 
 # --- loader thread ---------------------------------------------------------------------------
 
-_UNITS = {"b": 1, "kb": 10**3, "mb": 10**6, "gb": 10**9, "tb": 10**12,
-          "kib": 2**10, "mib": 2**20, "gib": 2**30, "tib": 2**40}
 _THREAD_BYTES = 64 * 2**20  # read_json takes a 32 MiB buffer per thread; leave as much to work in
 
 
 def _threads_for(memory_limit) -> int | None:
     """Fewer DuckDB threads when the memory limit is small (each scanning thread holds a read
     buffer), else None (keep DuckDB's default). Only a lower count than the default is returned."""
-    s = str(memory_limit).strip().lower().replace(" ", "")
-    num = s.rstrip("abcdefghijklmnopqrstuvwxyz")
-    unit = s[len(num):] or "b"
     try:
-        size = float(num) * _UNITS[unit]
-    except (ValueError, KeyError):
+        size = memory_limit_bytes(memory_limit)
+    except ValueError:
+        return None
+    if size is None:  # a percentage of RAM
         return None
     cpus = os.cpu_count() or 1
     want = max(1, int(size // _THREAD_BYTES))
     return want if want < cpus else None
 
+
 @dataclass
 class LoadResult:
-    """Outcome of one ``RowLoader.submit``: events inserted, malformed lines skipped, or the error."""
+    """Outcome of one ``RowLoader.submit``: events inserted, malformed lines skipped (and how many
+    of them for an unpaired surrogate escape), or the error."""
     key: tuple
     token: object = None
     rows: int = 0
     skipped: int = 0
     error: str | None = None
+    surrogates: int = 0
 
 
 @dataclass
@@ -434,30 +494,46 @@ class RowLoader:
 
     ``submit(key, rows_file)`` replaces the key's rows (``rows_file`` None: only removes them);
     ``release(key)`` marks a step finished with nothing to load. Results come back through
-    ``get``/``poll`` as ``LoadResult``s (one per submit, never for a release). ``close()`` stops the
-    thread after everything handed over so far (loads still waiting for an earlier step are then
-    applied in key order); ``close(abandon=True)`` interrupts the running load (rolled back) and
-    drops the rest."""
+    ``get``/``poll`` as ``LoadResult``s (one per submit, never for a release; a submit replaced by
+    a newer one of the same key while still waiting gets an error result "superseded").
+    ``close()`` stops the thread after everything handed over so far (loads still waiting for an
+    earlier step are then applied in key order); ``close(abandon=True)`` cancels the running load
+    (rolled back) and drops the rest.
+
+    ``db_path``: the case database; the thread then owns a connection of its own, so ``con`` may
+    be closed while it still runs. ``setup_errors`` lists settings DuckDB refused (they are skipped:
+    a bad limit never stops the run)."""
 
     def __init__(self, con: duckdb.DuckDBPyConnection, keys, settings=None, tmp_dir=None,
-                 memory_limit: str | None = None):
+                 memory_limit: str | None = None, db_path=None):
         self._settings = settings
         self._tmp = Path(tmp_dir) if tmp_dir else None
+        self.setup_errors: list[str] = []
         memory_limit = memory_limit or getattr(settings, "loader_memory_limit", None)
-        self._con = con.cursor()
+        self._con = None
+        if db_path is not None:
+            try:
+                self._con = duckdb.connect(str(db_path))
+            except Exception as e:  # noqa: BLE001 - fall back to a cursor of the caller's connection
+                self.setup_errors.append(f"own connection: {type(e).__name__}: {e}")
+        if self._con is None:
+            self._con = con.cursor()
         try:
             self._con.execute("SET TimeZone = 'UTC'")
-            if memory_limit:
-                self._con.execute("SET memory_limit = ?", [str(memory_limit)])
-                threads = _threads_for(memory_limit)
-                if threads is not None:
-                    self._con.execute("SET threads = ?", [threads])
-            if self._tmp is not None:
-                self._tmp.mkdir(parents=True, exist_ok=True)
-                self._con.execute("SET temp_directory = ?", [str(self._tmp)])
         except BaseException:
             self._con.close()
             raise
+        if memory_limit:
+            self._setting("memory_limit", str(memory_limit))
+            threads = _threads_for(memory_limit)
+            if threads is not None:
+                self._setting("threads", threads)
+        if self._tmp is not None:
+            try:
+                self._tmp.mkdir(parents=True, exist_ok=True)
+                self._setting("temp_directory", str(self._tmp))
+            except OSError as e:
+                self.setup_errors.append(f"temp_directory: {type(e).__name__}: {e}")
         self._order = sorted(set(keys))
         self._index = {k: i for i, k in enumerate(self._order)}
         self._pos = 0
@@ -468,6 +544,12 @@ class RowLoader:
         self._abandon = threading.Event()
         self._thread = threading.Thread(target=self._run, name="dfir-loader", daemon=True)
         self._thread.start()
+
+    def _setting(self, name: str, value) -> None:
+        try:
+            self._con.execute(f"SET {name} = ?", [value])
+        except Exception as e:  # noqa: BLE001 - keep DuckDB's default, never stop the run
+            self.setup_errors.append(f"{name} = {value!r} refused: {type(e).__name__}: {e}")
 
     # -- caller side --
     def submit(self, key: tuple, rows_file: Path | None, token=None) -> None:
@@ -495,14 +577,25 @@ class RowLoader:
         return self._thread.is_alive()
 
     def close(self, abandon: bool = False, timeout: float | None = 60) -> None:
+        """Stop the thread. Normal close waits for it. ``abandon``: cancel and keep re-sending
+        DuckDB ``interrupt()`` (one sent between two queries is lost) until the thread has ended
+        or ``timeout`` s passed; after that the daemon thread is left to end on its own (it owns
+        its connection when ``db_path`` was given, so the caller may close theirs)."""
         if abandon:
             self._abandon.set()
+        self._jobs.put(None)
+        if not abandon:
+            self._thread.join()
+            return
+        end = None if timeout is None else time.monotonic() + timeout
+        while self._thread.is_alive():
             try:
                 self._con.interrupt()
             except Exception:  # noqa: BLE001
                 pass
-        self._jobs.put(None)
-        self._thread.join(timeout if abandon else None)
+            self._thread.join(0.05)
+            if end is not None and time.monotonic() >= end:
+                break
 
     # -- loader thread --
     def _run(self) -> None:
@@ -517,8 +610,11 @@ class RowLoader:
                     i = self._index.get(key)
                     if i is None or i < self._pos:  # unplanned, or its slot has already passed
                         self._apply(job)
-                    else:
-                        self._waiting.setdefault(key, []).append(job)
+                    else:  # a newer submit of the step replaces its load still waiting
+                        for old in self._waiting.pop(key, []):
+                            self._results.put(LoadResult(old.key, old.token,
+                                                         error="superseded by a newer load of the step"))
+                        self._waiting[key] = [job]
                 self._advance()
             if not self._abandon.is_set():  # drain: whatever still waits, in key order
                 for key in sorted(self._waiting):
@@ -541,11 +637,14 @@ class RowLoader:
             self._pos += 1
 
     def _apply(self, job: _Job) -> None:
+        if self._abandon.is_set():
+            return
         stats: dict = {}
         try:
             n = replace_rows(self._con, job.rows_file, job.key[0], job.key[1], stats,
-                             settings=self._settings, tmp_dir=self._tmp)
-            res = LoadResult(job.key, job.token, n, int(stats.get("skipped", 0)))
+                             settings=self._settings, tmp_dir=self._tmp, cancel=self._abandon.is_set)
+            res = LoadResult(job.key, job.token, n, int(stats.get("skipped", 0)),
+                             surrogates=int(stats.get("surrogates", 0)))
         except BaseException as e:  # noqa: BLE001 - a failed load fails its step, never the thread
             res = LoadResult(job.key, job.token, error=f"{type(e).__name__}: {e}")
         if not self._abandon.is_set():

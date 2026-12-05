@@ -110,6 +110,7 @@ _bad_path = bad_path  # shared rules live in dfir.pathsafe
 @register
 class ExtractTriage:
     name = "extract_triage"
+    emits_rows = False  # never writes rows.jsonl: takes no slot in the loader's order
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         holder: list = []

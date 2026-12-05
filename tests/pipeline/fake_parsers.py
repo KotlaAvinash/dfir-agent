@@ -99,6 +99,27 @@ class SlowRowsParser:
 
 
 @register
+class WaitNoRowsParser:
+    """A long step that never writes rows (like ``hash``): it waits up to 20 s until step ``b`` of
+    its item is recorded as done in the step state, and reports whether that happened."""
+    name = "wait_norows_parser"
+    emits_rows = False
+
+    def run(self, item, ctx):
+        state = ctx.case_dir / "_system" / "state" / "steps.json"
+        end = time.monotonic() + 20
+        seen = False
+        while time.monotonic() < end and not seen:
+            try:
+                seen = json.loads(state.read_text(encoding="utf-8"))[item.evidence_id]["b"]["status"] == "done"
+            except (OSError, ValueError, KeyError):
+                pass
+            if not seen:
+                time.sleep(0.1)
+        return StepOutput("done", None, {"b_done_while_running": seen}, [])
+
+
+@register
 class MarkerParser:
     """Writes ``marker`` in its work dir when it runs (proves the step started)."""
     name = "marker_parser"

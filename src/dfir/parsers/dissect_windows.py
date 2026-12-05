@@ -228,6 +228,7 @@ class DissectEvtxExtract:
     slow or crashing artifact plugin cannot cost Hayabusa its input)."""
 
     name = "dissect_evtx_extract"
+    emits_rows = False  # never writes rows.jsonl: takes no slot in the loader's order
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         holder: list = []

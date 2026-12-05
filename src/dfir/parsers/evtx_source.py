@@ -23,6 +23,7 @@ def _under(p: str, root: str) -> bool:
 @register
 class EvtxSource:
     name = "evtx_source"
+    emits_rows = False  # never writes rows.jsonl: takes no slot in the loader's order
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         target = Path(item.path)

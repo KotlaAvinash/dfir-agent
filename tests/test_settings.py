@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from dfir.settings import load_settings
 
 
@@ -58,6 +60,18 @@ def test_loader_memory_limit_default_and_repo_config():
     assert Settings(workers=1, tools={}).loader_memory_limit == "8GB"
     st = load_settings(Path(__file__).resolve().parents[1] / "config" / "settings.yaml")
     assert st.loader_memory_limit == "8GB"
+
+
+@pytest.mark.parametrize("field", ["loader_memory_limit", "agent_db_memory_limit"])
+def test_memory_limits_validated(field):
+    from dfir.settings import Settings, memory_limit_bytes
+    for ok in ("8GB", "8 GB", "512mb", "4GiB", "1.5GB", "2G", "75%"):
+        Settings(workers=1, tools={}, **{field: ok})
+    for bad in ("abc", "8", "8 GBs", "0GB", "1KB", "", "8 gigabytes", 8, "150%"):
+        with pytest.raises(ValueError, match=field):
+            Settings(workers=1, tools={}, **{field: bad})
+    assert memory_limit_bytes("8GB") == 8 * 10**9 and memory_limit_bytes("4GiB") == 4 * 2**30
+    assert memory_limit_bytes("50%") is None
 
 
 def test_repo_dissect_plugins_are_real_functions():

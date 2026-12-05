@@ -53,6 +53,43 @@ def check_plugin_groups(groups, name: str = "dissect_plugin_groups") -> dict[str
     return out
 
 
+_MEMORY_UNITS = {"b": 1, "k": 10**3, "kb": 10**3, "m": 10**6, "mb": 10**6, "g": 10**9, "gb": 10**9,
+                 "t": 10**12, "tb": 10**12, "kib": 2**10, "mib": 2**20, "gib": 2**30, "tib": 2**40}
+_MIN_MEMORY = 64 * 10**6
+
+
+def memory_limit_bytes(value) -> int | None:
+    """Bytes of a DuckDB memory limit such as "8GB", "512 MiB" (None for a percentage of RAM).
+    Raises ValueError for anything DuckDB would not take as a size."""
+    s = str(value).strip().lower() if isinstance(value, str) else ""
+    if s.endswith("%"):
+        try:
+            pct = float(s[:-1])
+        except ValueError:
+            raise ValueError(f"not a memory size: {value!r}") from None
+        if not 0 < pct <= 100:
+            raise ValueError(f"not a memory size: {value!r}")
+        return None
+    num = s.rstrip("abcdefghijklmnopqrstuvwxyz").strip()
+    unit = s[len(s.rstrip("abcdefghijklmnopqrstuvwxyz")):]
+    try:
+        size = float(num) * _MEMORY_UNITS[unit]
+    except (ValueError, KeyError):
+        raise ValueError(f"not a memory size: {value!r} (expected e.g. 8GB, 512MB, 4GiB)") from None
+    return int(size)
+
+
+def check_memory_limit(value, name: str) -> str:
+    """Validate a memory-limit setting (a size of at least 64MB, or a percentage); return it."""
+    try:
+        size = memory_limit_bytes(value)
+    except ValueError as e:
+        raise ValueError(f"settings: {name}: {e}") from None
+    if size is not None and size < _MIN_MEMORY:
+        raise ValueError(f"settings: {name} must be at least 64MB, got {value!r}")
+    return str(value)
+
+
 DEFAULT_ARTIFACT_CATEGORIES = {
     "evtx": "eventlogs", "hayabusa": "eventlogs",
     "prefetch": "execution", "amcache": "execution", "shimcache": "execution", "bam": "execution",
@@ -111,6 +148,8 @@ class Settings:
 
     def __post_init__(self) -> None:
         self.dissect_plugin_groups = check_plugin_groups(self.dissect_plugin_groups)
+        self.agent_db_memory_limit = check_memory_limit(self.agent_db_memory_limit, "agent_db_memory_limit")
+        self.loader_memory_limit = check_memory_limit(self.loader_memory_limit, "loader_memory_limit")
 
     def llm_model_defaults(self) -> dict:
         """Per-model config defaults handed to the model factories (entries in models.yaml win)."""

@@ -98,7 +98,7 @@ def test_stored_values_match_the_row_by_row_loader(tmp_path):
     new = open_store(tmp_path / "new.duckdb")
     s_new: dict = {}
     n_new = ld.load_rows(new, f, "E1", "step", s_new)
-    assert (n_new, s_new) == (n_old, s_old)
+    assert (n_new, s_new["skipped"]) == (n_old, s_old["skipped"]) and s_new["surrogates"] == 0
     ev_old, det_old = _dump(old)
     ev_new, det_new = _dump(new)
     assert len(ev_new) == len(ev_old) == n_old
@@ -273,6 +273,89 @@ def test_loader_connection_limits_and_temp_dir(tmp_path):
             == str(tmp).replace("\\", "/")
     finally:
         rl.close()
+
+
+def test_unpaired_surrogate_lines_are_skipped_and_counted(tmp_path):
+    f = tmp_path / "rows.jsonl"
+    _write_lines(f, [{"kind": "event", "message": "ok \U0001f600"},
+                     json.dumps({"kind": "event", "message": "bad \udc80 byte"}),
+                     json.dumps({"kind": "event", "message": "lone high \ud83d!"}),
+                     "{broken"])
+    con = open_store(tmp_path / "c.duckdb")
+    stats: dict = {}
+    assert ld.load_rows(con, f, "E1", "s", stats) == 1
+    assert stats == {"skipped": 3, "surrogates": 2}
+
+
+def test_cancel_rolls_the_load_back(tmp_path):
+    files = _step_files(tmp_path)
+    con = open_store(tmp_path / "c.duckdb")
+    ld.load_rows(con, files[("E001", "b_step")], "E001", "a_step")  # old rows of the key
+    for after in (0, 1, 3, 6):  # cancelled before BEGIN, after the delete, mid-insert, ...
+        calls = []
+
+        def cancel():
+            calls.append(1)
+            return len(calls) > after
+        with pytest.raises(ld.LoadCancelled):
+            ld.replace_rows(con, files[("E001", "a_step")], "E001", "a_step", cancel=cancel)
+        assert con.execute("SELECT count(*) FROM events").fetchone()[0] == 4  # old rows untouched
+    assert ld.replace_rows(con, files[("E001", "a_step")], "E001", "a_step", cancel=lambda: False) == 6
+
+
+def test_newer_submit_replaces_a_waiting_load(tmp_path):
+    files = _step_files(tmp_path)
+    con = open_store(tmp_path / "c.duckdb")
+    keys = [("E001", "a_step"), ("E001", "b_step")]
+    rl = ld.RowLoader(con, keys, tmp_dir=tmp_path / "tmp")
+    try:
+        rl.submit(("E001", "b_step"), files[("E001", "b_step")], token="old")  # waits for a_step
+        rl.submit(("E001", "b_step"), None, token="new")  # the rerun: delete only
+        rl.release(("E001", "a_step"))
+        got = {r.token: r for r in _drain(rl, 2)}
+        assert got["old"].error.startswith("superseded") and got["new"].error is None
+    finally:
+        rl.close()
+    assert con.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+
+
+def test_loader_owns_its_connection_and_tolerates_bad_settings(tmp_path):
+    files = _step_files(tmp_path)
+    db = tmp_path / "c.duckdb"
+    con = open_store(db)
+    key = ("E001", "a_step")
+    rl = ld.RowLoader(con, [key], tmp_dir=tmp_path / "tmp", memory_limit="lots", db_path=db)
+    assert any("memory_limit" in e for e in rl.setup_errors)
+    con.close()  # the caller's connection may go while the loader still works
+    try:
+        rl.submit(key, files[key])
+        assert _drain(rl, 1)[0].rows == 6
+    finally:
+        rl.close()
+    con = open_store(db)
+    assert con.execute("SELECT count(*) FROM events").fetchone()[0] == 6
+
+
+def test_abandon_cancels_a_running_load(tmp_path, monkeypatch):
+    """close(abandon=True) while a load runs: it raises at its next statement and rolls back."""
+    files = _step_files(tmp_path)
+    con = open_store(tmp_path / "c.duckdb")
+    key = ("E001", "a_step")
+    started = threading.Event()
+    real_insert = ld._insert
+
+    def slow_insert(c, *a, **k):
+        started.set()
+        time.sleep(0.5)  # abandon lands here, between statements
+        return real_insert(c, *a, **k)
+    monkeypatch.setattr(ld, "_insert", slow_insert)
+    rl = ld.RowLoader(con, [key], tmp_dir=tmp_path / "tmp")
+    rl.submit(key, files[key])
+    assert started.wait(10)
+    rl.close(abandon=True)
+    assert not rl.alive
+    assert con.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+    assert rl.poll() == []
 
 
 def test_abandoned_loader_stops_without_applying_waiting_loads(tmp_path):

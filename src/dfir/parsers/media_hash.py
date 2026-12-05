@@ -49,6 +49,7 @@ def _ewf_stream(stream):
 @register
 class MediaHash:
     name = "media_hash"
+    emits_rows = False  # never writes rows.jsonl: takes no slot in the loader's order
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         paths = sorted([Path(item.path), *map(Path, item.segments)], key=_seg_key)

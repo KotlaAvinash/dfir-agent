@@ -14,6 +14,7 @@ from dfir.pipeline.base import StepContext, StepOutput, register
 @register
 class ListingCheck:
     name = "listing_check"
+    emits_rows = False  # never writes rows.jsonl: takes no slot in the loader's order
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         res = compare_listing(Case(ctx.case_dir), item)

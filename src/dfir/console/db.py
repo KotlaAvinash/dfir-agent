@@ -115,7 +115,8 @@ def parse_finding_id(fid: str) -> int | None:
         fid = fid[1:]
     if not (fid.isascii() and fid.isdigit()):
         return None
-    return int(fid)
+    n = int(fid)
+    return n if n <= 2**63 - 1 else None
 
 
 def finding_detail(case_dir, records: list[dict], fid: str) -> dict | None:
@@ -162,6 +163,8 @@ def _escape_like(q: str) -> str:
 
 def timeline(case_dir, *, from_=None, to=None, host=None, user=None, artifact=None, q=None,
              page: int = 1, page_size: int = 100) -> dict:
+    page = max(1, page)
+    page_size = max(1, page_size)
     lo = _parse_bound(from_, "from") if from_ else None
     hi = _parse_bound(to, "to") if to else None
     where: list[str] = []

@@ -69,8 +69,9 @@ def test_finding_detail_missing_event(case_root):
                      "event_type": None, "message": "", "raw_ref": "missing:999", "source_file": None,
                      "exists": False}
     assert db.finding_detail(case, recs, "2") == d
-    for bad in ("FF2", "F", "x", "F99"):
+    for bad in ("FF2", "F", "x", "F99", "F" + "9" * 30, "9" * 41):
         assert db.finding_detail(case, recs, bad) is None
+    assert db.parse_finding_id("F" + "9" * 30) is None
 
 
 def test_timeline_filters(case_root):
@@ -91,6 +92,7 @@ def test_timeline_filters(case_root):
     assert len(p["rows"]) == 2 and p["total"] == 3 and p["page"] == 1 and p["page_size"] == 2
     p2 = db.timeline(case, page=2, page_size=2)
     assert [r["event_id"] for r in p2["rows"]] == [3]
+    assert db.timeline(case, page=-5, page_size=0)["page"] == 1  # clamped, no negative OFFSET
     allrows = db.timeline(case)["rows"]
     assert [r["event_id"] for r in allrows] == [1, 2, 3]
     cited = {r["event_id"]: r["cited_by"] for r in allrows}

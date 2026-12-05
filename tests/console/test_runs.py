@@ -1,0 +1,173 @@
+"""RunManager + launcher tests, driven by a fake target module (never the real `dfir run`)."""
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from dfir.console import runs
+from dfir.console.runs import RunManager, StartError, control_dir
+
+SRC = str(Path(__file__).resolve().parents[2] / "src")
+
+FAKE = '''
+import os, sys, time
+
+def app(argv):
+    out = os.environ["FAKE_OUT"]
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write("\\n".join(argv))
+    mode = os.environ.get("FAKE_MODE")
+    if mode == "fail":
+        print("error: evidence path not found", file=sys.stderr)
+        sys.exit(2)
+    if mode == "busy":
+        print("error: case is being processed by PID 1", file=sys.stderr)
+        sys.exit(2)
+    if argv and argv[0] == "run":
+        try:
+            while True:
+                time.sleep(0.05)
+        except KeyboardInterrupt:
+            with open(out + ".stop", "w", encoding="utf-8") as fh:
+                fh.write("stopped")
+            return 130
+    return 0
+'''
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    mods = tmp_path / "mods"
+    mods.mkdir()
+    (mods / "fakerun.py").write_text(FAKE, encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(mods) + os.pathsep + SRC)
+    monkeypatch.setenv("FAKE_OUT", str(tmp_path / "argv.txt"))
+    monkeypatch.delenv("FAKE_MODE", raising=False)
+    managers = []
+
+    def make(**kw):
+        kw.setdefault("runtime_dir", tmp_path / "rt")
+        kw.setdefault("target", "fakerun:app")
+        kw.setdefault("holder", lambda d: None)
+        (tmp_path / "rt").mkdir(exist_ok=True)
+        m = RunManager(**kw)
+        managers.append(m)
+        return m
+
+    yield tmp_path, make
+    for m in managers:
+        for p in list(m._procs.values()):
+            if p.poll() is None:
+                p.kill()
+            try:
+                p.wait(timeout=10)
+            except Exception:
+                pass
+
+
+def _wait(pred, timeout=10.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _case(tmp_path, name="c1"):
+    d = tmp_path / name
+    d.mkdir(exist_ok=True)
+    return d
+
+
+def test_start_spawns_and_stop_interrupts(env):
+    tmp_path, make = env
+    m = make(wait_s=1.0)
+    case = _case(tmp_path)
+    ev = tmp_path / "ev.bin"
+    ev.write_bytes(b"x")
+    assert m.start(case, "CASE-1", [ev], "look at it") is None
+    rec = m.live(case)
+    assert rec is not None
+    assert _wait(lambda: (tmp_path / "argv.txt").exists())
+    argv = (tmp_path / "argv.txt").read_text(encoding="utf-8").splitlines()
+    assert argv[0] == "run"
+    assert str(ev) in argv
+    assert "--case-dir" in argv and "--case" in argv and "--brief" in argv
+    assert "CASE-1" in argv
+    assert _wait(lambda: len(m._armed_pids(case)) == 1)
+    d = control_dir(m.runtime_dir, case, next(iter(m._armed_pids(case))))
+    m.stop(case)
+    assert _wait(lambda: (tmp_path / "argv.txt.stop").exists(), 10)
+    proc = m._procs[str(case.resolve())]
+    assert proc.wait(timeout=10) == 130
+    assert m.live(case) is None
+    assert _wait(lambda: not d.exists())
+
+
+def test_second_start_is_409(env):
+    tmp_path, make = env
+    m = make(wait_s=0.5)
+    case = _case(tmp_path)
+    assert m.start(case, "C", [], "") is None
+    with pytest.raises(StartError) as ei:
+        m.start(case, "C", [], "")
+    assert ei.value.status == 409
+
+
+def test_max_runs(env):
+    tmp_path, make = env
+    m = make(wait_s=0.5, max_runs=1)
+    assert m.start(_case(tmp_path, "a"), "A", [], "") is None
+    assert m.running_count() == 1
+    with pytest.raises(StartError) as ei:
+        m.start(_case(tmp_path, "b"), "B", [], "")
+    assert ei.value.status == 409
+
+
+def test_quick_failure_maps_status(env, monkeypatch):
+    tmp_path, make = env
+    m = make(wait_s=8.0)
+    monkeypatch.setenv("FAKE_MODE", "fail")
+    with pytest.raises(StartError) as ei:
+        m.start(_case(tmp_path, "a"), "A", [], "")
+    assert ei.value.status == 400
+    assert "evidence path not found" in ei.value.detail
+    monkeypatch.setenv("FAKE_MODE", "busy")
+    with pytest.raises(StartError) as ei:
+        m.start(_case(tmp_path, "b"), "B", [], "")
+    assert ei.value.status == 409
+
+
+def test_stop_without_run_409(env):
+    tmp_path, make = env
+    m = make()
+    with pytest.raises(StartError) as ei:
+        m.stop(_case(tmp_path))
+    assert ei.value.status == 409
+
+
+def test_stop_foreign_run_409(env):
+    tmp_path, make = env
+    m = make(holder=lambda d: {"pid": os.getpid(), "run_id": "x"})
+    with pytest.raises(StartError) as ei:
+        m.stop(_case(tmp_path))
+    assert ei.value.status == 409
+    assert "not started from the console" in ei.value.detail
+
+
+def test_holder_busy_409(env):
+    tmp_path, make = env
+    m = make(holder=lambda d: {"pid": 1, "run_id": "r"})
+    with pytest.raises(StartError) as ei:
+        m.start(_case(tmp_path), "C", [], "")
+    assert ei.value.status == 409
+    assert m._procs == {}
+
+
+def test_lock_holder_without_caselock(tmp_path, monkeypatch):
+    monkeypatch.setattr(runs, "CaseLock", None)
+    assert runs.lock_holder(tmp_path) is None
+    assert runs.lock_supported() is False

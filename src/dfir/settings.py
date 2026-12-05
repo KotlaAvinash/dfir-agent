@@ -54,6 +54,10 @@ class Settings:
     agent_max_steps: int = 60
     step_timeout_s: int = 7200
     llm_max_retries: int = 5
+    # context editing (clear_tool_uses): clear rarely and in bulk so the prompt cache survives
+    llm_context_trigger_tokens: int = 600000
+    llm_context_keep_tool_uses: int = 10
+    llm_context_clear_at_least_tokens: int = 100000
     agent_db_memory_limit: str = "4GB"
     agent_db_threads: int = 4
     cases_root: Path | None = None
@@ -65,6 +69,12 @@ class Settings:
         default_factory=lambda: dict(DEFAULT_ARTIFACT_CATEGORIES))
     category_families: dict[str, str] = field(
         default_factory=lambda: dict(DEFAULT_CATEGORY_FAMILIES))
+
+    def llm_model_defaults(self) -> dict:
+        """Per-model config defaults handed to the model factories (entries in models.yaml win)."""
+        return {"context_trigger_tokens": self.llm_context_trigger_tokens,
+                "context_keep_tool_uses": self.llm_context_keep_tool_uses,
+                "context_clear_at_least_tokens": self.llm_context_clear_at_least_tokens}
 
 
 def load_settings(path: Path) -> Settings:

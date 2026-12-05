@@ -231,7 +231,11 @@ def test_request_has_cache_control_and_context_editing_and_betas():
     AnthropicModel("m", client=stub).start("s", [SQL_SPEC]).step(user_text="go")
     req = stub.requests[0]
     assert req["cache_control"] == {"type": "ephemeral"}
-    assert req["context_management"] == {"edits": [{"type": "clear_tool_uses_20250919"}]}
+    assert req["context_management"] == {"edits": [{
+        "type": "clear_tool_uses_20250919",
+        "trigger": {"type": "input_tokens", "value": 600000},
+        "keep": {"type": "tool_uses", "value": 10},
+        "clear_at_least": {"type": "input_tokens", "value": 100000}}]}
     assert req["betas"] == ["server-side-fallback-2026-07-01", "context-management-2025-06-27"]
     assert req["fallbacks"] == "default"
 
@@ -336,3 +340,33 @@ def test_seed_keeps_thinking_for_same_model_only():
     c2.seed(ex)
     c2.step(tool_results=[ToolResult("tu_1", "r")])
     assert all(b["type"] != "thinking" for b in other.requests[0]["messages"][1]["content"])
+
+
+def test_context_editing_values_are_configurable():
+    stub = StubAnthropic([canned(text="x")])
+    AnthropicModel("m", client=stub, context_trigger_tokens=300000, context_keep_tool_uses=4,
+                   context_clear_at_least_tokens=50000).start("s", []).step(user_text="go")
+    edit = stub.requests[0]["context_management"]["edits"][0]
+    assert edit["trigger"]["value"] == 300000 and edit["keep"]["value"] == 4
+    assert edit["clear_at_least"]["value"] == 50000
+
+
+def test_settings_reach_anthropic_model_through_router(tmp_path):
+    from dfir.llm.router import DEFAULT_FACTORIES, Router
+    from dfir.settings import Settings
+    y = tmp_path / "models.yaml"
+    y.write_text("roles: {lead: [{provider: anthropic, model: m}]}", encoding="utf-8")
+    st = Settings(workers=1, tools={}, llm_context_trigger_tokens=111000, llm_context_keep_tool_uses=3,
+                  llm_context_clear_at_least_tokens=22000)
+    stub = StubAnthropic([canned(text="x")])
+    real = DEFAULT_FACTORIES["anthropic"]
+    facts = {"anthropic": lambda cfg: _with_client(real(cfg), stub)}
+    r = Router(y, factories=facts, max_retries=st.llm_max_retries, model_defaults=st.llm_model_defaults())
+    r.for_role("lead").start("s", []).step(user_text="go")
+    edit = stub.requests[0]["context_management"]["edits"][0]
+    assert (edit["trigger"]["value"], edit["keep"]["value"], edit["clear_at_least"]["value"]) == (111000, 3, 22000)
+
+
+def _with_client(model, client):
+    model._client = client
+    return model

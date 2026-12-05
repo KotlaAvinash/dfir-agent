@@ -41,9 +41,12 @@ def _resolve(entry: dict) -> dict:
     return cfg
 
 
+_CONTEXT_KEYS = ("context_trigger_tokens", "context_keep_tool_uses", "context_clear_at_least_tokens")
+
 DEFAULT_FACTORIES = {
     "anthropic": lambda cfg: AnthropicModel(cfg["model"], effort=cfg.get("effort", "high"),
-                                            max_retries=cfg.get("max_retries", 5)),
+                                            max_retries=cfg.get("max_retries", 5),
+                                            **{k: cfg[k] for k in _CONTEXT_KEYS if k in cfg}),
     "openai_compat": lambda cfg: OpenAICompatModel(
         cfg["model"], base_url=cfg["base_url"], api_key=cfg["api_key"],
         tool_mode=cfg.get("tool_mode", "native"), max_retries=cfg.get("max_retries", 5)),
@@ -56,9 +59,11 @@ class FallbackConversation:
     history; later failures propagate."""
 
     def __init__(self, role: str, entries: list[dict], factories: dict,
-                 system: str, tools: list[ToolSpec], max_retries: int = 5):
+                 system: str, tools: list[ToolSpec], max_retries: int = 5,
+                 model_defaults: dict | None = None):
         self.role, self._entries, self._factories = role, entries, factories
         self._system, self._tools, self._max_retries = system, tools, max_retries
+        self._defaults = dict(model_defaults or {})
         self._bound = None
         self._index = -1
         self._switched = False
@@ -74,6 +79,8 @@ class FallbackConversation:
         provider = entry.get("provider", "?")
         cfg = _resolve(entry)
         cfg.setdefault("max_retries", self._max_retries)
+        for k, v in self._defaults.items():
+            cfg.setdefault(k, v)
         factory = self._factories.get(provider)
         if factory is None:
             raise ModelError(f"unknown provider {provider!r}")
@@ -144,24 +151,28 @@ class FallbackConversation:
 
 
 class FallbackModel:
-    def __init__(self, role: str, entries: list[dict], factories: dict, max_retries: int = 5):
+    def __init__(self, role: str, entries: list[dict], factories: dict, max_retries: int = 5,
+                 model_defaults: dict | None = None):
         self.role, self._entries, self._factories = role, entries, factories
         self.max_retries = max_retries
+        self.model_defaults = model_defaults
         self.name = f"fallback:{role}"
 
     def start(self, system: str, tools: list[ToolSpec]) -> FallbackConversation:
         return FallbackConversation(self.role, self._entries, self._factories, system, tools,
-                                    self.max_retries)
+                                    self.max_retries, self.model_defaults)
 
 
 class Router:
-    def __init__(self, models_yaml: Path, factories: dict | None = None, max_retries: int = 5):
+    def __init__(self, models_yaml: Path, factories: dict | None = None, max_retries: int = 5,
+                 model_defaults: dict | None = None):
         data = yaml.safe_load(Path(models_yaml).read_text(encoding="utf-8")) or {}
         self.roles: dict[str, list[dict]] = data.get("roles", {})
         self.factories = dict(DEFAULT_FACTORIES) if factories is None else factories
         self.max_retries = max_retries
+        self.model_defaults = model_defaults
 
     def for_role(self, role: str) -> FallbackModel:
         if role not in self.roles:
             raise ModelError(f"no models configured for role {role!r}")
-        return FallbackModel(role, self.roles[role], self.factories, self.max_retries)
+        return FallbackModel(role, self.roles[role], self.factories, self.max_retries, self.model_defaults)

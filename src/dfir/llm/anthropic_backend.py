@@ -9,7 +9,19 @@ from .types import Exchange, ModelError, ToolCall, ToolResult, ToolSpec, Turn
 
 BETAS = ["server-side-fallback-2026-07-01", "context-management-2025-06-27"]
 CACHE_CONTROL = {"type": "ephemeral"}
-CONTEXT_MANAGEMENT = {"edits": [{"type": "clear_tool_uses_20250919"}]}
+
+
+def context_management(trigger_tokens: int, keep_tool_uses: int, clear_at_least_tokens: int) -> dict:
+    """clear_tool_uses_20250919 edit (shapes per anthropic.types.beta.BetaClearToolUses20250919EditParam).
+    A high trigger plus clear_at_least means clears are rare and large, so the cached prefix is
+    invalidated seldom and each invalidation frees a lot."""
+    return {"edits": [{
+        "type": "clear_tool_uses_20250919",
+        "trigger": {"type": "input_tokens", "value": int(trigger_tokens)},
+        "keep": {"type": "tool_uses", "value": int(keep_tool_uses)},
+        "clear_at_least": {"type": "input_tokens", "value": int(clear_at_least_tokens)}}]}
+
+
 NOT_EXECUTED = "Tool call not executed: the response was cut off or refused."
 _STOP = {"end_turn": "end", "tool_use": "tool_use", "max_tokens": "max_tokens", "refusal": "refusal",
          "model_context_window_exceeded": "max_tokens"}
@@ -34,7 +46,7 @@ class AnthropicConversation:
                 tools=self._tools, messages=self.history,
                 thinking={"type": "adaptive"}, output_config={"effort": m.effort},
                 betas=BETAS, fallbacks="default", cache_control=CACHE_CONTROL,
-                context_management=CONTEXT_MANAGEMENT)
+                context_management=m.context_management)
         except anthropic.APIStatusError as e:
             raise ModelError(f"anthropic APIStatusError {e.status_code}: {e}") from e
         except anthropic.APIConnectionError as e:
@@ -129,8 +141,11 @@ class AnthropicConversation:
 
 class AnthropicModel:
     def __init__(self, model: str, effort: str = "high", max_tokens: int = 16000, client=None,
-                 max_retries: int = 5):
+                 max_retries: int = 5, context_trigger_tokens: int = 600000,
+                 context_keep_tool_uses: int = 10, context_clear_at_least_tokens: int = 100000):
         self.model, self.effort, self.max_tokens = model, effort, max_tokens
+        self.context_management = context_management(
+            context_trigger_tokens, context_keep_tool_uses, context_clear_at_least_tokens)
         self.max_retries = max_retries
         self.name = f"anthropic:{model}"
         self._client = client

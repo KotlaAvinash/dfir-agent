@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import os
 import shutil
 import sys
@@ -14,6 +15,9 @@ import threading
 import time
 import _thread
 from pathlib import Path
+
+import typer
+import typer.main
 
 from dfir.console.runs import control_dir
 
@@ -53,19 +57,26 @@ def main(argv: list[str] | None = None) -> int:
 
     d = control_dir(Path(args.runtime_dir), Path(args.case_dir), os.getpid())
     d.mkdir(parents=True, exist_ok=True)
-    (d / "armed").write_text(str(os.getpid()), encoding="utf-8")
+    (d / "armed").write_text(
+        json.dumps({"pid": os.getpid(), "ppid": os.getppid()}), encoding="utf-8")
     done = threading.Event()
     threading.Thread(target=_watch, args=(d, done), daemon=True).start()
     code = 0
     try:
         target = _resolve(args.target)
         try:
-            if hasattr(target, "main"):
+            if isinstance(target, typer.Typer):
+                cmd = typer.main.get_command(target)
+                cmd(args=rest, prog_name="dfir", standalone_mode=True)
+            elif hasattr(target, "main"):
                 target(args=rest, prog_name="dfir", standalone_mode=True)
             else:
                 code = target(rest)
         except SystemExit as exc:
             code = exc.code
+            if isinstance(code, str):
+                print(code, file=sys.stderr)
+                code = 1
     except KeyboardInterrupt:
         code = 130
     finally:

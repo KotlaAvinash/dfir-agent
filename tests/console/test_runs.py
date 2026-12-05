@@ -97,14 +97,53 @@ def test_start_spawns_and_stop_interrupts(env):
     assert str(ev) in argv
     assert "--case-dir" in argv and "--case" in argv and "--brief" in argv
     assert "CASE-1" in argv
-    assert _wait(lambda: len(m._armed_pids(case)) == 1)
-    d = control_dir(m.runtime_dir, case, next(iter(m._armed_pids(case))))
+    proc = m._procs[m._reg_key(case)]
+    assert _wait(lambda: len(m._launcher_pids(case, proc.pid)) == 1)
+    d = control_dir(m.runtime_dir, case, next(iter(m._launcher_pids(case, proc.pid))))
+    # evidence follows a `--` so it can never be parsed as an option
+    assert argv.index("--") < argv.index(str(ev))
     m.stop(case)
     assert _wait(lambda: (tmp_path / "argv.txt.stop").exists(), 10)
-    proc = m._procs[str(case.resolve())]
     assert proc.wait(timeout=10) == 130
     assert m.live(case) is None
     assert _wait(lambda: not d.exists())
+
+
+def test_dash_evidence_is_positional(env):
+    tmp_path, make = env
+    m = make(wait_s=0.5)
+    case = _case(tmp_path)
+    assert m.start(case, "C", [Path("--config=evil"), Path("-x")], "b") is None
+    assert _wait(lambda: (tmp_path / "argv.txt").exists())
+    argv = (tmp_path / "argv.txt").read_text(encoding="utf-8").splitlines()
+    i = argv.index("--")
+    assert argv[i + 1:] == ["--config=evil", "-x"]
+    assert "--config=evil" not in argv[:i]
+
+
+def test_stop_ignores_stale_armed_dir(env):
+    tmp_path, make = env
+    m = make(wait_s=0.5)
+    case = _case(tmp_path)
+    assert m.start(case, "C", [], "") is None
+    stale = control_dir(m.runtime_dir, case, 99999)
+    stale.mkdir()
+    (stale / "armed").write_text(json.dumps({"pid": 99999, "ppid": 99998}), encoding="utf-8")
+    proc = m._procs[m._reg_key(case)]
+    assert _wait(lambda: len(m._launcher_pids(case, proc.pid)) == 1)
+    m.stop(case)
+    assert _wait(lambda: (tmp_path / "argv.txt.stop").exists(), 10)
+    assert proc.wait(timeout=10) == 130
+    assert not stale.exists()
+
+
+def test_nul_in_path_is_400(env):
+    tmp_path, make = env
+    m = make()
+    with pytest.raises(StartError) as ei:
+        m.start(_case(tmp_path), "C", [Path("a\x00b")], "")
+    assert ei.value.status == 400
+    assert not list((tmp_path / "rt").glob("brief-*"))
 
 
 def test_second_start_is_409(env):

@@ -6,7 +6,9 @@ launcher's armed/stop control files all live under the runtime dir.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,31 @@ def case_key(case_dir) -> str:
 
 def control_dir(runtime_dir, case_dir, pid: int) -> Path:
     return Path(runtime_dir) / f"{case_key(case_dir)}-{pid}"
+
+
+def _pid_alive(pid: int) -> bool:
+    """Liveness probe. Never os.kill(pid, 0): on Windows that terminates the process."""
+    if os.name == "nt":
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.restype = ctypes.c_void_p
+        h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def lock_supported() -> bool:
@@ -68,7 +95,7 @@ class RunManager:
     # -- helpers -----------------------------------------------------------
     @staticmethod
     def _reg_key(case_dir) -> str:
-        return str(Path(case_dir).resolve())
+        return os.path.normcase(str(Path(case_dir).resolve()))
 
     def _case_lock(self, key: str) -> threading.Lock:
         with self._guard:
@@ -91,6 +118,8 @@ class RunManager:
     # -- start / stop ------------------------------------------------------
     def start(self, case_dir: Path, case_id: str, evidence: list[Path], brief: str) -> str | None:
         case_dir = Path(case_dir)
+        if any("\x00" in str(x) for x in (case_dir, case_id, *evidence)):
+            raise StartError(400, "invalid path")
         key = self._reg_key(case_dir)
         with self._case_lock(key):
             if self.live(case_dir):
@@ -111,10 +140,11 @@ class RunManager:
                 "--runtime-dir", str(self.runtime_dir),
                 "--case-dir", str(case_dir),
                 "--target", self.target,
-                "--", "run", *map(str, evidence),
+                "--", "run",
                 "--case-dir", str(case_dir), "--case", case_id,
                 *(["--brief", str(brief_file)] if brief_file else []),
                 *(["--config", str(self.config)] if self.config else []),
+                "--", *map(str, evidence),  # after `--`: a leading "-" is never an option
             ]
             kwargs: dict = {}
             if os.name == "nt":
@@ -138,7 +168,7 @@ class RunManager:
                 if rc is not None:
                     raise self._failure(log_path, rc)
                 rec = self.holder(case_dir)
-                if rec and rec.get("pid") in ({proc.pid} | self._armed_pids(case_dir)):
+                if rec and rec.get("pid") in ({proc.pid} | self._launcher_pids(case_dir, proc.pid)):
                     return rec.get("run_id")
                 if time.monotonic() >= deadline:
                     return None
@@ -160,15 +190,24 @@ class RunManager:
             status = 500
         return StartError(status, detail)
 
-    def _armed_pids(self, case_dir) -> set[int]:
-        """Pids of launchers armed for this case (on Windows a venv python.exe is a
-        trampoline, so the launcher's pid can differ from Popen.pid)."""
+    def _launcher_pids(self, case_dir, proc_pid: int) -> set[int]:
+        """Launcher pids armed for this case that belong to Popen pid `proc_pid`.
+
+        On Windows a venv python.exe is a trampoline, so the launcher may be a child
+        of the Popen process (ppid == proc_pid). Stale armed dirs (launcher hard-killed)
+        that match neither and whose process is dead are removed.
+        """
         pids = set()
         for a in self.runtime_dir.glob(f"{case_key(case_dir)}-*/armed"):
             try:
-                pids.add(int(a.read_text(encoding="utf-8").strip()))
-            except (OSError, ValueError):
-                pass
+                info = json.loads(a.read_text(encoding="utf-8"))
+                pid, ppid = int(info["pid"]), int(info.get("ppid", -1))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if pid == proc_pid or ppid == proc_pid:
+                pids.add(pid)
+            elif not _pid_alive(pid):
+                shutil.rmtree(a.parent, ignore_errors=True)
         return pids
 
     def stop(self, case_dir) -> None:
@@ -177,9 +216,9 @@ class RunManager:
             raise StartError(409, "no run in progress")
         pid = rec["pid"]
         if rec.get("run_id") is None:  # registry-derived record: pid may be a trampoline
-            armed = self._armed_pids(case_dir)
-            if pid not in armed and len(armed) == 1:
-                pid = next(iter(armed))
+            launchers = self._launcher_pids(case_dir, pid)
+            if pid not in launchers and len(launchers) == 1:
+                pid = next(iter(launchers))
         d = control_dir(self.runtime_dir, case_dir, pid)
         if not (d / "armed").exists():
             raise StartError(

@@ -170,5 +170,78 @@ def test_gate_backend_result_and_error(case, ents):
     assert [a["status"] for a in acts if a.get("kind") == "research_lookup"] == ["done", "failed"]
 
 
+def test_fix1_policy_a_any_dotted_alpha_label_is_domain_unless_file_extension(ents):
+    for q in ("evil.zip", "evil.dev", "x.app", "System.Net.WebClient", "evil.xn--p1ai", "evil.рф"):
+        assert check_query(q, "A", ents).reason == "policy A: no IPs or domains", q
+    for q in ("psexesvc.exe", "evil.dll payload.ps1", "Security.evtx", "a.7z", "setup.msi"):
+        assert ok(q, "A", ents), q
+    assert ok("evil.dev reputation", "B", ents)
+
+
+def test_fix2_underscore_labels_and_suffix_membership(ents):
+    for q in ("_ldap._tcp.corp.example", "srv_01.corp.example", "a.b.corp.example"):
+        assert not ok(q, "B", ents), q
+
+
+def test_fix3_separators_and_encodings(ents):
+    for q in ("alice_admin", "ws01-backup", "ws​01", "ｗｓ０１", "%77s01",
+              "%2577s01", "a l i c e account", "WS.01.backup"):
+        v = check_query(q, "B", ents)
+        assert not v.allowed and "ws01" not in v.reason and "alice" not in v.reason, q
+
+
+def test_fix4_obfuscated_ips(ents):
+    for q in ("010.0.0.5", "167772165", "0x0a000005", "10.1", "300.1.1.1", "1.2.3.4.5"):
+        assert not ok(q, "B", ents), q
+    for q in ("3405803783", "0x0a000005", "203.0.113.7"):
+        assert not ok(q, "A", ents), q
+    assert ok("3405803783", "B", ents)  # 203.0.113.7 as an integer: public under B
+    assert ok("a1b2c3d4" * 4, "A", ents) and ok("1" * 32, "A", ents) and ok("1" * 40, "A", ents)
+    assert ok("T1059.001 and 4624", "A", ents)
+
+
+def test_fix5_ip_stored_as_host_has_no_suffixes(con):
+    con.execute("INSERT INTO entities(kind, value) VALUES ('host','10.20.30.40')")
+    e = case_entities(con)
+    assert "10.20.30.40" in e.hosts
+    assert not {"20.30.40", "30.40", "10"} & (e.hosts | e.domains)
+    assert not check_query("10.20.30.40", "B", e).allowed
+
+
+def test_fix6_policy_normalised_and_fail_closed(ents):
+    assert ok("T1059", " a ", ents)
+    assert check_query("T1059", "x", ents).reason == "research policy C: offline"
+    assert check_query("T1059", "", ents).reason == "research policy C: offline"
+    assert ResearchGate("bogus", ents).lookup("T1059", "r-1").startswith("blocked by research policy C")
+    for sep in (" ", " ", "\x0b", "\x0c", "\x85", "\x00", "\t", "%0a"):
+        assert check_query(f"a{sep}b", "A", ents).reason == "looks like case text", repr(sep)
+
+
+def test_fix7_audit_before_backend_call(case, ents):
+    act = ActivityLog(case.dir, "r1")
+    rec = TeamRecords(case.dir / "team", act)
+    seen = []
+
+    class B:
+        name = "fake"
+
+        def search(self, query):
+            seen.append([n["kind"] for n in rec.notes()])
+            return "ok"
+
+    ResearchGate("A", ents, backend=B(), activity=act, records=rec).lookup("T1059", "r-1")
+    assert seen == [["research_lookup_sent"]]
+    assert [n["kind"] for n in rec.notes()] == ["research_lookup_sent", "research_lookup"]
+    acts = [json.loads(l) for l in (case.dir / "logs" / "activity.jsonl").read_text().splitlines()]
+    assert [a["kind"] for a in acts if a.get("kind", "").startswith("research_lookup")] == [
+        "research_lookup_sent", "research_lookup"]
+
+
+def test_paths_prefixed_quoted_and_rooted(ents):
+    for q in ("path:/home/x", "see '/etc/x'", "\\Users\\x\\a.txt", "file=/var/log/x"):
+        assert not ok(q, "B", ents), q
+    assert ok("TCP/IP and/or stack", "A", ents)
+
+
 def test_empty_entities_still_filters_shapes():
     assert not check_query("10.0.0.1", "B", CaseEntities(set(), set(), set())).allowed

@@ -2,13 +2,17 @@
 
 Policy A (default): public, non-identifying lookups only. B also allows public IPs and
 non-case domains. C is offline. Case hosts, users and domains never leave the machine.
+The filter is a leak-prevention control, so it fails closed: it normalises the query
+(NFKC, zero-width characters, percent-encoding) before matching and accepts false positives.
 """
 from __future__ import annotations
 
 import ipaddress
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import unquote
 
 from dfir.intake.manifest import Manifest
 
@@ -17,16 +21,29 @@ _BUILTIN = {"system", "local service", "network service", "administrator", "gues
 _MAX_QUERY = 300
 _DOC_NETS = [ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")]
 
-# Known TLD idea: file extensions such as .exe/.dll are not TLDs, so tool names stay allowed.
-_TLDS = ("com|net|org|io|info|biz|edu|gov|mil|int|ru|cn|su|tk|cc|xyz|top|site|online|club|me|us|uk|de|fr|nl|"
-         "jp|kr|br|in|ir|ua|pl|it|es|ch|se|no|fi|eu|asia|pw|ws|to|ly|example|test|local|corp|lan|internal|"
-         "home|intranet|localdomain")
-_DOMAIN_RE = re.compile(rf"(?<![\w.-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:{_TLDS})(?![\w-])", re.I)
-_IPV4_RE = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w]|\.\d)")
+# Under policy A a dotted token whose last label is alphabetic is a domain unless that label is a
+# file extension. (.zip and .mov are real TLDs and deliberately not listed.)
+_FILE_EXTS = frozenset("""
+exe dll sys ps1 psm1 psd1 bat cmd vbs vbe js jse wsf hta lnk msi msp scr jar py sh dmp evtx evt etl pf dat
+hve log txt ini xml json csv rar iso img vhd vhdx doc docx docm xls xlsx xlsm ppt pptx pdf tmp bin cfg conf
+reg db sqlite mdb pst ost mem raw e01 dit pcap pcapng jpg jpeg png gif html htm yml yaml md rtf cab gz tar
+tgz bak old url ocx drv cpl inf job tbl sdb
+""".split()) | {"7z"}
+_LABEL = r"\w(?:[\w-]*\w)?"
+_DOTTED_RE = re.compile(rf"(?<![\w.-]){_LABEL}(?:\.{_LABEL})+(?![\w-])")
+_IPISH_RE = re.compile(r"(?<![\w.])\d+(?:\.\d+)+(?![\w-])")
 _IPV6_RE = re.compile(r"(?<![\w:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?![\w:])", re.I)
-_PATH_RE = re.compile(r"(?:(?<![\w])[a-z]:[\\/]|\\\\[\w$.-]|(?:^|\s)~?/[\w.-]+/|(?:^|\s)/(?:etc|home|usr|var|tmp|opt|"
-                      r"root|mnt|bin|proc|users)\b)", re.I)
+_INT_RE = re.compile(r"(?<![\w.])\d{8,}(?![\w.])")
+_HEX_RE = re.compile(r"(?<![\w.])0x[0-9a-f]{1,8}(?![\w.])", re.I)
+_HASH_LENGTHS = {32, 40, 64, 128}
+_PATH_RE = re.compile(
+    r"(?:(?<![\w])[a-z]:[\\/]"                       # C:\ or C:/
+    r"|\\\\[\w$.-]"                                  # \\unc\share
+    r"|(?<![\w\\])\\[\w$.-]+\\"                      # rooted \Users\x
+    r"|(?<![\w.])~?/[\w.$-]+/"                       # /home/x, '/etc/x', path:/home/x
+    r"|(?<![\w.])/(?:etc|home|usr|var|tmp|opt|root|mnt|bin|proc|users)\b)", re.I)
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_SEPARATORS = re.compile(r"[_\-.\s]")
 
 
 @dataclass
@@ -52,11 +69,21 @@ def _ok(v: str) -> bool:
     return len(v) >= 3 and v not in _BUILTIN
 
 
+def _is_ip(v: str) -> bool:
+    try:
+        ipaddress.ip_address(v)
+        return True
+    except ValueError:
+        return False
+
+
 def _add_host(e: CaseEntities, raw: str) -> None:
     h = raw.strip().lower().rstrip(".")
     if not _ok(h):
         return
     e.hosts.add(h)
+    if _is_ip(h):  # an IP stored as a host has no short name or parent domains
+        return
     labels = h.split(".")
     if len(labels) > 1:
         if _ok(labels[0]):
@@ -102,51 +129,110 @@ def case_entities(con: Any, manifest: Manifest | None = None) -> CaseEntities:
     return e
 
 
-def _has_token(query: str, values: set[str]) -> bool:
-    return any(re.search(rf"(?<![\w.-]){re.escape(v)}(?![\w-])", query, re.I) for v in values)
+def _normalise(query: str) -> str:
+    q = query
+    for _ in range(2):  # percent-decode (twice: %2577 -> %77 -> w)
+        q = unquote(q)
+    q = unicodedata.normalize("NFKC", q)
+    q = "".join(c for c in q if unicodedata.category(c) != "Cf")  # zero-width and other format chars
+    return q.lower()
 
 
-def _ips(query: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    out = []
-    for rx in (_IPV4_RE, _IPV6_RE):
-        for m in rx.finditer(query):
-            try:
-                out.append(ipaddress.ip_address(m.group(0)))
-            except ValueError:
-                pass
-    return out
+def _has_control(text: str) -> bool:
+    return any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in text)
 
 
-def _non_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if any(ip in n for n in _DOC_NETS):  # documentation ranges stand in for public addresses
+def _has_token(q: str, values: set[str]) -> bool:
+    return any(re.search(rf"(?<![\w.-]){re.escape(v)}(?![\w-])", q) for v in values)
+
+
+def _has_squashed(q: str, values: set[str]) -> bool:
+    squashed = _SEPARATORS.sub("", q)
+    for v in values:
+        s = _SEPARATORS.sub("", v)
+        if len(s) >= 4 and s in squashed:
+            return True
+    return False
+
+
+def _in_case_domain(q: str, domains: set[str]) -> bool:
+    for m in _DOTTED_RE.finditer(q):
+        tok = m.group(0)
+        if any(tok == d or tok.endswith("." + d) for d in domains):
+            return True
+    return False
+
+
+def _is_domain(tok: str) -> bool:
+    last = tok.rsplit(".", 1)[1]
+    if last.startswith("xn--"):
+        return True
+    return len(last) >= 2 and last.isalpha() and last not in _FILE_EXTS
+
+
+def _ip_findings(q: str) -> tuple[list[Any], bool]:
+    """Parsed IPs (any notation seen) and whether an IP-shaped token could not be parsed."""
+    ips: list[Any] = []
+    malformed = False
+    for m in _IPISH_RE.finditer(q):
+        try:
+            ips.append(ipaddress.ip_address(m.group(0)))
+        except ValueError:
+            malformed = True  # short forms (10.1), leading zeros (010.0.0.5), out-of-range octets
+    for m in _IPV6_RE.finditer(q):
+        try:
+            ips.append(ipaddress.ip_address(m.group(0)))
+        except ValueError:
+            pass
+    for m in _INT_RE.finditer(q):
+        n = int(m.group(0))
+        if n < 2 ** 32 and len(m.group(0)) not in _HASH_LENGTHS:
+            ips.append(ipaddress.IPv4Address(n))
+    for m in _HEX_RE.finditer(q):
+        ips.append(ipaddress.IPv4Address(int(m.group(0), 16)))
+    return ips, malformed
+
+
+def _non_public(ip: Any) -> bool:
+    if any(ip in n for n in _DOC_NETS if ip.version == 4):  # documentation ranges stand in for public
         return False
     return (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
             or ip.is_unspecified or not ip.is_global)
 
 
+def normalise_policy(policy: str) -> str:
+    p = str(policy).strip().upper()
+    return p if p in ("A", "B", "C") else "C"  # unknown values fail closed
+
+
 def check_query(query: str, policy: str, entities: CaseEntities) -> Verdict:
+    policy = normalise_policy(policy)
     if policy == "C":
         return Verdict(False, "research policy C: offline")
-    q = query.strip()
-    if not q or len(query) > _MAX_QUERY or "\n" in query or "\r" in query:
+    if not query.strip() or len(query) > _MAX_QUERY or _has_control(query):
         return Verdict(False, "looks like case text")
-    if _has_token(q, entities.hosts):
+    q = _normalise(query)
+    if _has_control(q):
+        return Verdict(False, "looks like case text")
+    if _has_token(q, entities.hosts) or _has_squashed(q, entities.hosts):
         return Verdict(False, "query names a case host")
-    if _has_token(q, entities.users):
+    if _has_token(q, entities.users) or _has_squashed(q, entities.users):
         return Verdict(False, "query names a case user")
-    if _has_token(q, entities.domains) or any(
-            m.group(0).lower().endswith(tuple(f".{d}" for d in entities.domains))
-            for m in _DOMAIN_RE.finditer(q)):  # also subdomains of a case domain
+    if (_has_token(q, entities.domains) or _in_case_domain(q, entities.domains)
+            or _has_squashed(q, entities.domains)):
         return Verdict(False, "query names a case domain")
-    ips = _ips(q)
-    if any(_non_public(ip) for ip in ips):
-        return Verdict(False, "query contains a private or reserved IP address")
+    ips, malformed = _ip_findings(q)
+    if malformed or any(_non_public(ip) for ip in ips):
+        return Verdict(False, "query contains a private, reserved or malformed IP address")
     if _PATH_RE.search(q):
         return Verdict(False, "query contains a file path")
     if _EMAIL_RE.search(q):
         return Verdict(False, "query contains an email address")
-    if policy != "B" and (ips or _DOMAIN_RE.search(q)):
-        return Verdict(False, "policy A: no IPs or domains")
+    if policy == "A":
+        big_int = any(int(m.group(0)) >= 2 ** 24 and len(m.group(0)) not in _HASH_LENGTHS
+                      for m in _INT_RE.finditer(q))
+        if ips or big_int or _HEX_RE.search(q) or any(_is_domain(m.group(0)) for m in _DOTTED_RE.finditer(q)):
+            return Verdict(False, "policy A: no IPs or domains")
     return Verdict(True, "allowed")
 
 
@@ -157,39 +243,41 @@ def _summary(text: str, n: int = 300) -> str:
 class ResearchGate:
     def __init__(self, policy: str, entities: CaseEntities, backend: LookupBackend | None = None,
                  activity: Any = None, records: Any = None) -> None:
-        self.policy = policy
+        self.policy = normalise_policy(policy)
         self.entities = entities
         self.backend = backend
         self.activity = activity
         self.records = records
 
-    def _log(self, instance: str, query: str, allowed: bool, reason: str, source: str, result: str,
-             status: str) -> None:
+    def _log(self, kind: str, instance: str, query: str, allowed: bool, reason: str, source: str,
+             result: str, status: str) -> None:
         details = {"query": query, "policy": self.policy, "allowed": allowed, "reason": reason,
                    "source": source, "result_summary": _summary(result)}
         if self.activity is not None:
-            self.activity.event("analysis", "research_lookup", f"agent:{instance}", "web_lookup",
+            self.activity.event("analysis", kind, f"agent:{instance}", "web_lookup",
                                 status=status, details=details)
         if self.records is not None:
-            self.records.note("research_lookup", **details)
+            self.records.note(kind, **details)
 
     def lookup(self, query: str, instance: str) -> str:
         verdict = check_query(query, self.policy, self.entities)
         source = self.backend.name if self.backend is not None else "none"
         if not verdict.allowed:
             out = f"blocked by research policy {self.policy}: {verdict.reason}"
-            self._log(instance, query, False, verdict.reason, source, out, "done")
+            self._log("research_lookup", instance, query, False, verdict.reason, source, out, "done")
             return out
         if self.backend is None:
             out = ("no research backend is configured (offline in this version); "
                    "answer from general knowledge and say so")
-            self._log(instance, query, True, verdict.reason, source, out, "done")
+            self._log("research_lookup", instance, query, True, verdict.reason, source, out, "done")
             return out
+        # audit before the query leaves the machine ("started" is reserved by the activity log)
+        self._log("research_lookup_sent", instance, query, True, verdict.reason, source, "", "done")
         try:
             out = self.backend.search(query)
         except Exception as exc:  # noqa: BLE001 - a lookup failure must not abort the agent
             out = f"research lookup failed: {exc}"
-            self._log(instance, query, True, verdict.reason, source, out, "failed")
+            self._log("research_lookup", instance, query, True, verdict.reason, source, out, "failed")
             return out
-        self._log(instance, query, True, verdict.reason, source, out, "done")
+        self._log("research_lookup", instance, query, True, verdict.reason, source, out, "done")
         return out

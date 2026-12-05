@@ -18,6 +18,7 @@ import duckdb
 
 from dfir.llm.types import ToolCall, ToolResult, ToolSpec
 from dfir.settings import Settings
+from dfir.verify.claims import check_finding
 
 _SEVERITIES = ("info", "low", "medium", "high", "critical")
 _CONFIDENCES = ("low", "medium", "high")
@@ -174,7 +175,10 @@ class ToolBox:
                           [])),
             ToolSpec("record_finding",
                      "Record a draft finding. It must cite at least one event id taken from the `id` column "
-                     "of events returned by the other tools; a verifier checks citations later.",
+                     "of events returned by the other tools. Every IP, hash, "
+                     "path, user, domain and timestamp in the title and narrative must appear in the cited "
+                     "events or the verifier rejects the finding: put context-only facts in a sentence without those tokens, or cite the events "
+                     "that contain them. Unsupported claims are listed in this tool's result.",
                      _obj({"title": {"type": "string"},
                            "severity": {"type": "string", "enum": list(_SEVERITIES)},
                            "confidence": {"type": "string", "enum": list(_CONFIDENCES)},
@@ -370,4 +374,15 @@ class ToolBox:
                                 details={"finding_id": row[0], "title": title, "severity": severity,
                                          "confidence": confidence, "event_ids": list(event_ids),
                                          "mitre": list(mitre), "round": self.round})
-        return f"recorded finding F{row[0]}"
+        msg = f"recorded finding F{row[0]}"
+        try:
+            check = check_finding(self.con, {"title": title, "narrative": narrative, "event_ids": event_ids})
+        except Exception:  # advisory only; the end-of-run verification stays authoritative
+            return msg
+        if check.unsupported:
+            msg += ("\nWARNING: unsupported claims (not found in the cited events): "
+                    + ", ".join(check.unsupported[:10])
+                    + "\nThe verifier will reject this finding unless you fix it: record a corrected finding "
+                      "that cites the events containing these values (add them to event_ids) or rephrase "
+                      "the title/narrative without those tokens.")
+        return msg

@@ -410,3 +410,31 @@ def test_unknown_tool_name_cannot_break_wrapper_attribute(toolbox):
     head = r.content.split("\n", 1)[0]
     assert re.fullmatch(r'<evidence_data untrusted="true" tool="[\w.-]*">', head), head
     assert r.content.lower().count("</evidence_data") == 1
+
+
+def test_record_finding_reports_unsupported_claims(toolbox, con):
+    r = toolbox.call(_finding(narrative="Beacon to 198.51.100.9 by alice", event_ids=[1]))
+    assert not r.is_error
+    text = inner(r.content)
+    assert text.startswith("recorded finding F") and "198.51.100.9" in text
+    assert "unsupported" in text.lower() and "event_ids" in text
+    assert r.content.startswith("<evidence_data")  # still wrapped
+    assert con.execute("select status from findings").fetchone()[0] == "draft"
+
+
+def test_record_finding_supported_claims_no_warning(toolbox):
+    r = toolbox.call(_finding(narrative=r"alice wrote C:\Users\alice\f0.txt", event_ids=[1]))
+    assert inner(r.content).startswith("recorded finding F") and "unsupported" not in inner(r.content).lower()
+
+
+def test_record_finding_spec_states_claim_rule(toolbox):
+    spec = next(s for s in toolbox.specs() if s.name == "record_finding")
+    d = spec.description.lower()
+    assert "must appear in the cited events" in d and "timestamp" in d
+
+
+def test_lead_prompt_states_claim_rule():
+    from pathlib import Path
+    import dfir.prompts
+    text = (Path(dfir.prompts.__file__).parent / "lead.md").read_text(encoding="utf-8").lower()
+    assert "appears in the events it cites" in " ".join(text.split())

@@ -1,0 +1,20 @@
+name: zscaler_nss_web_json
+title: Zscaler NSS web log feed (JSON lines)
+family: zscaler
+category: proxy
+format: jsonl
+required_keys: ["login|event.login", "url|event.url", "action|event.action", "cip|event.cip"]
+any_keys: [time, datetime, event.time, event.datetime]
+path_hints: [zscaler, nss]
+ts_spec: 'strptime:%a %b %d %H:%M:%S %Y|%b %d %Y %H:%M:%S|%b %d %H:%M:%S %Y|%Y-%m-%d %H:%M:%S|%Y-%m-%dT%H:%M:%SZ'
+naive_ts: true
+fields:
+  ts: {sources: [time, datetime, event.time, event.datetime]}
+  host: [devicehostname, event.devicehostname]
+  user: [login, event.login]
+  src_ip: [cip, event.cip]
+  dst_ip: [sip, event.sip]
+  object_path: [url, event.url]
+  action: [action, event.action]
+  event_type: [urlcat, event.urlcat]
+  message: [url, event.url]

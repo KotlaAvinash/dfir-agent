@@ -1,0 +1,20 @@
+name: zscaler_nss_web_csv
+title: Zscaler NSS web log feed (CSV)
+family: zscaler
+category: proxy
+format: csv
+required_keys: [login, url, action, cip]
+any_keys: [time, datetime]
+path_hints: [zscaler, nss]
+ts_spec: 'strptime:%a %b %d %H:%M:%S %Y|%b %d %Y %H:%M:%S|%b %d %H:%M:%S %Y|%Y-%m-%d %H:%M:%S'
+naive_ts: true
+fields:
+  ts: {sources: [time, datetime]}
+  host: devicehostname
+  user: login
+  src_ip: cip
+  dst_ip: sip
+  object_path: url
+  action: action
+  event_type: urlcat
+  message: url

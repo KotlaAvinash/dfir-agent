@@ -1,0 +1,18 @@
+name: sysinternals_autoruns_csv
+title: Sysinternals Autoruns export (CSV)
+family: sysinternals
+category: persistence
+format: csv
+required_keys: [Time, Entry Location, Entry, Launch String]
+path_hints: [autoruns, autorunsc]
+ts_spec: 'strptime:%m/%d/%Y %I:%M %p|%m/%d/%Y %H:%M'
+naive_ts: true
+group: per_file
+host_from_filename: 'autorunsc?-(?P<host>[^.]+)\.csv$'
+fields:
+  ts: Time
+  process: Image Path
+  object_path: Entry Location
+  action: Category
+  event_type: Category
+  message: Launch String

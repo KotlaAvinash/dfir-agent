@@ -1,0 +1,18 @@
+name: aws_cloudtrail
+title: AWS CloudTrail
+family: aws
+category: cloud
+format: json_array
+required_keys: [eventTime, eventSource, eventName]
+any_keys: [awsRegion, userIdentity.type, sourceIPAddress]
+path_hints: [cloudtrail, awslogs]
+ts_spec: iso8601
+fields:
+  ts: eventTime
+  user: [userIdentity.userName, userIdentity.arn, userIdentity.principalId]
+  process: userAgent
+  src_ip: sourceIPAddress
+  object_path: eventSource
+  action: eventName
+  event_type: eventType
+  message: [errorMessage, eventName]

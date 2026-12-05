@@ -20,7 +20,7 @@ def test_register_columns_and_bom(tmp_path):
     assert r["evidence_id"] == "E001" and r["label"] == "E001_WS01" and r["size_bytes"] == "9"
     assert r["segments"] == "; ".join(str(x) for x in it.segments)
     assert r["host"] == "'=WS01"  # formula-safe
-    assert r["log_type"] == "" and r["acquisition_sha256"] == "" and r["acquisition_match"] == ""
+    assert r["log_type"] == "" and r["acquisition_hashes"] == "" and r["acquisition_match"] == ""
     assert Path(out.path).resolve() == case.register_path.resolve()
 
 

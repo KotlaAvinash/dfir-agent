@@ -11,7 +11,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, List, Optional
 
 import typer
 
@@ -26,15 +26,21 @@ from dfir.case_folder import (check_case_folder, default_case_folder, default_ca
                               repo_root)
 from dfir.custody import Custody
 from dfir.deps import fix_missing
+from dfir import questions as qmod
 from dfir.export.readme import write_case_readme
 from dfir.export.parsed import (export_detections, export_parsed, export_timeline,
                                 write_parsed_index, prune_stale_exports)
 from dfir.doctor import run_doctor
 from dfir.intake.hashing import hash_files
+from dfir.intake.acquisition import acquisition_limitations, attach_acquisition, copy_acquisition_files
+from dfir.intake.archives import expand_archives
 from dfir.intake.labels import assign_labels
+from dfir.intake.log_sources import (Hints, apply_log_sources, check_tz, check_year,
+                                     load_log_hints, parse_hint_flags)
 from dfir.intake.manifest import DISK_KINDS, Manifest, build_manifest
 from dfir.intake.probe import probe_disk
-from dfir.intake.register import write_register
+from dfir.intake.register import write_member_lists, write_register
+from dfir.logs.profiles import load_profiles
 from dfir.llm.router import Router
 from dfir.pipeline.runner import StepRecord, forget_evidence, run_pipeline
 from dfir.report.markdown import write_report
@@ -80,8 +86,27 @@ def _tool_version() -> str:
         return "unknown"
 
 
-def _write_case_json(the_case: Case, case: str, evidence, investigator: str | None) -> Path:
-    """New case: write case.json. Resume: keep it, union the evidence inputs, rewrite."""
+def _hints_from_meta(meta: dict) -> Hints:
+    """The command-line log hints saved in case.json (bad entries are ignored)."""
+    raw = meta.get("log_hints")
+    if not isinstance(raw, dict):
+        return Hints()
+    out = Hints()
+    for field_, check, target in (("profiles", str, out.profiles), ("timezones", check_tz, out.timezones),
+                                  ("years", check_year, out.years)):
+        sec = raw.get(field_)
+        for k, v in (sec.items() if isinstance(sec, dict) else ()):
+            try:
+                target[str(k)] = check(v)
+            except ValueError:
+                continue
+    return out
+
+
+def _write_case_json(the_case: Case, case: str, evidence, investigator: str | None,
+                     hints: Hints | None = None) -> Path:
+    """New case: write case.json. Resume: keep it, union the evidence inputs, merge the log hints
+    (a flag given again wins over the saved value; an omitted flag keeps it), rewrite."""
     from datetime import datetime, timezone
     meta = the_case.meta()
     inputs = [str(Path(p).resolve()) for p in evidence]
@@ -93,6 +118,11 @@ def _write_case_json(the_case: Case, case: str, evidence, investigator: str | No
         meta["investigator"] = investigator or ""
     old = meta.get("evidence_inputs") or []
     meta["evidence_inputs"] = old + [p for p in inputs if p not in old]
+    if hints is not None or "log_hints" in meta:
+        merged = _hints_from_meta(meta).merged(hints or Hints())
+        if merged.profiles or merged.timezones or merged.years:
+            meta["log_hints"] = {"profiles": merged.profiles, "timezones": merged.timezones,
+                                 "years": merged.years}
     the_case.write_meta(meta)
     return the_case.meta_path
 
@@ -160,6 +190,15 @@ def run(
     config: Optional[Path] = typer.Option(
         None, "--config", help="Directory with settings.yaml and models.yaml "
                                "(default: the repo's config/, else ./config)."),
+    log_hint: Optional[List[str]] = typer.Option(
+        None, "--log-hint", help="SUBSTRING=PROFILE: logs whose input-relative path contains "
+                                 "SUBSTRING are that profile (repeatable; longest match wins)."),
+    log_tz: Optional[List[str]] = typer.Option(
+        None, "--log-tz", help="SUBSTRING=TZ: timezone (UTC, +HH:MM or IANA) for naive "
+                               "timestamps of matching log sources (repeatable)."),
+    log_year: Optional[List[str]] = typer.Option(
+        None, "--log-year", help="SUBSTRING=YYYY: year for year-less timestamps of matching "
+                                 "log sources (repeatable)."),
 ) -> None:
     """Run the whole investigation for EVIDENCE and write <case folder>/07_reports/final/report.md."""
     from dfir import doctor as _doctor
@@ -172,6 +211,10 @@ def run(
     if brief is not None and not brief.is_file():
         _say(f"error: brief file not found: {brief}")
         raise typer.Exit(2)
+    try:
+        flag_hints = _hint_flags(log_hint, log_tz, log_year, config)
+    except ValueError as e:
+        raise _fail(str(e))
     try:
         settings = load_settings(config / "settings.yaml")
         brief_text = brief.read_text(encoding="utf-8") if brief is not None else None
@@ -219,7 +262,7 @@ def run(
         the_case = Case.at(folder)
         the_case.meta()
         # Written now so a folder that already has content is always resumable.
-        _write_case_json(the_case, case, evidence, investigator)
+        _write_case_json(the_case, case, evidence, investigator, flag_hints)
     except ValueError as e:  # LayoutError, corrupt case.json (JSONDecodeError)
         raise _fail(f"{folder}: {e}")
     except OSError as e:  # permission denied, path too long, ...
@@ -241,7 +284,7 @@ def run(
     phase_status: dict[str, str] = {}
     try:
         _execute(evidence, case, brief_text, config, settings, the_case, custody, activity, limitations, phases,
-                 case_investigator, phase_status)
+                 case_investigator, phase_status, flag_hints)
     except typer.Exit as e:
         exit_code = e.exit_code
         raise
@@ -265,8 +308,46 @@ def run(
                        error=interrupted, details={"exit_code": exit_code})
 
 
+def _profiles_dir(config: Path) -> Path:
+    """The log profiles folder the settings in ``config`` name (default: ``config/log_profiles``)."""
+    try:
+        d = load_settings(Path(config) / "settings.yaml").log_profiles_dir
+    except Exception:  # noqa: BLE001 - the caller reports an unusable settings file itself
+        d = None
+    return Path(d) if d else Path(config) / "log_profiles"
+
+
+def _hint_flags(log_hint, log_tz, log_year, config: Path) -> Hints:
+    """``--log-hint/--log-tz/--log-year`` values; raises ValueError (exit 2) on a bad one."""
+    profiles = parse_hint_flags(log_hint)
+    tzs = {k: check_tz(v) for k, v in parse_hint_flags(log_tz).items()}
+    years = {k: check_year(v) for k, v in parse_hint_flags(log_year).items()}
+    if profiles:
+        known = load_profiles(_profiles_dir(config)).by_name
+        for k, v in profiles.items():
+            if v not in known:
+                raise ValueError(f"--log-hint {k}={v}: unknown log profile {v!r}")
+    return Hints(profiles, tzs, years)
+
+
+def _evidence_roots(the_case: Case, evidence) -> list[Path]:
+    """The case's evidence inputs in the order they were first given (input-relative paths of
+    log files stay the same when a parent folder is given on a later run), then this run's."""
+    roots: list[Path] = []
+    try:
+        roots = [Path(p) for p in the_case.meta().get("evidence_inputs") or []]
+    except Exception:  # noqa: BLE001
+        pass
+    for p in evidence:
+        r = Path(p).resolve()
+        if r not in roots:
+            roots.append(r)
+    return roots
+
+
 def _execute(evidence, case, brief_text, config, settings, the_case, custody, activity, limitations,
-             phases: dict, investigator: str | None = None, phase_status: dict | None = None) -> None:
+             phases: dict, investigator: str | None = None, phase_status: dict | None = None,
+             flag_hints: Hints | None = None) -> None:
     phase_status = phase_status if phase_status is not None else {}
 
     def begin(phase: str, **kw) -> None:
@@ -305,7 +386,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             the_case.set_brief(brief_text)
         outs = [describe_file(the_case.brief_path, "md")] if brief_text is not None else []
         try:
-            outs.append(describe_file(_write_case_json(the_case, case, evidence, investigator), "json"))
+            outs.append(describe_file(_write_case_json(the_case, case, evidence, investigator, flag_hints), "json"))
         except Exception as e:  # noqa: BLE001
             limitations.append(f"case.json not written: {type(e).__name__}: {e}")
         seq = activity.event(
@@ -330,9 +411,64 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
 
     stage("deps", check_deps)
 
+    def log_setup() -> tuple:
+        """Profiles and hints (config/log_hints.yaml, then the command-line flags on top)."""
+        profiles = load_profiles(settings.log_profiles_dir)
+        for err in profiles.errors:
+            limitations.append(f"log profile not loaded: {err}")
+        hints, errors = load_log_hints(Path(config) / "log_hints.yaml")
+        for err in errors:
+            limitations.append(f"log hint ignored: {err}")
+        for k, v in list(hints.profiles.items()):
+            if v not in profiles.by_name:
+                limitations.append(f"log hint ignored: log_hints.yaml: profiles.{k}: "
+                                   f"unknown log profile {v!r}")
+                del hints.profiles[k]
+        try:  # flags of earlier runs stay in force (case.json), this run's flags win
+            saved = _hints_from_meta(the_case.meta())
+        except Exception:  # noqa: BLE001
+            saved = Hints()
+        return profiles, hints.merged(saved).merged(flag_hints or Hints())
+
     def intake() -> Manifest:
         existing = Manifest.load(the_case.manifest_path) if the_case.manifest_path.exists() else None
         manifest = build_manifest(list(evidence), existing=existing)
+        profiles, hints = log_setup()
+        roots = _evidence_roots(the_case, evidence)
+        merged: list = []
+        reasons: dict[str, str] = {}  # evidence id -> why its rows are stale (an analyst answer)
+
+        def apply_answers_now() -> None:
+            """Answers recorded since the last run: applied to the items, which are then changed
+            once (their steps forgotten, rows deleted, parsed again)."""
+            try:
+                applied = qmod.apply_answers(the_case, manifest, settings, profiles)
+            except Exception as e:  # noqa: BLE001
+                limitations.append(f"analyst answers not applied: {type(e).__name__}: {e}")
+                return
+            for msg in applied.errors:
+                if msg not in limitations:
+                    limitations.append(msg)
+            for a in applied:
+                reasons[a.evidence_id] = a.reason
+                if a.evidence_id not in manifest.changed:
+                    manifest.changed.append(a.evidence_id)
+            _log_answers_applied(activity, custody, applied)
+
+        def group_logs() -> None:
+            """Fold per-file log items into stable log sources (never loses the intake)."""
+            try:
+                res = apply_log_sources(manifest, roots, profiles, hints, existing,
+                                        max_json_array_bytes=settings.log_json_array_max_bytes)
+            except Exception as e:  # noqa: BLE001
+                limitations.append(f"log source grouping failed: {type(e).__name__}: {e}")
+                return
+            merged.extend(res.merged)
+            for lim in res.limitations:
+                if lim not in limitations:
+                    limitations.append(lim)
+
+        group_logs()
         for it in manifest.items:
             if (it.kind in DISK_KINDS and it.status not in ("unsupported", "encrypted")
                     and not it.encrypted and not it.probed):
@@ -348,15 +484,23 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
                                         "filesystems": res.filesystems},
                                message=f"probe {it.path.name}: " + (res.error or f"{res.host} / {res.os}"))
         assign_labels(manifest)
-        if manifest.changed:  # before the save: the new size/mtime must not outlive a failed reset
+        handled: set[str] = set()
+
+        def reset_changed() -> None:
+            """Forget the steps and delete the rows of changed evidence (once per run)."""
+            todo = [e for e in manifest.changed if e not in handled]
+            if not todo:
+                return
+            handled.update(todo)
             con = open_store(the_case.db_path)
             try:
-                for eid in manifest.changed:
+                for eid in todo:
                     it = manifest.get(eid)
                     chg_seq = activity.event(
                         "preservation", "artifact_written", "system:intake", "evidence_changed",
                         evidence_id=eid, status="done",
-                        message=f"{it.path.name} changed since last run",
+                        message=(f"{it.path.name}: {reasons[eid]}" if eid in reasons
+                                 else f"{it.path.name} changed since last run"),
                         details={"new_size": it.size, "mtime_ns": it.mtime_ns})
                     custody.record("evidence_changed", tool="dfir", args=[eid, it.path.name],
                                    evidence_id=eid,
@@ -371,10 +515,105 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
                                    evidence_id=eid, status="failed" if notes else "done",
                                    message=f"derived files of {it.path.name} cleared",
                                    details={"label": it.label, "notes": notes})
-                    _say(f"[intake] {eid} {it.path.name} changed since last run: re-hashing and re-parsing")
+                    _say(f"[intake] {eid} {it.path.name} "
+                         + (f"{reasons[eid]}: parsing again" if eid in reasons
+                            else "changed since last run: re-hashing and re-parsing"))
             finally:
                 con.close()
+
+        def merge_plan_d_items() -> None:
+            """A Plan D item (one per log file) now folded into a source: its rows and derived
+            files go, so the source's parse is the only copy (once: it stays 'merged')."""
+            todo = [m for m in merged if m.evidence_id not in handled]
+            if not todo:
+                return
+            con = open_store(the_case.db_path)
+            try:
+                for it in todo:
+                    handled.add(it.evidence_id)
+                    into = next((n for n in it.notes if n.startswith("merged into ")), "merged")
+                    seq = activity.event("identification", "artifact_written", "system:intake",
+                                         "evidence_merged", evidence_id=it.evidence_id, status="done",
+                                         message=f"{it.path.name} {into}",
+                                         details={"label": it.label, "note": into})
+                    custody.record("evidence_merged", tool="dfir", args=[it.evidence_id, it.path.name],
+                                   evidence_id=it.evidence_id, outputs=[into], activity_seq=seq)
+                    for n in forget_evidence(the_case, it.evidence_id, it.label):
+                        limitations.append(n)
+                    delete_evidence_rows(con, it.evidence_id)
+                    _say(f"[intake] {it.evidence_id} {it.path.name} {into}")
+            finally:
+                con.close()
+
+        def raise_now() -> None:
+            """Open questions for what the intake could not settle (non-blocking)."""
+            try:
+                new = qmod.raise_questions(the_case, manifest, settings, profiles)
+                md = qmod.write_questions_md(the_case)
+                state = qmod.load_state(the_case)
+            except Exception as e:  # noqa: BLE001
+                limitations.append(f"questions not written: {type(e).__name__}: {e}")
+                return
+            outs = [f for f in (md, describe_file(qmod.state_path(the_case), "json")) if f is not None]
+            for f in outs:
+                f.point_in_time = True
+            opened = [q for q in state["questions"]
+                      if q.get("status") == "open" and q.get("kind") != "summary"]
+            activity.event("identification", "artifact_written", "system:questions", "questions",
+                           outputs=outs, message=f"{len(new)} new question(s), {len(opened)} open",
+                           details={"point_in_time": True, "new": [q["id"] for q in new],
+                                    "open": [q["id"] for q in opened]})
+            if opened:
+                _say(f"[questions] {len(opened)} open question(s) - see QUESTIONS.md; answer with "
+                     "`dfir answer --case-dir <case> <ID> <answer>`")
+                for q in opened:
+                    if not q.get("rolled_up"):
+                        _say(f"[questions] {q['id']}: {str(q.get('text') or '')[:200]}")
+
+        apply_answers_now()
+        reset_changed()  # before the save: the new size/mtime must not outlive a failed reset
+        merge_plan_d_items()
+        secrets: dict[str, str] = {}
+        try:
+            secrets = qmod.load_secrets(the_case)
+        except Exception as e:  # noqa: BLE001
+            limitations.append(f"archive password answers not read: {type(e).__name__}")
+        try:
+            stale_children = expand_archives(manifest, the_case, settings, activity, limitations,
+                                             passwords=secrets)
+            if stale_children:
+                con = open_store(the_case.db_path)
+                try:
+                    for ch in stale_children:
+                        forget_evidence(the_case, ch.evidence_id, ch.label)
+                        delete_evidence_rows(con, ch.evidence_id)
+                        handled.add(ch.evidence_id)
+                finally:
+                    con.close()
+            group_logs()  # files unpacked from archives
+            assign_labels(manifest)
+        except Exception as e:  # noqa: BLE001  unpacking never loses the intake
+            limitations.append(qmod.redact(f"archive unpacking failed: {type(e).__name__}: {e}",
+                                           secrets.values()))
+        if secrets:  # used once: the files go, the password stays out of every note and log
+            for x in manifest.items:
+                x.notes = [qmod.redact(n, secrets.values()) for n in x.notes]
+            limitations[:] = [qmod.redact(l, secrets.values()) for l in limitations]
+            _log_answers_applied(activity, custody, qmod.consume_secrets(the_case))
+        apply_answers_now()
+        reset_changed()
+        merge_plan_d_items()
+        raise_now()
+        try:  # FTK / ewfacquire logs and FTK listings -> their images (copied into 01_evidence/acquisition)
+            attach_acquisition(manifest)
+            copy_acquisition_files(the_case, manifest, activity, limitations)
+        except Exception as e:  # noqa: BLE001
+            limitations.append(f"acquisition files not attached: {type(e).__name__}: {e}")
         manifest.save(the_case.manifest_path)
+        try:  # only now: a crash before the save leaves the answers unapplied, and they are redone
+            qmod.mark_applied(the_case, manifest)
+        except Exception as e:  # noqa: BLE001
+            limitations.append(f"answers not marked applied: {type(e).__name__}: {e}")
         _write_register(the_case, manifest, activity, "identification", limitations)
         man_seq = activity.event("identification", "artifact_written", "system:intake", "manifest",
                                  outputs=[describe_file(the_case.manifest_path, "json")],
@@ -387,10 +626,23 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             hint = getattr(it, "os_hint", None)
             if hint:
                 details["os_hint"] = hint
+            inputs = [{"path": str(it.path), "evidence_id": it.evidence_id}]
+            message = f"{it.path.name} → {it.kind} → {it.playbook or reason}"
+            if it.source_key:  # identification scores per source: winner, score, runner-up
+                details.update(source_key=it.source_key, log_type=it.log_type,
+                               log_status=it.log_status, log_score=it.log_score,
+                               log_runner_up=it.log_runner_up,
+                               log_runner_up_score=it.log_runner_up_score, log_tz=it.log_tz,
+                               log_year=it.log_year, host=it.host, members=len(it.members))
+                # (capped: every member is listed in 01_evidence/log_sources/<label>_files.csv)
+                inputs = [{"path": str(m), "evidence_id": it.evidence_id} for m in it.members[:500]]
+                message = (f"{it.label or it.evidence_id}: {len(it.members)} file(s) → {it.log_type} "
+                           f"({it.log_status}, {(it.log_score or 0):.2f})"
+                           + (f", runner-up {it.log_runner_up} ({(it.log_runner_up_score or 0):.2f})"
+                              if it.log_runner_up else "") + f" → {it.playbook}")
             activity.event("identification", "step_finished", "system:intake", "identify",
-                           evidence_id=it.evidence_id,
-                           inputs=[{"path": str(it.path), "evidence_id": it.evidence_id}], details=details,
-                           message=f"{it.path.name} → {it.kind} → {it.playbook or reason}")
+                           evidence_id=it.evidence_id, inputs=inputs, details=details,
+                           message=message)
         end("identification", details={
             "items": len(manifest.items),
             "routed": sum(1 for i in manifest.items if i.playbook is not None),
@@ -412,8 +664,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
         hash step instead (no double-hashing of large images)."""
         changed = False
         for it in manifest.items:
-            if it.playbook is not None or it.sha256 is not None:
-                continue
+            if it.playbook is not None or it.sha256 is not None or it.status == "merged":
+                continue  # a merged file is hashed as a member of its log source
             files = [it.path, *it.segments]
             act = activity.start("preservation", "step_started", "tool:dfir-hash", "hash",
                                  evidence_id=it.evidence_id, tool="dfir-hash", tool_version="1",
@@ -454,7 +706,22 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
     def pipeline() -> list[StepRecord]:
         con = open_store(the_case.db_path)
         try:
-            records = run_pipeline(the_case, manifest, settings, con, activity=activity)
+            def on_applied(applied) -> None:
+                for a in applied:
+                    _say(f"[questions] {a.evidence_id}: {a.reason}: parsing again in this run")
+                _log_answers_applied(activity, custody, applied)
+
+            def on_error(msg: str) -> None:
+                _say(f"[questions] {msg}")
+                if msg not in limitations:
+                    limitations.append(msg)
+                activity.event("identification", "stage_failed", "system:questions", "answer",
+                               status="failed", error=msg)
+
+            watcher = qmod.AnswerWatcher(the_case, manifest, settings, on_applied=on_applied,
+                                         on_error=on_error)
+            records = run_pipeline(the_case, manifest, settings, con, activity=activity,
+                                   answers=watcher)
         finally:
             con.close()
         for r in records:
@@ -464,6 +731,9 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
 
     begin("examination")
     records: list[StepRecord] = stage("pipeline", pipeline, default=None) or []
+    for lim in acquisition_limitations(manifest):  # image content vs the hashes in its acquisition log
+        if lim not in limitations:
+            limitations.append(lim)
 
     def export() -> None:
         """03_parsed / 04_detections / 05_timeline CSVs, written with the loader-type connection."""
@@ -567,6 +837,31 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
     typer.echo(str(report_md.resolve()))
 
 
+def _log_answers_applied(activity, custody, applied) -> None:
+    """Activity and custody records for answers just applied: one per answered question (actor
+    ``analyst``; the text of an archive answer is never logged) and one per item whose rows are
+    now stale. Never raises."""
+    for q in getattr(applied, "questions", []):
+        try:
+            shown = "[password given: not stored]" if q.get("kind") == "archive" else q.get("answer")
+            seq = activity.event("identification", "answer_recorded", "analyst", "answer",
+                                 evidence_id=q.get("evidence_id"),
+                                 message=f"{q.get('id')} ({q.get('kind')}) answered",
+                                 details={"question": q.get("id"), "kind": q.get("kind"),
+                                          "answer": shown, "answered_utc": q.get("answered_utc")})
+            custody.record("answer_applied", tool="dfir", args=[q.get("id"), q.get("kind"), str(shown)],
+                           evidence_id=q.get("evidence_id"), activity_seq=seq)
+        except Exception:  # noqa: BLE001
+            pass
+    for a in applied:
+        try:
+            activity.event("identification", "artifact_written", "system:questions", "answer_applied",
+                           evidence_id=a.evidence_id, message=f"{a.evidence_id}: {a.reason}",
+                           details={"reason": a.reason})
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _refresh_readme(the_case: Case, activity: ActivityLog, phase_status: dict) -> None:
     """Rewrite CASE_README.md and declare it (point-in-time: it is rewritten). Never raises."""
     try:
@@ -593,6 +888,15 @@ def _write_register(the_case: Case, manifest: Manifest, activity: ActivityLog, p
         activity.event(phase, "artifact_written", "system:intake", "evidence_register",
                        outputs=[out], message="evidence register written",
                        details={"point_in_time": True, "note": "rewritten as intake/hash results arrive"})
+        lists = write_member_lists(the_case, manifest)
+        for f in lists:
+            f.point_in_time = True
+        if lists:
+            activity.event(phase, "artifact_written", "system:intake", "log_source_files",
+                           outputs=lists, message=f"{len(lists)} log source file list(s) written",
+                           details={"point_in_time": True,
+                                    "note": "rewritten with the register (member hashes arrive "
+                                            "with the hash step)"})
     except Exception as e:  # noqa: BLE001
         msg = f"evidence register not written: {type(e).__name__}: {e}"
         _say(f"[register] {msg}")
@@ -673,6 +977,43 @@ def _log_inventory(the_case: Case, activity: ActivityLog) -> None:
         _say(f"[report] {len(found)} undeclared file(s) in the case directory (see activity log)")
         activity.event("system", "artifact_written", _ACTOR, "inventory", outputs=found,
                        message=f"{len(found)} undeclared file(s)", details={"undeclared": True})
+
+
+@app.command(context_settings={"ignore_unknown_options": True})
+def answer(
+    qid: str = typer.Argument(..., metavar="QID", help="Question id from QUESTIONS.md (for example Q2)."),
+    value: str = typer.Argument(..., metavar="VALUE", help="The answer (a profile name, text, a "
+                                "timezone, a year, a host name or an archive password)."),
+    case_dir: Path = typer.Option(..., "--case-dir", help="The case folder."),
+    tz: bool = typer.Option(False, "--tz", help="Alias: the question must be a timezone question."),
+    config: Optional[Path] = typer.Option(None, "--config", help="Directory with settings.yaml "
+                                          "(its log_profiles/ are the valid profile names)."),
+) -> None:
+    """Answer a question of a case. A run in progress picks the answer up; otherwise the next
+    `dfir run` applies it (the source is parsed again once)."""
+    from dfir import doctor as _doctor
+    folder = Path(case_dir).expanduser().resolve()
+    if not (folder / "case.json").is_file():
+        raise _fail(f"{folder} is not a case folder (no case.json)")
+    try:
+        the_case = Case.at(folder)
+        profiles = load_profiles(_profiles_dir(config if config is not None
+                                               else _doctor.default_config_dir()))
+        q = qmod.record_answer(the_case, qid, value, profiles, tz_alias=tz)
+    except qmod.AnswerError as e:
+        raise _fail(str(e))
+    except (ValueError, OSError) as e:  # LayoutError, unreadable folder
+        raise _fail(f"{folder}: {e}")
+    shown = "[password given: not stored]" if q["kind"] == "archive" else q["answer"]
+    # No custody line here: the run that applies the answer records answer_applied (with its
+    # activity seq) in-process, so custody's hash chain keeps a single writer.
+    typer.echo(f"{q['id']} answered: {shown}")
+    if q["kind"] == "archive":
+        _say("the password is used by the next `dfir run` (archives are unpacked at intake); it is "
+             "passed to 7-Zip on its command line and may be visible to process monitoring while "
+             "unpacking")
+    else:
+        _say("the answer is applied by the run in progress, or by the next `dfir run`")
 
 
 @app.command()

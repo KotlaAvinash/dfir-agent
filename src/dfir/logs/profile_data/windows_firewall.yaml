@@ -1,0 +1,17 @@
+name: windows_firewall
+title: Windows Firewall log (pfirewall.log)
+family: windows
+category: network
+format: w3c
+required_keys: [date, time, action, src-ip, dst-ip]
+path_hints: [pfirewall, firewall]
+ts_spec: w3c
+naive_ts: true
+fields:
+  ts: {sources: [date, time], parse: join}
+  src_ip: src-ip
+  dst_ip: dst-ip
+  object_path: path
+  action: action
+  event_type: protocol
+  message: info

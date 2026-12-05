@@ -1,0 +1,4 @@
+time,login,proto,url,action,appname,reqsize,respsize,urlcat,cip,sip,reqmethod,respcode,ua,location,dept,devicehostname
+Fri Sep 18 04:17:00 2020,alice@example.test,HTTPS,example.test/index.html,Allowed,General Browsing,512,20480,Technology,10.0.0.5,203.0.113.9,GET,200,Mozilla/5.0,HQ,Finance,DESKTOP-TEST01
+Fri Sep 18 04:17:05 2020,alice@example.test,HTTPS,example.test/app.js,Allowed,General Browsing,300,9000,Technology,10.0.0.5,203.0.113.9,GET,200,Mozilla/5.0,HQ,Finance,DESKTOP-TEST01
+Fri Sep 18 04:18:40 2020,bob@example.test,HTTP,bad.example.test/drop.exe,Blocked,Unknown,200,0,Malware Sites,10.0.0.6,198.51.100.7,GET,403,curl/7.70,HQ,IT,LAPTOP-TEST02

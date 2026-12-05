@@ -1,0 +1,9 @@
+name: windows_evtx
+title: Windows event logs (EVTX)
+family: windows
+category: eventlogs
+# Built-in pseudo-profile: loose .evtx files are recognised by their magic bytes, never scored.
+# They are grouped per top-level folder and parsed by the evtx_logs playbook (Dissect + Hayabusa).
+format: evtx
+group: per_folder
+fields: {}

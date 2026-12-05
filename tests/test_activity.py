@@ -146,7 +146,16 @@ def test_output_file_picklable_and_to_dict():
     o = OutputFile("/a/b.csv", "/a", "b.csv", "csv", 3, "ab", 2)
     assert pickle.loads(pickle.dumps(o)) == o
     assert o.to_dict() == {"path": "/a/b.csv", "folder": "/a", "file": "b.csv", "format": "csv",
-                           "size_bytes": 3, "sha256": "ab", "rows": 2}
+                           "size_bytes": 3, "sha256": "ab", "rows": 2, "md5": None}
+
+
+def test_describe_file_has_md5(tmp_path):
+    f = tmp_path / "x.bin"
+    data = b"md5 me" * 400_000
+    f.write_bytes(data)
+    d = describe_file(f, "bin")
+    assert d.md5 == hashlib.md5(data).hexdigest() and d.sha256 == hashlib.sha256(data).hexdigest()
+    assert d.to_dict()["md5"] == d.md5
 
 
 def test_new_run_id_suffix():

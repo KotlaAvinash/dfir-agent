@@ -1,0 +1,8 @@
+name: generic_jsonl
+title: Unrecognised JSON lines
+family: generic
+category: other
+format: jsonl
+generic: true
+fields:
+  message: [message, msg, log]

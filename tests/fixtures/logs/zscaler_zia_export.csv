@@ -1,0 +1,4 @@
+Transaction Time,User,Department,Location,URL,Policy Action,Client IP,Server IP,URL Category,Protocol,Bytes
+2020-09-18 04:17:00,alice@example.test,Finance,HQ,https://example.test/index.html,Allowed,10.0.0.5,203.0.113.9,Technology,HTTPS,20992
+2020-09-18 04:17:05,alice@example.test,Finance,HQ,https://example.test/app.js,Allowed,10.0.0.5,203.0.113.9,Technology,HTTPS,9300
+2020-09-18 04:18:40,bob@example.test,IT,HQ,http://bad.example.test/drop.exe,Blocked,10.0.0.6,198.51.100.7,Malware Sites,HTTP,200

@@ -306,6 +306,7 @@ def test_evtx_extract_writes_into_extract_dir(tmp_path, monkeypatch):
             (row,) = list(csv.DictReader(fh))
         assert row["path_in_image"] == "C:/Windows/System32/winevt/Logs/Security.evtx"
         assert row["status"] == "done" and len(row["sha256"]) == 64 and row["size_bytes"] == "8"
+        assert row["md5"] == __import__("hashlib").md5(b"EVTXDATA").hexdigest()
         assert any(o.file == "index_part.csv" for o in out.outputs)
         # a rerun over the read-only copy works and does not duplicate the index row
         out2 = DissectEvtxExtract().run(item, ctx)

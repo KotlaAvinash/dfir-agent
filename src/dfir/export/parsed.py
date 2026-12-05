@@ -22,6 +22,7 @@ from typing import Callable
 from dfir.activity import OutputFile, describe_file
 from dfir.case import Case
 from dfir.intake.manifest import Manifest
+from dfir.pathsafe import RESERVED
 from dfir.report.markdown import _csv_safe
 from dfir.settings import DEFAULT_ARTIFACT_CATEGORIES, DEFAULT_CATEGORY_FAMILIES, Settings
 
@@ -31,8 +32,7 @@ _FIXED = ["ts_utc", "host", "user", "event_type", "process", "pid", "parent_proc
           "dst_ip", "object_path", "action", "message"]
 _TS = "strftime({c} AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%S.%fZ')"
 _UNSAFE = re.compile(r"[^A-Za-z0-9._ -]+")
-_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
-             *(f"lpt{i}" for i in range(1, 10))}
+_RESERVED = RESERVED
 
 
 def categorise(artifact: str | None, settings: Settings | None = None) -> tuple[str, str]:
@@ -46,8 +46,36 @@ def categorise(artifact: str | None, settings: Settings | None = None) -> tuple[
         k = key.lower()
         if (name == k or name.startswith(k + ".")) and len(k) > len(best):
             best = k
-    category = next((v for key, v in cats.items() if key.lower() == best), "other") if best else "other"
+    if best:
+        category = next(v for key, v in cats.items() if key.lower() == best)
+    else:  # a log source's artifact is its profile name: use the profile's category
+        category = _profile_categories(getattr(settings, "log_profiles_dir", None)).get(name, "other")
     return category, fams.get(category, "other")
+
+
+_PROFILE_CATS: dict[tuple, dict[str, str]] = {}
+
+
+def _profile_categories(user_dir) -> dict[str, str]:
+    """{lower-cased profile name: category} for the built-in profiles plus ``user_dir``'s; cached
+    until a profile file in ``user_dir`` changes."""
+    stamp: tuple = (str(user_dir),)
+    try:
+        if user_dir is not None and Path(user_dir).is_dir():
+            stamp += tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size)
+                           for p in sorted(Path(user_dir).iterdir()) if p.suffix.lower() in (".yaml", ".yml"))
+    except OSError:
+        pass
+    got = _PROFILE_CATS.get(stamp)
+    if got is None:
+        try:
+            from dfir.logs.profiles import load_profiles
+            got = {n.lower(): p.category for n, p in load_profiles(user_dir).by_name.items()}
+        except Exception:  # noqa: BLE001 - categorising must never fail an export
+            got = {}
+        _PROFILE_CATS.clear()  # one live entry is enough
+        _PROFILE_CATS[stamp] = got
+    return got
 
 
 def _safe(name: object, fallback: str = "unknown") -> str:
@@ -332,12 +360,12 @@ def export_timeline(con, case: Case, manifest: Manifest,
 def write_parsed_index(case: Case, files: list[OutputFile]) -> OutputFile:
     """``03_parsed/_index.csv``: one line per parsed CSV with its source, size in rows and hash."""
     out = _AtomicCsv(case.parsed_dir / "_index.csv",
-                     ["evidence_id", "label", "category", "artifact", "path", "rows", "sha256", "tool"])
+                     ["evidence_id", "label", "category", "artifact", "path", "rows", "sha256", "md5", "tool"])
     try:
         for f in files:
             rel = Path(f.path).relative_to(case.parsed_dir.resolve()).as_posix()
             out.write([getattr(f, "evidence_id", ""), getattr(f, "label", ""), getattr(f, "category", ""),
-                       getattr(f, "artifact", ""), rel, f.rows, f.sha256, getattr(f, "tool", "")])
+                       getattr(f, "artifact", ""), rel, f.rows, f.sha256, f.md5 or "", getattr(f, "tool", "")])
     except BaseException:
         out.abort()
         raise

@@ -58,18 +58,106 @@ def _is_cloudtrail(data: bytes) -> bool:
     )
 
 
-def _is_text(data: bytes) -> bool:
-    if not data:
-        return False
+def _printable_ratio(text: str) -> float:
+    if not text:
+        return 0.0
+    ok = sum(1 for c in text if c != "\ufffd" and (c.isprintable() or c in "\t\n\r"))
+    return ok / len(text)
+
+
+def detect_encoding(head: bytes) -> str | None:
+    """Sniff the text encoding of ``head``; None when it does not look like text."""
+    if not head:
+        return None
+    if head[:3] == codecs.BOM_UTF8:
+        return "utf-8-sig"
+    if head[:2] == codecs.BOM_UTF16_LE:
+        return "utf-16-le"
+    if head[:2] == codecs.BOM_UTF16_BE:
+        return "utf-16-be"
+    sample = head[:4096]
+    n = len(sample) // 2
+    if n >= 4:
+        odd_nul = sample[1:2 * n:2].count(0) / n
+        even_nul = sample[0:2 * n:2].count(0) / n
+        for enc, frac, other in (("utf-16-le", odd_nul, even_nul), ("utf-16-be", even_nul, odd_nul)):
+            if frac >= 0.30 and frac > other:
+                # NUL alternation alone is not enough: binary arrays have it too.
+                if _printable_ratio(sample[:2 * n].decode(enc, errors="replace")) >= 0.95:
+                    return enc
     try:
         # final=False tolerates a multibyte char cut by the read boundary.
-        text = codecs.getincrementaldecoder("utf-8")().decode(data, final=False)
+        text = codecs.getincrementaldecoder("utf-8")().decode(head, final=False)
     except UnicodeDecodeError:
+        text = None
+    if text:
+        if _printable_ratio(text) >= 0.95:
+            return "utf-8"
+        return None
+    if _printable_ratio(head.decode("cp1252", errors="replace")) >= 0.95:
+        return "cp1252"
+    return None
+
+
+def _decode(head: bytes, enc: str) -> str:
+    return head.decode(enc, errors="replace").lstrip("\ufeff")
+
+
+# A dotted/slashed date needs a 4-digit year (plausible 19xx/20xx) and must not be part of a
+# longer digit/dot run (IPv4 addresses, version strings). 2-digit years only count with a time.
+_DATE_RE = re.compile(
+    r"(?<![\d.])\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?![\d]|\.\d)"
+    r"|(?<![\d.])\d{1,2}[-/.]\d{1,2}[-/.](?:19|20)\d{2}(?![\d]|\.\d)"
+    r"|(?<![\d.:])\d{1,2}:\d{2}(?::\d{2})?(?![\d:])"
+    r"|(?<![\d.])\d{1,2}/[a-z]{3}/\d{4}[: ]\d{2}:\d{2}:\d{2}"  # CLF / Apache
+    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b",
+    re.IGNORECASE,
+)
+_EPOCH_RE = re.compile(r"(?<![\d.])(\d{10}|\d{13})(?:\.\d+)?(?!\d|\.\d)")  # Zeek: 1600000000.123456
+_EPOCH_MIN, _EPOCH_MAX = 946684800, 4102444800  # 2000-01-01 .. 2100-01-01
+
+
+def _line_has_time(line: str) -> bool:
+    if _DATE_RE.search(line):
+        return True
+    for m in _EPOCH_RE.finditer(line):
+        v = int(m.group(1))
+        if len(m.group(1)) == 13:
+            v //= 1000
+        if _EPOCH_MIN <= v < _EPOCH_MAX:
+            return True
+    return False
+_LOG_EXTS = {".log", ".csv", ".json", ".jsonl"}
+
+
+def _classify_text(text: str, path: Path) -> str:
+    head = text[:2048]
+    low = head.lower()
+    if ("created by accessdata" in low and "ftk" in low and "imager" in low) or "ewfacquire" in low:
+        return "imaging_log"
+    first = next((ln for ln in text.splitlines() if ln.strip()), "").lower()
+    if (
+        "filename" in first and "full path" in first and "size" in first
+        and any(w in first for w in ("created", "modified", "accessed"))
+    ):
+        return "ftk_listing"
+    if path.suffix.lower() in _LOG_EXTS:
+        return "text_log"
+    lines = [ln for ln in text.splitlines() if ln.strip()][:200]
+    if lines and sum(1 for ln in lines if _line_has_time(ln)) / len(lines) < 0.5:
+        return "text_document"
+    return "text_log"
+
+
+def _raw_segment_of(path: Path) -> bool:
+    """True for ``name.002``… when ``name.001`` exists and is a raw disk."""
+    suf = path.suffix
+    if not (len(suf) == 4 and suf[1:].isdigit() and int(suf[1:]) >= 2):
         return False
-    if not text:
+    first = path.with_suffix(".001")
+    if not first.is_file():
         return False
-    ok = sum(1 for c in text if c.isprintable() or c in "\t\n\r")
-    return ok / len(text) >= 0.95
+    return _identify(first).kind == "raw_disk"
 
 
 def identify(path: Path) -> Identification:
@@ -91,6 +179,9 @@ def _identify(path: Path) -> Identification:
 
     with open(path, "rb") as f:
         head = f.read(32)
+
+        if _raw_segment_of(path):
+            return Identification("raw_segment", False, ["raw continuation segment"])
 
         # Specific container / file signatures first.
         if head[:8] in EWF_MAGICS:
@@ -125,6 +216,9 @@ def _identify(path: Path) -> Identification:
                 sniffed = b""
             if sniffed and _is_cloudtrail(sniffed):
                 return Identification("cloudtrail_json", False, ["gzip"])
+            genc = detect_encoding(sniffed[:TEXT_SNIFF])
+            if genc:
+                return Identification("text_log", False, ["gzip", f"encoding:{genc}"])
             return Identification("archive", False, ["gzip"])
 
         # Memory images with their own headers.
@@ -157,6 +251,8 @@ def _identify(path: Path) -> Identification:
 
     if _is_cloudtrail(sniffed):
         return Identification("cloudtrail_json")
-    if _is_text(sniffed[:TEXT_SNIFF]):
-        return Identification("text_log")
+    enc = detect_encoding(sniffed[:TEXT_SNIFF])
+    if enc:
+        kind = _classify_text(_decode(sniffed[:TEXT_SNIFF], enc), path)
+        return Identification(kind, False, [f"encoding:{enc}"])
     return Identification("unknown")

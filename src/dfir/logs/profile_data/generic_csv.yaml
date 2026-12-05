@@ -1,0 +1,8 @@
+name: generic_csv
+title: Unrecognised delimited text
+family: generic
+category: other
+format: csv
+generic: true
+min_fields: 2
+fields: {}

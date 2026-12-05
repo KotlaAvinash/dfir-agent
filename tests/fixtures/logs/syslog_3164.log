@@ -1,0 +1,4 @@
+Sep 18 04:17:00 web01 kernel: [12345.678] eth0: link up
+Sep 18 04:17:10 web01 CRON[2201]: (root) CMD (run-parts /etc/cron.hourly)
+Sep 18 04:18:02 web01 postfix/smtpd[881]: connect from unknown[203.0.113.9]
+Sep 18 04:19:15 web01 systemd[1]: Started Daily apt download activities.

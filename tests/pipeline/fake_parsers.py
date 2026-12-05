@@ -137,3 +137,45 @@ class IndexParser:
             "path_in_image": f"C:/{f.name}", "extracted_path": str(f), "size_bytes": "4",
             "sha256": "ab" * 32, "status": "done", "reason": "", "step": "ignored"}])
         return StepOutput("done", None, {"extracted_index": str(ctx.work_dir / "index_part.csv")}, [])
+
+
+@register
+class AnswerHookParser:
+    """Answers an analyst question while the run is on (env DFIR_TEST_ANSWER=QID=value)."""
+    name = "answer_hook"
+
+    def run(self, item, ctx):
+        import os
+        from pathlib import Path
+
+        from dfir import questions
+        from dfir.case import Case
+        from dfir.logs.profiles import load_profiles
+
+        qid, _, value = os.environ["DFIR_TEST_ANSWER"].partition("=")
+        questions.record_answer(Case(Path(ctx.case_dir)), qid, value, load_profiles())
+        return StepOutput("done", None, {}, [])
+
+
+@register
+class FakeEvtxParse:
+    """The real ``evtx_parse`` step with a fake EVTX reader (a real EVTX cannot be built as a tiny fixture)."""
+    name = "fake_evtx_parse"
+
+    def run(self, item, ctx):
+        from datetime import datetime, timezone
+
+        from dfir.parsers import evtx_files
+
+        class _Fake:
+            def __init__(self, fh, path=None):
+                self.fh = fh
+
+            def __iter__(self):
+                for i, eid in enumerate((4624, 4688)):
+                    yield {"Provider_Name": "Microsoft-Windows-Security-Auditing", "EventID": eid,
+                           "TimeCreated_SystemTime": datetime(2020, 9, 18, 4, 17 + i, 0, tzinfo=timezone.utc),
+                           "EventRecordID": 10 + i, "Channel": "Security", "Computer": "DC01.example.test"}
+
+        evtx_files.Evtx = _Fake
+        return evtx_files.EvtxFiles().run(item, ctx)

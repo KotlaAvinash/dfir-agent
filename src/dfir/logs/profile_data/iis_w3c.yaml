@@ -1,0 +1,19 @@
+name: iis_w3c
+title: Microsoft IIS W3C access log
+family: iis
+category: web
+format: w3c
+required_keys: [date, time, cs-method, cs-uri-stem]
+any_keys: [c-ip, sc-status, s-ip]
+path_hints: [inetpub, w3svc, iis, u_ex]
+ts_spec: w3c
+fields:
+  ts: {sources: [date, time], parse: join}
+  host: s-computername
+  user: cs-username
+  src_ip: c-ip
+  dst_ip: s-ip
+  object_path: cs-uri-stem
+  action: cs-method
+  event_type: sc-status
+  message: cs-uri-query

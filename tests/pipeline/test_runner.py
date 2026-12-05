@@ -109,8 +109,13 @@ def test_item_without_playbook_has_no_steps(env):
 def test_default_playbook_loads():
     pb = load_playbook("windows_disk")
     assert [s.id for s in pb.steps] == ["hash", "dissect_evtx_extract", "extract_triage", "dissect_windows",
-                                       "hayabusa"]
+                                       "hayabusa", "media_hash", "listing_check"]
     assert pb.steps[4].needs == ["dissect_evtx_extract"]
+    mh = pb.steps[5]  # verified after parsing, only when the image has an acquisition log
+    assert (mh.needs, mh.after, mh.when, mh.timeout_s) == (
+        ["hash"], ["dissect_windows", "extract_triage"], "acquisition_log", None)
+    lc = pb.steps[6]
+    assert (lc.needs, lc.after, lc.when) == ([], ["extract_triage"], "acquisition_listing")
     assert pb.steps[0].timeout_s is None  # hashing a huge image is never killed
     assert pb.steps[1].timeout_s == runner.USE_SETTINGS
     import dfir.parsers  # noqa: F401
@@ -252,7 +257,8 @@ def test_step_records_outputs_and_tool_log(env):
     start = [r for r in recs if r["kind"] == "step_started" and r["action"] == "ok"][0]
     assert start["phase"] == "examination" and start["actor"] == "tool:logging_parser"
     assert start["status"] == "started" and start["evidence_id"] == "E001"
-    assert start["inputs"] == [{"path": str(ev), "evidence_id": "E001", "sha256": None}]
+    assert start["inputs"] == [{"path": str(ev), "evidence_id": "E001", "sha256": None,
+                               "md5": None}]
     fin = _fin(recs, "ok")[0]
     assert fin["action_id"] == start["seq"] and fin["status"] == "done"
     assert fin["tool"] == "fake-log" and fin["tool_version"] == "2.0"
@@ -492,3 +498,213 @@ def test_extracted_index_declared_point_in_time(env):
     recs = [json.loads(l) for l in case.activity_path.read_text(encoding="utf-8").splitlines()]
     idx = [o for r in recs if r.get("action") == "extracted_index" for o in r["outputs"]]
     assert len(idx) == 2 and all(o.get("point_in_time") for o in idx)
+
+
+def test_when_key_skips_step(env, tmp_path):
+    case, manifest, settings, con, pbdir, _ = env
+    _add_item(manifest, tmp_path, "E002")
+    manifest.items[1].acquisition_log = str(tmp_path / "log.txt")
+    _write_raw_pb(pbdir, "t", "  - {id: a, parser: ok_parser}\n"
+                              "  - {id: b, parser: ok_parser, needs: [a], when: acquisition_log}\n"
+                              "  - {id: c, parser: after_parser, needs: [b]}\n")
+    recs = {(r.evidence_id, r.step_id): r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs[("E001", "b")].status == "skipped"
+    assert recs[("E001", "b")].notes == ["condition not met: acquisition_log"]
+    assert recs[("E001", "c")].status == "skipped"  # a dependent of a skipped step is skipped too
+    assert recs[("E002", "b")].status == "done" and recs[("E002", "c")].status == "done"
+    # a skipped step is decided again on the next run: the log has arrived meanwhile
+    manifest.items[0].acquisition_log = "x.txt"
+    again = {(r.evidence_id, r.step_id): r for r in run_pipeline(case, manifest, settings, con)}
+    assert again[("E001", "b")].status == "done" and again[("E001", "c")].status == "done"
+
+
+def test_when_key_validated(tmp_path):
+    import pytest
+    (tmp_path / "bad.yaml").write_text("name: bad\nsteps:\n  - {id: a, parser: p, when: 5}\n",
+                                       encoding="utf-8")
+    with pytest.raises(ValueError, match="when"):
+        load_playbook("bad", dirs=[tmp_path])
+    (tmp_path / "ok.yaml").write_text("name: ok\nsteps:\n  - {id: a, parser: p}\n", encoding="utf-8")
+    assert load_playbook("ok", dirs=[tmp_path]).steps[0].when is None
+
+
+
+
+def test_mismatch_limitation_and_custody(env, tmp_path):
+    from dfir.intake.acquisition import acquisition_limitations
+    case, manifest, settings, con, pbdir, ev = env
+    data = b"raw image content " * 1000
+    ev.write_bytes(data)
+    it = manifest.items[0]
+    it.kind, it.size = "raw_disk", len(data)
+    it.acquisition_log = str(tmp_path / "img.dd.txt")
+    it.acquisition_hashes = {"md5": "0" * 32, "sha1": hashlib.sha1(data).hexdigest()}
+    it.label = "E001_HOST1"
+    _write_pb(pbdir, "t", [("media_hash", "media_hash", [])])
+    recs = run_pipeline(case, manifest, settings, con)
+    assert recs[0].status == "done"
+    assert it.media_md5 == hashlib.md5(data).hexdigest() and it.media_sha256
+    assert it.acquisition_match == "mismatch"
+    assert Manifest.load(case.manifest_path).items[0].acquisition_match == "mismatch"
+    lims = acquisition_limitations(manifest)
+    assert len(lims) == 1 and "0" * 32 in lims[0] and it.media_md5 in lims[0]
+    rec = next(r for r in _custody(case) if r["action"] == "acquisition_verified")
+    assert rec["evidence_id"] == "E001" and rec["match"] == "mismatch"
+    assert rec["acquisition_hashes"] == it.acquisition_hashes
+    assert rec["media_hashes"]["md5"] == it.media_md5 and rec["tool"] == "dfir-media-hash"
+    # a matching log: match, no limitation
+    it.acquisition_hashes = {"md5": it.media_md5}
+    case.save_state("steps", {})
+    run_pipeline(case, manifest, settings, con)
+    assert it.acquisition_match == "match" and acquisition_limitations(manifest) == []
+
+
+def test_media_hash_off_is_pending_with_note(env, tmp_path):
+    from dfir.intake.acquisition import acquisition_limitations
+    case, manifest, settings, con, pbdir, ev = env
+    settings.media_hash = "off"
+    it = manifest.items[0]
+    it.kind = "raw_disk"
+    it.acquisition_log = "x.txt"
+    it.acquisition_hashes = {"md5": "0" * 32}
+    _write_pb(pbdir, "t", [("media_hash", "media_hash", [])])
+    recs = run_pipeline(case, manifest, settings, con)
+    assert recs[0].status == "skipped" and "media_hash: off" in recs[0].notes[0]
+    assert it.acquisition_match == "pending" and it.media_md5 is None
+    assert any("not verified" in l for l in acquisition_limitations(manifest))
+    settings.media_hash = "auto"  # the skipped step is decided again
+    ev.write_bytes(b"data")
+    recs = run_pipeline(case, manifest, settings, con)
+    assert recs[0].status == "done" and it.acquisition_match == "mismatch"
+
+
+def test_after_validated_and_cycles_rejected(tmp_path):
+    import pytest
+    (tmp_path / "a.yaml").write_text("name: a\nsteps:\n  - {id: x, parser: p, after: [nope]}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="after unknown step nope"):
+        load_playbook("a", dirs=[tmp_path])
+    (tmp_path / "b.yaml").write_text("name: b\nsteps:\n  - {id: x, parser: p, after: [y]}\n"
+                                     "  - {id: y, parser: p, needs: [x]}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="cycle"):
+        load_playbook("b", dirs=[tmp_path])
+    (tmp_path / "c.yaml").write_text("name: c\nsteps:\n  - {id: x, parser: p}\n"
+                                     "  - {id: y, parser: p, after: [x]}\n", encoding="utf-8")
+    assert load_playbook("c", dirs=[tmp_path]).steps[1].after == ["x"]
+
+
+def test_media_hash_runs_after_failed_parse_steps(env):
+    case, manifest, settings, con, pbdir, ev = env
+    data = b"raw image content " * 100
+    ev.write_bytes(data)
+    it = manifest.items[0]
+    it.kind, it.acquisition_log = "raw_disk", "log.txt"
+    it.acquisition_hashes = {"md5": hashlib.md5(data).hexdigest()}
+    _write_raw_pb(pbdir, "t", "  - {id: hash, parser: hash}\n"
+                              "  - {id: dissect_windows, parser: boom_parser}\n"
+                              "  - {id: extract_triage, parser: sleep2_parser}\n"
+                              "  - {id: media_hash, parser: media_hash, needs: [hash], "
+                              "after: [dissect_windows, extract_triage]}\n")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["dissect_windows"].status == "failed"
+    assert recs["media_hash"].status == "done"  # not skipped because a parse step failed
+    assert it.acquisition_match == "match"
+    # ordering: it started only after the slow extract_triage and the failing step finished
+    done = [r for r in _custody(case) if r["action"] == "parse"]
+    order = [r["args"][0] for r in done]
+    assert order.index("media_hash") > order.index("extract_triage")
+    assert order.index("media_hash") > order.index("dissect_windows")
+
+
+def test_media_hash_failure_is_noted_on_item(env):
+    case, manifest, settings, con, pbdir, ev = env
+    it = manifest.items[0]
+    it.kind, it.acquisition_log = "vmdk", "log.txt"  # not supported: the step fails
+    _write_pb(pbdir, "t", [("media_hash", "media_hash", [])])
+    recs = run_pipeline(case, manifest, settings, con)
+    assert recs[0].status == "failed"
+    assert "acquisition not verified: media hash failed" in it.notes
+    assert it.acquisition_match != "match"
+
+
+def _listing_env(env, tmp_path, listing_size="4"):
+    import csv
+    case, manifest, settings, con, pbdir, ev = env
+    it = manifest.items[0]
+    it.label = "E001_HOST1"
+    lst = tmp_path / "list.csv"
+    with open(lst, "w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["Filename", "Full Path", "Size", "Modified"])
+        w.writerow(["extract_triage.bin", "img.E01\\Partition 1\\NONAME [NTFS]\\[root]\\extract_triage.bin",
+                    listing_size, "x"])
+        w.writerow(["other.txt", "img.E01\\Partition 1\\NONAME [NTFS]\\[root]\\other.txt", "10", "x"])
+    _write_raw_pb(pbdir, "t", "  - {id: extract_triage, parser: index_parser}\n"
+                              "  - {id: listing_check, parser: listing_check, after: [extract_triage], "
+                              "when: acquisition_listing}\n")
+    return it, lst
+
+
+def test_listing_check_runs_through_runner_and_is_limitation_on_mismatch(env, tmp_path):
+    case, manifest, settings, con, pbdir, ev = env
+    it, lst = _listing_env(env, tmp_path, listing_size="9")
+    it.acquisition_listing = str(lst)
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    lc = recs["listing_check"]
+    assert lc.status == "partial"
+    assert any("FTK listing mismatch" in n for n in lc.notes) and any("not extracted" in n for n in lc.notes)
+    from dfir.report.markdown import _limitations
+    from types import SimpleNamespace
+    lims = _limitations(manifest, list(recs.values()), SimpleNamespace(status="done", error=None), 0, [])
+    assert any("listing_check" in l and "mismatch" in l for l in lims)
+
+
+def test_listing_check_clean_and_skipped_without_listing(env, tmp_path):
+    case, manifest, settings, con, pbdir, ev = env
+    it, lst = _listing_env(env, tmp_path, listing_size="4")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["listing_check"].status == "skipped"
+    assert recs["listing_check"].notes == ["condition not met: acquisition_listing"]
+    it.acquisition_listing = str(lst)
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["listing_check"].status == "done" and any("1 extracted file(s) compared" in n
+                                                          for n in recs["listing_check"].notes)
+
+
+def test_listing_arriving_later_is_compared_although_extraction_is_reused(env, tmp_path):
+    case, manifest, settings, con, pbdir, ev = env
+    it, lst = _listing_env(env, tmp_path, listing_size="9")
+    r1 = run_pipeline(case, manifest, settings, con)
+    assert {r.step_id: r.status for r in r1}["listing_check"] == "skipped"
+    it.acquisition_listing = str(lst)  # attached on a later run; extract_triage is done and reused
+    runs_before = sum(1 for r in _custody(case) if r["action"] == "parse" and r["args"][0] == "extract_triage")
+    r2 = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    runs_after = sum(1 for r in _custody(case) if r["action"] == "parse" and r["args"][0] == "extract_triage")
+    assert runs_after == runs_before  # extraction was reused, not redone
+    assert r2["listing_check"].status == "partial"
+    # unchanged pair: reused; a changed listing: compared again
+    r3 = run_pipeline(case, manifest, settings, con)
+    n3 = sum(1 for r in _custody(case) if r["action"] == "parse" and r["args"][0] == "listing_check")
+    assert n3 == 1
+    lst.write_text(lst.read_text(encoding="utf-8").replace(",9,", ",4,"), encoding="utf-8")
+    r4 = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert r4["listing_check"].status == "done"
+    # the extraction runs again (its input changed): the comparison follows it
+    case.save_state("steps", {"E001": {k: v for k, v in case.load_state("steps")["E001"].items()
+                                      if k != "extract_triage"}})
+    run_pipeline(case, manifest, settings, con)
+    n5 = sum(1 for r in _custody(case) if r["action"] == "parse" and r["args"][0] == "listing_check")
+    assert n5 == 3
+
+
+def test_hash_outputs_redescribes_missing_md5(tmp_path):
+    import hashlib
+    from dfir.activity import OutputFile
+    from dfir.pipeline.base import StepOutput
+    from dfir.pipeline.runner import _hash_outputs
+    f = tmp_path / "o.txt"
+    f.write_bytes(b"data")
+    out = StepOutput(status="ok")
+    out.outputs = [OutputFile(str(f), str(tmp_path), "o.txt", "text", 4, "stale-sha")]
+    _hash_outputs(out)
+    assert out.outputs[0].md5 == hashlib.md5(b"data").hexdigest()
+    assert out.outputs[0].sha256 == hashlib.sha256(b"data").hexdigest()

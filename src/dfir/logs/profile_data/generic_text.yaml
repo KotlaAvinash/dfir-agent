@@ -1,0 +1,8 @@
+name: generic_text
+title: Unrecognised text log
+family: generic
+category: other
+format: text
+generic: true
+fields:
+  message: message

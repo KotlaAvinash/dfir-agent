@@ -101,6 +101,21 @@ def test_report_excludes_rejected_and_lists_limitations(case, con):
     assert rows[0]["finding_ids"]
 
 
+def test_limitations_roll_up_unsupported_per_kind_and_skip_listed():
+    from dfir.report.markdown import _limitations
+    items = [EvidenceItem(f"E{n:03d}", Path(f"C:/x/f{n}.bin"), kind="unknown", status="unsupported")
+             for n in range(1, 6)]
+    items += [EvidenceItem("E010", Path("C:/x/readme.txt"), kind="text_document", status="listed"),
+              EvidenceItem("E011", Path("C:/x/p.zip"), kind="archive", status="unpacked"),
+              EvidenceItem("E012", Path("C:/x/one.dat"), kind="mystery", status="unsupported", notes=["n"]),
+              EvidenceItem("E013", Path("C:/x/k.img"), kind="raw_disk", status="encrypted", notes=["bl"])]
+    lims = _limitations(Manifest(items), [], AgentResult("done", "x", 1), 0, [])
+    assert "5 files of kind unknown unsupported (see the evidence register)" in lims
+    assert any(l.startswith("Evidence E012 (one.dat) unsupported") for l in lims)
+    assert any(l.startswith("Evidence E013") and "encrypted" in l for l in lims)
+    assert len(lims) == 3  # nothing for the listed text document or the unpacked archive
+
+
 def test_ordering_by_severity_then_ts(case, con):
     _finding(con, "Low one", [1], severity="low")
     _finding(con, "Crit late", [1], severity="critical")

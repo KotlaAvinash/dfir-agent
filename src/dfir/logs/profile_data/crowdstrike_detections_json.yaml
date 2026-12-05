@@ -1,0 +1,16 @@
+name: crowdstrike_detections_json
+title: CrowdStrike detections (JSON)
+family: crowdstrike
+category: edr
+format: json_array
+required_keys: ["detection_id|composite_id", "created_timestamp|first_behavior"]
+any_keys: [device.hostname, hostinfo.hostname, behaviors, max_severity_displayname]
+path_hints: [crowdstrike, falcon, detection]
+ts_spec: iso8601
+fields:
+  ts: {sources: [created_timestamp, first_behavior]}
+  host: [device.hostname, hostinfo.hostname]
+  src_ip: [device.local_ip, device.external_ip]
+  action: status
+  event_type: max_severity_displayname
+  message: [behaviors, max_severity_displayname]

@@ -1,0 +1,7 @@
+#Software: Microsoft Internet Information Services 10.0
+#Version: 1.0
+#Date: 2020-09-18 00:00:00
+#Fields: date time s-ip cs-method cs-uri-stem cs-uri-query s-port cs-username c-ip cs(User-Agent) sc-status sc-substatus sc-win32-status time-taken
+2020-09-18 04:17:00 10.0.0.2 GET /index.html - 80 - 203.0.113.9 Mozilla/5.0 200 0 0 15
+2020-09-18 04:17:05 10.0.0.2 POST /login.aspx - 80 alice 203.0.113.9 Mozilla/5.0 302 0 0 31
+2020-09-18 04:17:09 10.0.0.2 GET /admin/config.php id=1 80 - 198.51.100.7 curl/7.70 404 0 2 5

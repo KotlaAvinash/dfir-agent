@@ -126,12 +126,24 @@ def _limitations(manifest, step_records, lead, rejected, extra) -> list[str]:
     out = []
     for s in step_records:
         if s.status in ("failed", "partial", "skipped"):
+            if s.status == "skipped" and any(n.startswith("condition not met") for n in s.notes):
+                continue  # a step that does not apply (e.g. no acquisition log): not a limitation
             notes = "; ".join(s.notes) if s.notes else "no details"
             out.append(f"Step {s.step_id} on {s.evidence_id} {s.status}: {notes}")
+    unsupported: dict[str, list] = {}
     for it in manifest.items:
-        if it.status in ("unsupported", "encrypted"):
+        if it.status == "unsupported":
+            unsupported.setdefault(it.kind or "unknown", []).append(it)
+        elif it.status == "encrypted":
             notes = "; ".join(it.notes) if it.notes else "no details"
             out.append(f"Evidence {it.evidence_id} ({it.path.name}) {it.status}: {notes}")
+    for kind, its in unsupported.items():
+        if len(its) == 1:
+            it = its[0]
+            notes = "; ".join(it.notes) if it.notes else "no details"
+            out.append(f"Evidence {it.evidence_id} ({it.path.name}) {it.status}: {notes}")
+        else:
+            out.append(f"{len(its)} files of kind {kind} unsupported (see the evidence register)")
     if rejected:
         out.append(f"{rejected} finding(s) rejected by the deterministic verifier (cited events missing or absent).")
     if lead.status != "done":

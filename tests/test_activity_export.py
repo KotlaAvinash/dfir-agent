@@ -14,7 +14,7 @@ from dfir.activity_export import (
 
 CSV_COLS = ["seq", "run_id", "action_id", "ts_start", "ts_end", "duration_s", "phase", "kind", "actor",
             "action", "evidence_id", "tool", "tool_version", "status", "command", "output_path",
-            "output_folder", "output_file", "format", "size_bytes", "sha256", "rows", "error", "message"]
+            "output_folder", "output_file", "format", "size_bytes", "sha256", "md5", "rows", "error", "message"]
 
 
 def _populate(case_dir):
@@ -68,7 +68,7 @@ def test_export_md_sections_in_phase_order(tmp_path):
                      "## 5. Reporting", "## System"]
     assert text.count("| Time (UTC) | Actor | Action | Evidence | Status | Duration | Outputs |") >= 4
     exam = text.split("## 3. Examination", 1)[1].split("## 4.", 1)[0]
-    assert "a.jsonl · jsonl<br>" in exam and "b.csv · csv" in exam and "tool:hayabusa" in exam
+    assert "a.jsonl · jsonl · md5 " in exam and "b.csv · csv" in exam and "tool:hayabusa" in exam
     ident = text.split("## 1. Identification", 1)[1].split("## 2.", 1)[0]
     assert "ident\\|fy x" in ident  # _cell escaping: pipe escaped, newline flattened
     sysw = text.split("## System", 1)[1]
@@ -102,6 +102,25 @@ def test_inventory_finds_unlogged_file(tmp_path):
     assert found[0].format == "txt" and found[0].undeclared is True and found[0].sha256
     assert found[0].to_dict()["undeclared"] is True
     assert "undeclared" not in describe_file(f1, "jsonl").to_dict()
+
+
+def test_activity_export_shows_md5(tmp_path):
+    import json
+    (tmp_path / "logs").mkdir()
+    out = {"path": "C:/c/f.txt", "folder": "C:/c", "file": "f.txt", "format": "text", "size_bytes": 1,
+           "sha256": "0" * 64, "md5": "1" * 32, "rows": None}
+    old = dict(out, path="C:/c/old.txt", file="old.txt")
+    del old["md5"]  # an old record without md5 still exports
+    rec = {"seq": 1, "action_id": 1, "run_id": "r", "ts_start": "t", "ts_end": "t", "duration_s": 0,
+           "phase": "reporting", "kind": "artifact_written", "actor": "a", "action": "x", "outputs": [out, old],
+           "status": "done"}
+    (tmp_path / "logs" / "activity.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    export_csv(tmp_path, tmp_path / "a.csv")
+    with open(tmp_path / "a.csv", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [r["md5"] for r in rows] == ["1" * 32, ""]
+    export_md(tmp_path, tmp_path / "a.md")
+    assert "md5 " + "1" * 32 in (tmp_path / "a.md").read_text(encoding="utf-8")
 
 
 def test_large_log_streams_with_correct_counts(tmp_path):
@@ -152,3 +171,14 @@ def test_symlinks_skipped_by_zip_and_inventory(tmp_path, monkeypatch):
         assert "logs/link.txt" not in z.namelist()
     found = inventory_undeclared(tmp_path, logged_paths(read_activity(tmp_path)))
     assert {o.file for o in found} == {"z.zip"}
+
+
+def test_inventory_never_hashes_archive_secrets(tmp_path):
+    sec = tmp_path / "_system" / "state" / "secrets"
+    sec.mkdir(parents=True)
+    (sec / "Q001").write_text("synthetic-pass", encoding="utf-8")
+    (tmp_path / "_system" / "state" / "questions.lock").write_text("x", encoding="utf-8")
+    (tmp_path / "other.bin").write_bytes(b"x")
+    found = inventory_undeclared(tmp_path, set())
+    names = {o.path.replace("\\", "/").rsplit("/", 1)[-1] for o in found}
+    assert "other.bin" in names and "Q001" not in names and "questions.lock" not in names

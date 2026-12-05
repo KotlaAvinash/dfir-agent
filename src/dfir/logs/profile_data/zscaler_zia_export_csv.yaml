@@ -1,0 +1,20 @@
+name: zscaler_zia_export_csv
+title: Zscaler ZIA portal Insights export (CSV)
+family: zscaler
+category: proxy
+format: csv
+required_keys: [URL, "Policy Action|Action", Department, "Client IP|Source IP"]
+any_keys: [Transaction Time, Timestamp, Time]
+path_hints: [zscaler, zia]
+ts_spec: 'strptime:%Y-%m-%d %H:%M:%S|%m/%d/%Y %H:%M:%S|%m/%d/%Y %I:%M:%S %p|%Y-%m-%dT%H:%M:%SZ'
+naive_ts: true
+fields:
+  ts: {sources: [Transaction Time, Timestamp, Time]}
+  host: [Device Hostname, Device Name]
+  user: [User, Login]
+  src_ip: [Client IP, Source IP]
+  dst_ip: [Server IP, Destination IP]
+  object_path: URL
+  action: [Policy Action, Action]
+  event_type: [URL Category, Protocol]
+  message: URL

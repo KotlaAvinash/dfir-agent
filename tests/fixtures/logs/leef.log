@@ -1,0 +1,2 @@
+LEEF:1.0|Acme|Gateway|1.0|Login|devTime=Sep 18 2020 04:17:00	src=10.0.0.5	usrName=alice
+LEEF:1.0|Acme|Gateway|1.0|Logout|devTime=Sep 18 2020 04:30:00	src=10.0.0.5	usrName=alice

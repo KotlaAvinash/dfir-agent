@@ -20,9 +20,10 @@ from dfir.report.markdown import _cell, _csv_safe
 
 CSV_COLUMNS = ("seq", "run_id", "action_id", "ts_start", "ts_end", "duration_s", "phase", "kind", "actor",
                "action", "evidence_id", "tool", "tool_version", "status", "command", "output_path",
-               "output_folder", "output_file", "format", "size_bytes", "sha256", "rows", "error", "message")
+               "output_folder", "output_file", "format", "size_bytes", "sha256", "md5", "rows", "error", "message")
 _OUT_COLS = (("output_path", "path"), ("output_folder", "folder"), ("output_file", "file"),
-             ("format", "format"), ("size_bytes", "size_bytes"), ("sha256", "sha256"), ("rows", "rows"))
+             ("format", "format"), ("size_bytes", "size_bytes"), ("sha256", "sha256"), ("md5", "md5"),
+             ("rows", "rows"))
 _MD_HEADER = "| Time (UTC) | Actor | Action | Evidence | Status | Duration | Outputs |"
 _PHASE_LOG_NAMES = {"phase.log", "phase.jsonl"}
 
@@ -115,7 +116,8 @@ def export_md(case_dir: Path, out: Path) -> None:
         try:
             for r in read_activity(case_dir):
                 ph = r.get("phase") if r.get("phase") in PHASE_DIRS else "system"
-                outs = "<br>".join(f"{_cell(o.get('path'))} · {_cell(o.get('format'))}" for o in _outputs(r))
+                outs = "<br>".join(f"{_cell(o.get('path'))} · {_cell(o.get('format'))}"
+                                     + (f" · md5 {_cell(o.get('md5'))}" if o.get("md5") else "") for o in _outputs(r))
                 spools[ph].write("| " + " | ".join([
                     _cell(r.get("ts_start")), _cell(r.get("actor")), _cell(r.get("action")),
                     _cell(r.get("evidence_id")), _cell(r.get("status")), _cell(_dur(r.get("duration_s"))),
@@ -155,6 +157,8 @@ def _excluded(case_dir: Path, p: Path) -> bool:
     rel = p.relative_to(case_dir)
     if rel.as_posix() == "logs/activity.jsonl" or p.name.endswith(".duckdb.wal"):
         return True
+    if rel.as_posix().startswith("_system/state/secrets/") or p.name == "questions.lock":
+        return True  # archive passwords are never hashed or listed
     return rel.parts[0] == "logs" and p.name in _PHASE_LOG_NAMES
 
 

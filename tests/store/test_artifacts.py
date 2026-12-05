@@ -20,9 +20,25 @@ def test_load_artifact_index_replaces_rows(tmp_path):
     rows = con.execute("select path, hashes, extracted_path, recovered from artifacts "
                        "where evidence_id='E001' order by path").fetchall()
     assert [r[0] for r in rows] == ["C:/a", "C:/c"]
-    assert json.loads(rows[0][1]) == {"sha256": "bb"} and rows[0][2] == "x/C:/a" and rows[0][3] is False
+    assert json.loads(rows[0][1]) == {"sha256": "bb", "md5": ""} and rows[0][2] == "x/C:/a" and rows[0][3] is False
     load_artifact_index(con, idx, "E002")  # other evidence untouched by E001 reload
     assert con.execute("select count(*) from artifacts").fetchone()[0] == 4
+
+
+def test_extracted_index_has_md5(tmp_path):
+    import hashlib
+    from dfir.store.artifacts import copy_hashed
+    src = tmp_path / "s.bin"
+    src.write_bytes(b"hello")
+    sha, n, md5 = copy_hashed(src, tmp_path / "d" / "s.bin")
+    assert (sha, n, md5) == (hashlib.sha256(b"hello").hexdigest(), 5, hashlib.md5(b"hello").hexdigest())
+    assert INDEX_COLUMNS[INDEX_COLUMNS.index("sha256") + 1] == "md5"
+    con = open_store(tmp_path / "c.duckdb")
+    idx = tmp_path / "_index.csv"
+    write_index_part(idx, [dict(_row("C:/a", "s1"), md5="m5")])
+    load_artifact_index(con, idx, "E001")
+    h = con.execute("select hashes from artifacts").fetchone()[0]
+    assert json.loads(h) == {"sha256": "aa", "md5": "m5"}
 
 
 def test_delete_evidence_rows_clears_artifacts(tmp_path):

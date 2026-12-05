@@ -1,0 +1,4 @@
+{"Records": [
+  {"eventVersion": "1.08", "eventTime": "2020-09-18T04:17:00Z", "eventSource": "iam.amazonaws.com", "eventName": "CreateUser", "awsRegion": "us-east-1", "sourceIPAddress": "203.0.113.9", "userAgent": "aws-cli/2.0", "userIdentity": {"type": "IAMUser", "userName": "alice", "arn": "arn:aws:iam::111122223333:user/alice"}, "eventType": "AwsApiCall"},
+  {"eventVersion": "1.08", "eventTime": "2020-09-18T04:18:00Z", "eventSource": "s3.amazonaws.com", "eventName": "GetObject", "awsRegion": "us-east-1", "sourceIPAddress": "203.0.113.9", "userAgent": "aws-cli/2.0", "userIdentity": {"type": "IAMUser", "userName": "alice", "arn": "arn:aws:iam::111122223333:user/alice"}, "eventType": "AwsApiCall"}
+]}

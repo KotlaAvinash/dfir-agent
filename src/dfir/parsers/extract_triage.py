@@ -11,15 +11,12 @@ import re
 from pathlib import Path
 
 from dfir.activity import declare_file
-from dfir.export.parsed import _RESERVED
 from dfir.intake.manifest import EvidenceItem
 from dfir.parsers.dissect_windows import _close_all, _open_windows, _rel, _version
+from dfir.pathsafe import bad_path
 from dfir.pipeline.base import StepContext, StepOutput, register
 from dfir.store.artifacts import copy_hashed, stat_times, write_index_part
 
-_MAX_PATH = 259
-_MAX_DIR = 247  # Windows refuses to create a directory longer than this (8.3 name reserve)
-_ILLEGAL = set('<>:"|?*')
 _MAX_DEPTH = 40
 _HIVES = {"system", "software", "sam", "security", "default", "amcache.hve", "ntuser.dat",
           "usrclass.dat"}
@@ -107,21 +104,7 @@ def _cap(caps: dict[str, int], name: str) -> int | None:
     return caps.get("*")
 
 
-def _bad_path(dest: Path, rel: list[str]) -> str | None:
-    if len(str(dest)) > _MAX_PATH:
-        return f"destination path longer than {_MAX_PATH} characters ({len(str(dest))})"
-    if len(str(dest.parent)) > _MAX_DIR:
-        return (f"destination folder path longer than {_MAX_DIR} characters ({len(str(dest.parent))}); "
-                "Windows cannot create it")
-    for comp in rel:
-        bad = sorted(set(comp) & _ILLEGAL)
-        if bad:
-            return f"illegal character(s) {''.join(bad)} in {comp!r}"
-        if comp != comp.rstrip(" .") or comp in ("", ".", ".."):
-            return f"name {comp!r} ends in a dot or space (not valid on Windows)"
-        if comp.lower().split(".")[0].rstrip(" ") in _RESERVED:
-            return f"name {comp!r} is a reserved Windows device name"
-    return None
+_bad_path = bad_path  # shared rules live in dfir.pathsafe
 
 
 @register
@@ -211,11 +194,11 @@ class ExtractTriage:
                  "reason": f"size {size} bytes exceeds the extract cap of {cap} bytes"})
             return
         try:
-            sha, n = copy_hashed(node, dest)
+            sha, n, md5 = copy_hashed(node, dest)
         except Exception as e:  # noqa: BLE001 - one unreadable file must not stop the rest
             add({"path_in_image": in_image, "status": "failed", **times,
                  "reason": f"{type(e).__name__}: {e}"})
             return
         written.append(dest)
         add({"path_in_image": in_image, "extracted_path": _rel(dest, ctx.case_dir),
-             "size_bytes": n, "sha256": sha, "status": "done", **times})
+             "size_bytes": n, "sha256": sha, "md5": md5, "status": "done", **times})

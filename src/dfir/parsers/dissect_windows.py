@@ -146,7 +146,7 @@ def _extract_evtx(target, dest: Path, notes: list[str], written: list[Path] | No
                     if name is None:
                         notes.append(f"evtx {f.name!r} skipped: unsafe file name")
                         continue
-                    sha, size = copy_hashed(f, dest / name)
+                    sha, size, md5 = copy_hashed(f, dest / name)
                     n += 1
                     if written is not None:
                         written.append(dest / name)
@@ -154,7 +154,7 @@ def _extract_evtx(target, dest: Path, notes: list[str], written: list[Path] | No
                         index.append({
                             "path_in_image": "C:/Windows/System32/winevt/Logs/" + str(f.name),
                             "extracted_path": _rel(dest / name, base), "size_bytes": size,
-                            "sha256": sha, **stat_times(f), "status": "done", "reason": "",
+                            "sha256": sha, "md5": md5, **stat_times(f), "status": "done", "reason": "",
                             "step": "dissect_evtx_extract"})
                 except Exception as e:  # one unreadable log must not stop the rest
                     notes.append(f"evtx {f.name} not copied: {e}")

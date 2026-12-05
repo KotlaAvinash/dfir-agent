@@ -40,7 +40,8 @@ DEFAULT_CATEGORY_FAMILIES = {
     "execution": "execution_persistence", "persistence": "execution_persistence",
     "registry": "execution_persistence", "accounts": "execution_persistence",
     "filesystem": "filesystem", "browser": "browser", "edr": "edr", "proxy": "proxy",
-    "syslog": "linux_logs", "auth": "linux_logs", "web": "web", "cloud": "cloud", "other": "other",
+    "syslog": "linux_logs", "auth": "linux_logs", "web": "web", "cloud": "cloud",
+    "network": "other", "other": "other",
 }
 
 
@@ -58,10 +59,17 @@ class Settings:
     triage_targets: list[str] = field(default_factory=lambda: list(DEFAULT_TRIAGE_TARGETS))
     extract_max_bytes: dict[str, int] = field(
         default_factory=lambda: {"$MFT": 4294967296, "*": 2147483648})
+    log_json_array_max_bytes: int = 268435456
+    archive_max_total_bytes: int = 21474836480
+    archive_max_files: int = 200000
+    archive_max_ratio: int = 200
     artifact_categories: dict[str, str] = field(
         default_factory=lambda: dict(DEFAULT_ARTIFACT_CATEGORIES))
     category_families: dict[str, str] = field(
         default_factory=lambda: dict(DEFAULT_CATEGORY_FAMILIES))
+    max_open_questions: int = 10  # open analyst questions shown in full; the rest are rolled up
+    log_profiles_dir: Path | None = None  # user log profiles (config/log_profiles); None = built-ins only
+    media_hash: str = "auto"  # auto: hash the image content when an acquisition log is attached; off: skip
 
 
 def load_settings(path: Path) -> Settings:
@@ -75,4 +83,13 @@ def load_settings(path: Path) -> Settings:
         tools[name] = p if p.is_absolute() else root / p
     if data.get("cases_root"):
         data["cases_root"] = Path(str(data["cases_root"])).expanduser()
+    if data.get("log_profiles_dir"):
+        data["log_profiles_dir"] = Path(str(data["log_profiles_dir"])).expanduser()
+    else:
+        data["log_profiles_dir"] = path.parent / "log_profiles"
+    mh = data.get("media_hash", "auto")
+    mh = {False: "off", True: "auto"}.get(mh, mh)  # YAML reads a bare `off` as false
+    if mh not in ("auto", "off"):
+        raise ValueError(f"settings: media_hash must be auto or off, not {data['media_hash']!r}")
+    data["media_hash"] = mh
     return Settings(tools=tools, **data)

@@ -25,3 +25,16 @@ def test_repo_dissect_plugins_are_real_functions():
     for name in st.dissect_plugins_fast:
         found, _ = find_functions(name)
         assert any(f.name == name and f.output == "record" for f in found), name
+
+
+def test_media_hash_setting(tmp_path):
+    import pytest
+    (tmp_path / "config").mkdir()
+    f = tmp_path / "config/settings.yaml"
+    f.write_text("workers: 1\n")
+    assert load_settings(f).media_hash == "auto"
+    f.write_text("workers: 1\nmedia_hash: off\n")
+    assert load_settings(f).media_hash == "off"
+    f.write_text("workers: 1\nmedia_hash: sometimes\n")
+    with pytest.raises(ValueError, match="media_hash"):
+        load_settings(f)

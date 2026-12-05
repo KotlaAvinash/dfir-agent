@@ -1,0 +1,2 @@
+Sep 18 04:17:00 fw01 CEF:0|Acme|Gateway|1.0|100|Blocked connection|5|src=10.0.0.5 dst=203.0.113.9 spt=4444 dpt=443 rt=1600402620000 act=blocked suser=alice
+Sep 18 04:17:30 fw01 CEF:0|Acme|Gateway|1.0|101|Allowed connection|3|src=10.0.0.6 dst=198.51.100.7 spt=5555 dpt=80 rt=1600402650000 act=allowed suser=bob

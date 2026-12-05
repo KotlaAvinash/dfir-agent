@@ -1,0 +1,14 @@
+name: syslog_rfc5424
+title: Syslog (RFC 5424)
+family: syslog
+category: system
+format: syslog
+required_keys: [timestamp, host, program]
+path_hints: [syslog, messages]
+ts_spec: iso8601
+fields:
+  ts: timestamp
+  host: host
+  process: program
+  pid: pid
+  message: message

@@ -1,0 +1,6 @@
+Time,Entry Location,Entry,Enabled,Category,Profile,Description,Company,Image Path,Version,Launch String
+9/18/2020 4:17 AM,HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run,OneDrive,enabled,Logon,System-wide,Cloud storage,Microsoft Corporation,c:\program files\onedrive\onedrive.exe,20.1,"""C:\Program Files\OneDrive\OneDrive.exe"" /background"
+9/18/2020 4:20 AM,HKLM\SYSTEM\CurrentControlSet\Services,Updater,enabled,Services,System-wide,Updater service,Example Corp,c:\windows\temp\updater.exe,1.0,c:\windows\temp\updater.exe
+,Task Scheduler,\Maintenance,enabled,Scheduled Tasks,System-wide,Maintenance,Example Corp,c:\windows\system32\maint.exe,1.0,c:\windows\system32\maint.exe
+9/19/2020 1:05 PM,HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run,Backup,enabled,Logon,alice,Backup agent,Example Corp,c:\users\alice\backup.exe,2.1,c:\users\alice\backup.exe
+9/18/2020 8:37 PM,HKLM\System\CurrentControlSet\Control\Session Manager\BootExecute,,,Boot Execute,System-wide,,,,

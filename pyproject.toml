@@ -31,4 +31,4 @@ testpaths = ["tests"]
 markers = ["slow: slow tests (real tools / large inputs)"]
 
 [tool.setuptools.package-data]
-dfir = ["playbooks/*.yaml", "prompts/*.md", "console/static/**"]
+dfir = ["playbooks/*.yaml", "prompts/*.md", "console/static/**", "logs/profile_data/*.yaml"]

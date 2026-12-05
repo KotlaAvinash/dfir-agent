@@ -98,6 +98,7 @@ class Case:
     state_dir = property(lambda self: self._sub("_system", "state"))
     work_dir = property(lambda self: self._sub("_system", "work"))
     readme_path = property(lambda self: self._sub("CASE_README.md"))
+    questions_path = property(lambda self: self._sub("QUESTIONS.md"))
     meta_path = property(lambda self: self._sub("case.json"))
 
     def meta(self) -> dict:

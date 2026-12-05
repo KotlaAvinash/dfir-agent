@@ -1,0 +1,19 @@
+name: cef
+title: Common Event Format (CEF)
+family: siem
+category: network
+format: cef
+required_keys: [cef_vendor, cef_product, cef_name]
+path_hints: [cef, arcsight]
+ts_spec: epoch_auto
+fields:
+  ts: {sources: [rt, end, start]}
+  host: [dvchost, dhost, shost, dvc]
+  user: [suser, duser]
+  process: [sproc, dproc, fname]
+  src_ip: src
+  dst_ip: dst
+  object_path: [request, fname, filePath]
+  action: act
+  event_type: cef_signature_id
+  message: cef_name

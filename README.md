@@ -141,8 +141,10 @@ memory…), with host, user and the findings that cite each event.
 
 - Windows disk images only (E01/EWF, raw/dd, VMDK, VHD/VHDX): hashing, Dissect artifact
   plugins, EVTX extraction, Hayabusa (Sigma) detections, lead agent, deterministic verifier, report.
+- Loose logs, and logs inside zip / 7z / tar triage packages, are identified, grouped into log
+  sources and parsed (see [Loose logs and log packages](#loose-logs-and-log-packages)).
 - Every other input is still identified, hashed and listed in the report, but marked
-  `unsupported`: Linux disks, memory images, loose logs and AWS CloudTrail come in later milestones.
+  `unsupported`: Linux disks and memory images come in later milestones.
   Encrypted volumes (BitLocker, LUKS) are flagged `encrypted`.
 
 ## Install (Windows)
@@ -194,6 +196,73 @@ The executables live in the venv: `.venv\Scripts\dfir.exe` (activate with
   (falls back to `.\config`).
 - Progress goes to stderr; stdout prints the report path. Exit code 0 whenever a report was
   written, even if some processing failed (failures are listed under *Limitations*).
+
+## Loose logs and log packages
+
+Log files are treated like evidence: each file is identified by content (UTF-8, UTF-16, cp1252,
+gzip), scored against the YAML log profiles and grouped into a **log source**. A source keeps its
+`E00n` id but gets a label starting with `L` (`L001_zscaler-nss-web-csv`); rotated files of one
+feed join the same source, also when an older file turns up in a later run. Rows are parsed into
+the case store and exported to `03_parsed\<label>\<category>\`.
+
+**Supported log types** (built-in profiles): CrowdStrike FDR, detections and Event Search exports,
+Zscaler NSS (CSV and JSON) and ZIA exports, Linux `auth.log`/`secure`, syslog (RFC 3164 and 5424),
+Apache/nginx combined, IIS W3C, Windows Firewall, CEF, LEEF, AWS CloudTrail, Sysinternals Autoruns
+CSV, FTK Imager file listings and Windows EVTX (parsed, and run through Hayabusa). Anything else
+is read with a generic text, CSV or JSON-lines profile. A score of 0.80 or more is *identified*,
+0.50 to 0.79 *tentative* (parsed, plus a confirmation question), below 0.50 *unknown* (parsed
+generically, plus a question). Text that is not a log (a README) is listed in the register as a
+`text_document` and never parsed or asked about. The host comes from the log itself, or the file
+name (`autorunsc-DC01.csv`); a source without one raises a question.
+
+**Archives.** zip, 7z, tar and tar.gz packages are unpacked into `02_extracted` (path traversal,
+links, size and ratio bombs are refused) and the logs inside are identified like loose ones, so a
+Velociraptor or KAPE triage zip works as is. 7z needs `7z.exe` (`tools.7z` in settings). A password
+protected archive raises a question; answer it with `dfir answer`. The password is held in a
+one-time file, never written to logs, and deleted after use. Note that 7-Zip receives it on its
+command line, so it is visible in the process list while an archive is being unpacked.
+
+**Hints.** Tell the tool what it cannot see, on the command line or in `config\log_hints.yaml`
+(the flags win). Keys are substrings of the input-relative path (`<input folder>/<path below>`),
+case-insensitive, `\` and `/` alike, longest match wins:
+
+```powershell
+.\.venv\Scripts\dfir.exe run --case-dir D:\Cases\c1 `
+  --log-hint "export/zscaler=zscaler_nss_web_csv" `
+  --log-tz "web01/var/log=+05:30" --log-year "web01/var/log=2020" D:\evidence\
+```
+
+`--log-hint` names a profile, `--log-tz` a timezone (`UTC`, `+HH:MM` or an IANA name) for
+timestamps without one, `--log-year` the year for year-less syslog times. Hints are saved in
+`case.json` and apply to later runs. Without a timezone, naive timestamps are read as UTC and the
+register says `tz: assumed UTC`. A profile hint applies when a source is first identified; once a
+source exists, only an *answer* changes its profile.
+
+**Custom profiles.** Put a profile (same YAML format as `src\dfir\logs\profile_data\`) in
+`config\log_profiles\` (or `log_profiles_dir` in settings); a file with a built-in's name replaces
+it. Problems in a profile file are reported, never fatal.
+
+**Questions.** Nothing blocks on a question: every source is parsed with its best guess. Open
+questions (unknown or tentative log type, timezone, year, host, archive password) are written to
+`QUESTIONS.md` in the case folder and listed in `CASE_README.md`:
+
+```powershell
+.\.venv\Scripts\dfir.exe answer --case-dir D:\Cases\c1 Q1 apache_combined
+.\.venv\Scripts\dfir.exe answer --case-dir D:\Cases\c1 --tz Q2 -05:00
+```
+
+An answer is saved in the case, always beats re-scoring and is picked up by the next run, or by
+the one in progress. The source is re-parsed once.
+
+**Acquisition verification.** An FTK Imager or ewfacquire log next to an image is matched to it
+(by the segment list or the file name), copied to `01_evidence\acquisition\<label>\` and compared
+with the hash of the image *content* (decompressed EWF stream, or the raw or split `.001` image
+read as one), never with the hash of the container files. The register column
+`acquisition_match` is `match`, `mismatch`, `not comparable`, `pending` or `no log`; a mismatch is
+a report limitation and a custody record. Reading a large image takes a while; set
+`media_hash: off` in `settings.yaml` to skip it. An FTK file listing (CSV) is parsed as a log
+source and compared with the files extracted from the image. A log or listing that matches no
+image in the case stays in the register as `unsupported` (listings are still parsed).
 
 ## Models and environment variables
 

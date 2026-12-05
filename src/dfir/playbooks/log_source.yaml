@@ -1,0 +1,12 @@
+name: log_source
+# A loose log source (one or more files identified by a dfir.logs profile).
+steps:
+  - id: hash
+    parser: hash
+    needs: []
+    tier: fast
+    timeout_s: null   # every member is hashed; a multi-GB source may take long
+  - id: log_parse
+    parser: log_parse
+    needs: [hash]     # duplicate members (identical sha256) are known before parsing
+    tier: fast

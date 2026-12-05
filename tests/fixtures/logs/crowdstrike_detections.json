@@ -1,0 +1,4 @@
+[
+  {"detection_id": "ldt:aaaabbbbccccddddeeeeffff00001111:1001", "created_timestamp": "2020-09-18T04:17:00.123456Z", "status": "new", "max_severity_displayname": "High", "device": {"hostname": "DESKTOP-TEST01", "external_ip": "203.0.113.10", "local_ip": "10.0.0.5"}, "behaviors": [{"tactic": "Execution", "technique": "Command-Line Interface", "cmdline": "cmd.exe /c whoami"}]},
+  {"detection_id": "ldt:aaaabbbbccccddddeeeeffff00001111:1002", "created_timestamp": "2020-09-18T04:19:30.000000Z", "status": "in_progress", "max_severity_displayname": "Medium", "device": {"hostname": "DESKTOP-TEST01", "external_ip": "203.0.113.10", "local_ip": "10.0.0.5"}, "behaviors": [{"tactic": "Discovery", "technique": "Account Discovery", "cmdline": "net user"}]}
+]

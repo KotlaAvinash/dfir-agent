@@ -1,0 +1,16 @@
+name: linux_auth
+title: Linux authentication log (auth.log / secure)
+family: syslog
+category: auth
+format: regex
+line_regex: '^(?:<\d+>)?(?P<timestamp>[A-Z][a-z]{2}\s+\d{1,2}\s\d\d:\d\d:\d\d)\s+(?P<host>\S+)\s+(?P<program>sshd|sudo|su|login|passwd|chsh|chpasswd|useradd|usermod|userdel|groupadd|polkitd|unix_chkpwd|systemd-logind|gdm-password|sshd-session)(?:\[(?P<pid>\d+)\])?:\s*(?P<message>.*)$'
+required_keys: [timestamp, host, program]
+path_hints: [auth.log, /secure, var/log/auth]
+ts_spec: rfc3164
+fields:
+  ts: timestamp
+  host: host
+  process: program
+  pid: pid
+  message: message
+naive_ts: true

@@ -1,0 +1,4 @@
+Filename,Full Path,Size,Created,Modified,Accessed,MD5,SHA1,Is Deleted
+cmd.exe,Root/Windows/System32/cmd.exe,289792,2020-09-01 10:00:00,2020-09-01 10:00:00,2020-09-18 04:17:00,0123456789abcdef0123456789abcdef,0123456789abcdef0123456789abcdef01234567,No
+notes.txt,Root/Users/alice/Documents/notes.txt,1204,2020-09-18 04:00:00,2020-09-18 04:10:00,2020-09-18 04:10:00,fedcba9876543210fedcba9876543210,fedcba9876543210fedcba9876543210fedcba98,No
+old.doc,Root/Users/alice/Documents/old.doc,40960,2019-01-01 08:00:00,2019-01-02 09:00:00,2019-01-02 09:00:00,00112233445566778899aabbccddeeff,00112233445566778899aabbccddeeff00112233,Yes

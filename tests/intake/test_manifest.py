@@ -56,8 +56,10 @@ def test_unsupported_kind_and_empty_file(tmp_path):
     m = build_manifest([tmp_path])
     assert len(m.items) == 2
     for i in m.items:
-        assert i.playbook is None and i.status == "unsupported"
-        assert f"no M1 playbook for {i.kind}" in i.notes
+        assert i.playbook is None
+        assert i.status == ("listed" if i.kind == "text_document" else "unsupported")
+        if i.status == "unsupported":
+            assert f"no M1 playbook for {i.kind}" in i.notes
     assert [i.evidence_id for i in m.items] == ["E001", "E002"]
 
 
@@ -110,7 +112,7 @@ def test_identify_crash_becomes_unknown_item(tmp_path, monkeypatch):
     d = tmp_path / "ev"
     d.mkdir()
     (d / "a.bin").write_bytes(b"x")
-    (d / "b.txt").write_text("hello\n", encoding="utf-8")
+    (d / "b.txt").write_text("2024-05-01 10:00:00 hello\n", encoding="utf-8")
     real = mf.identify
 
     def flaky(p):
@@ -180,3 +182,55 @@ def test_reintake_keeps_label_host_and_probed(tmp_path):
     f.write_bytes(b"\x00" * 510 + b"\x55\xaa" + b"\x00" * 2048)  # evidence changed
     i3 = build_manifest([f], existing=m2).items[0]
     assert i3.label == "E001_WS01" and i3.host is None and i3.probed is False
+
+
+def test_log_source_fields_roundtrip_and_old_manifest_defaults(tmp_path):
+    f = tmp_path / "a.log"
+    f.write_text("x\n")
+    src = EvidenceItem("E002", tmp_path, kind="log_source", members=[f], source_key="t|p",
+                       log_type="p", log_status="tentative", log_score=0.61, log_runner_up="q",
+                       log_tz="+01:00", log_year=2019, title="T", answered={"timezone": "UTC"},
+                       duplicates={"x": "y"}, parent_evidence="E001")
+    m = Manifest([src])
+    m.save(tmp_path / "m.json")
+    m2 = Manifest.load(tmp_path / "m.json")
+    assert m2.items == [src] and isinstance(m2.items[0].members[0], Path)
+    old = EvidenceItem.from_dict({"evidence_id": "E001", "path": str(f)})
+    assert (old.members, old.source_key, old.answered, old.duplicates, old.log_year) == ([], None, {}, {}, None)
+
+
+def test_source_items_carried_never_matched_by_path(tmp_path):
+    """A per_file log source has the file as its path: re-intake must not turn it into a file item."""
+    f = tmp_path / "autorunsc-WS01.csv"
+    f.write_text("Time,Entry Location,Entry,Launch String\n1/1/2020 1:00 AM,a,b,c\n", encoding="utf-8")
+    src = EvidenceItem("E001", f, kind="log_source", members=[f.resolve()], source_key="k|p",
+                       playbook="log_source", label="L001_p", size=f.stat().st_size)
+    m2 = build_manifest([f], existing=Manifest([src]))
+    carried = [i for i in m2.items if i.source_key]
+    files = [i for i in m2.items if not i.source_key]
+    assert carried == [src]
+    assert len(files) == 1 and files[0].evidence_id == "E002" and files[0].label is None
+
+
+def test_raw_split_segments_grouped(tmp_path):
+    ev = tmp_path / "raw"
+    ev.mkdir()
+    first = bytearray(1024)
+    first[510:512] = bytes([0x55, 0xAA])
+    (ev / "disk.001").write_bytes(bytes(first))
+    (ev / "disk.002").write_bytes(bytes(1024))
+    (ev / "disk.003").write_bytes(bytes(1024))
+    m = build_manifest([ev])
+    assert len(m.items) == 1
+    it = m.items[0]
+    assert it.kind == "raw_disk" and it.playbook == "windows_disk"
+    assert [p.name for p in it.segments] == ["disk.002", "disk.003"]
+    assert it.size == 3 * 1024
+
+
+def test_text_document_is_listed_not_unsupported(tmp_path):
+    p = tmp_path / "ev" / "README.txt"
+    p.parent.mkdir()
+    p.write_bytes(b"This package contains triage output.\nUse the tools folder.\n" * 20)
+    (it,) = build_manifest([p.parent]).items
+    assert it.kind == "text_document" and it.status == "listed" and it.playbook is None

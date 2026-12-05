@@ -211,13 +211,25 @@ def test_parsed_index_lists_every_file(env):
     idx = write_parsed_index(case, files)
     assert Path(idx.path) == case.parsed_dir / "_index.csv"
     rows = _read(idx.path)
-    assert rows[0] == ["evidence_id", "label", "category", "artifact", "path", "rows", "sha256", "tool"]
-    got = {(r[0], r[1], r[2], r[3], r[4], r[5], r[7]) for r in rows[1:]}
+    assert rows[0] == ["evidence_id", "label", "category", "artifact", "path", "rows", "sha256", "md5", "tool"]
+    got = {(r[0], r[1], r[2], r[3], r[4], r[5], r[8]) for r in rows[1:]}
     assert got == {("E001", "E001_WS01", "execution", "prefetch", "E001_WS01/execution/prefetch.csv", "1",
                     "dissect_windows"),
                    ("E002", "E002_SRV", "persistence", "runkeys", "E002_SRV/persistence/runkeys.csv", "1",
                     "dissect_windows")}
     assert all(len(r[6]) == 64 for r in rows[1:])
+
+
+def test_parsed_index_has_md5(env):
+    import hashlib
+    case, con, man = env
+    _ins(con)
+    files = export_parsed(con, case, man, _settings())
+    idx = write_parsed_index(case, files)
+    rows = _read(idx.path)
+    assert rows[0][7] == "md5"
+    for r in rows[1:]:
+        assert r[7] == hashlib.md5((case.parsed_dir / r[4]).read_bytes()).hexdigest()
 
 
 def test_hayabusa_events_only_in_detections(env):
@@ -302,7 +314,7 @@ def test_parsed_index_rewritten_when_empty(tmp_path):
     (case.parsed_dir / "_index.csv").write_text("evidence_id\nE001\n", encoding="utf-8")
     write_parsed_index(case, [])
     lines = (case.parsed_dir / "_index.csv").read_text(encoding="utf-8-sig").splitlines()
-    assert lines == ["evidence_id,label,category,artifact,path,rows,sha256,tool"]
+    assert lines == ["evidence_id,label,category,artifact,path,rows,sha256,md5,tool"]
 
 
 def test_timeline_many_hosts_never_holds_many_handles(env, monkeypatch):

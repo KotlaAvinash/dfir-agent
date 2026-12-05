@@ -276,7 +276,9 @@ def test_latest_logged_hash_matches_every_file(env, monkeypatch):
         for path, o in latest.items():
             if path in flagged:
                 continue
-            assert o["sha256"] == hashlib.sha256(open(path, "rb").read()).hexdigest(), path
+            data = open(path, "rb").read()
+            assert o["sha256"] == hashlib.sha256(data).hexdigest(), path
+            assert o["md5"] == hashlib.md5(data).hexdigest(), path
         man = [r for r in recs if r["action"] == "manifest" and r["kind"] == "artifact_written"]
         assert {r["phase"] for r in man} == {"identification", "preservation"}
     pit = [r for r in recs if any(o.get("point_in_time") for o in r["outputs"] or [])]

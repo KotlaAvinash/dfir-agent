@@ -41,11 +41,13 @@ def test_readme_phase_status_reflects_run(tmp_path):
 
 def test_readme_lists_open_questions(tmp_path):
     c = _case(tmp_path)
-    (c.state_dir / "questions.json").write_text(json.dumps([{"id": "Q1", "text": "Which host?"}]),
-                                                encoding="utf-8")
+    qs = [{"id": "Q1", "kind": "host", "label": "L001_x", "text": "Which host?", "status": "open"},
+          {"id": "Q2", "kind": "year", "label": "L002_y", "text": "Done already", "status": "answered"}]
+    (c.state_dir / "questions.json").write_text(json.dumps({"questions": qs}), encoding="utf-8")
     write_case_readme(c, Manifest([]), {})
     text = c.readme_path.read_text(encoding="utf-8")
-    assert "Q1: Which host?" in text and "No evidence registered" in text
+    assert "Q1 (host, L001_x): Which host?" in text and "No evidence registered" in text
+    assert "Q2" not in text  # answered questions are not listed
 
 
 def test_readme_never_raises(tmp_path):

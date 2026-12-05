@@ -1,0 +1,22 @@
+name: crowdstrike_event_search_csv
+title: CrowdStrike Event Search export (CSV)
+family: crowdstrike
+category: edr
+format: csv
+required_keys: [event_simpleName, "ComputerName|aid"]
+any_keys: [_time, "@timestamp", timestamp]
+path_hints: [crowdstrike, falcon, event_search]
+ts_spec: iso8601
+fields:
+  ts: {sources: [_time, "@timestamp", timestamp]}
+  host: ComputerName
+  user: UserName
+  process: ImageFileName
+  pid: [TargetProcessId, ContextProcessId]
+  parent_process: ParentBaseFileName
+  src_ip: [LocalAddressIP4, aip]
+  dst_ip: RemoteAddressIP4
+  object_path: [TargetFileName, CommandLine]
+  action: event_simpleName
+  event_type: event_simpleName
+  message: CommandLine

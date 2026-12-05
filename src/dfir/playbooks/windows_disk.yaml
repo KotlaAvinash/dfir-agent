@@ -21,3 +21,19 @@ steps:
     parser: hayabusa
     needs: [dissect_evtx_extract]
     tier: fast
+  # hash of the image content, compared with the acquisition log (only when one is attached).
+  # `after` is ordering only: it runs (and verifies the image) even when a parse step failed.
+  - id: media_hash
+    parser: media_hash
+    needs: [hash]
+    after: [dissect_windows, extract_triage]
+    tier: fast
+    when: acquisition_log
+    timeout_s: null   # a multi-TB image may take hours; never kill it
+  # extracted files against the image's FTK listing (only when one is attached)
+  - id: listing_check
+    parser: listing_check
+    needs: []
+    after: [extract_triage]
+    tier: fast
+    when: acquisition_listing

@@ -22,6 +22,9 @@ import dfir.parsers  # noqa: F401  (registers built-in parsers)
 from dfir.activity import Action, ActivityLog, OutputFile, describe_file
 from dfir.case import Case
 from dfir.custody import Custody
+from dfir.intake import acquisition
+from dfir.logs.profiles import load_profiles
+from dfir.intake.log_sources import parse_context
 from dfir.intake.manifest import EvidenceItem, Manifest
 from dfir.pipeline.base import StepContext, StepOutput, get_parser
 from dfir.pipeline.playbooks import USE_SETTINGS, Playbook, load_playbook
@@ -68,7 +71,7 @@ def _hash_outputs(out: StepOutput) -> None:
     filled: list = []
     for o in getattr(out, "outputs", None) or []:
         try:
-            if isinstance(o, OutputFile) and not o.sha256:
+            if isinstance(o, OutputFile) and not (o.sha256 and o.md5):
                 o = describe_file(Path(o.path), o.format, o.rows)
             elif isinstance(o, (str, os.PathLike)):  # undeclared format: still describe it
                 o = describe_file(Path(o), "unknown")
@@ -151,19 +154,49 @@ def forget_evidence(case: Case, evidence_id: str, label: str | None = None) -> l
     return notes
 
 
+_ANSWER_STEPS = ("log_parse", "evtx_parse")  # the steps an analyst answer can make stale
+
+
+def _resume_key(item: EvidenceItem, st, settings: Settings, cache: dict, case: Case | None = None) -> str:
+    """What a finished step's result depends on besides the evidence bytes ('' = nothing): for
+    ``log_parse`` the profile (name and content hash), the timezone / year that matter to it and the
+    host, so editing the profile or answering a question re-parses the source."""
+    if st.parser == "listing_check":
+        return acquisition.listing_check_key(case, item) if case is not None else ""
+    if st.parser != "log_parse":
+        return ""
+    folder = getattr(settings, "log_profiles_dir", None)
+    if folder not in cache:
+        try:
+            cache[folder] = load_profiles(folder).by_name
+        except Exception:  # noqa: BLE001
+            cache[folder] = {}
+    prof = cache[folder].get(item.log_type or "")
+    digest = prof.content_hash if prof else f"missing:{item.log_type}"
+    tz, year = parse_context(prof, item.log_tz, item.log_year)
+    return f"{item.log_type}:{digest}|{tz or ''}|{year or ''}|{item.host or ''}"
+
+
 def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
-                 activity: ActivityLog | None = None) -> list[StepRecord]:
+                 activity: ActivityLog | None = None, answers=None) -> list[StepRecord]:
     """Run every playbook step. With ``activity``, each step is also written to the activity
-    log (start when the child signals 'started', finish with outputs and the tool log tail)."""
+    log (start when the child signals 'started', finish with outputs and the tool log tail).
+
+    ``answers`` (``dfir.questions.AnswerWatcher``): analyst answers recorded while the run is on are
+    picked up before each log_parse / evtx_parse step starts and between scheduling waves; the
+    affected source's parse steps are invalidated and queued again in this same run."""
     custody = Custody(case.custody_path)
     actions: dict[tuple[str, str], Action] = {}
     steps_state: dict = case.load_state("steps")
     art_state: dict = case.load_state("artifacts")
     playbooks: dict[str, Playbook] = {}
 
+    step_keys: dict[tuple[str, str], str] = {}  # inputs that, when changed, make a done step stale
+    profiles_by_dir: dict = {}
     records: dict[tuple[str, str], StepRecord] = {}
     order: list[tuple[str, str]] = []
     todo: dict[tuple[str, str], tuple[EvidenceItem, object]] = {}  # not yet decided
+    planned: dict[tuple[str, str], tuple[EvidenceItem, object]] = {}  # every step of the run
     arts: dict[tuple[str, str], dict] = {}
 
     for item in manifest.items:
@@ -174,8 +207,12 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         for st in pb.steps:
             key = (item.evidence_id, st.id)
             order.append(key)
+            planned[key] = (item, st)
             prev = steps_state.get(item.evidence_id, {}).get(st.id)
-            if prev and prev.get("status") in _OK:
+            want = _resume_key(item, st, settings, profiles_by_dir, case)
+            if want:
+                step_keys[key] = want
+            if prev and prev.get("status") in _OK and (not want or prev.get("key") == want):
                 records[key] = StepRecord(item.evidence_id, st.id, prev["status"],
                                           list(prev.get("notes", [])))
                 arts[key] = art_state.get(item.evidence_id, {}).get(st.id, {})
@@ -186,9 +223,18 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             else:
                 todo[key] = (item, st)
 
+    for key in [k for k in order if k in records and planned[k][1].parser == "listing_check"]:
+        # the comparison reads what the steps it comes after wrote: it is redone when they run again
+        if any((key[0], n) in todo for n in planned[key][1].after):
+            records.pop(key)
+            arts.pop(key, None)
+            todo[key] = planned[key]
+
     def persist(key, rec: StepRecord, artifacts: dict | None) -> None:
         eid, sid = key
         steps_state.setdefault(eid, {})[sid] = {"status": rec.status, "notes": rec.notes}
+        if key in step_keys:
+            steps_state[eid][sid]["key"] = step_keys[key]
         case.save_state("steps", steps_state)
         if artifacts is not None:
             art_state.setdefault(eid, {})[sid] = artifacts
@@ -208,11 +254,12 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         if activity is None:
             return None
         if key not in actions:
-            if st.parser == "hash":  # the hash covers the image and every segment
+            if st.parser == "hash":  # the hash covers the image and every segment (or member)
                 inputs = [{"path": str(f), "evidence_id": item.evidence_id}
-                          for f in (item.path, *item.segments)]
+                          for f in (item.members[:500] or (item.path, *item.segments))]
             else:
-                inputs = [{"path": str(item.path), "evidence_id": item.evidence_id, "sha256": item.sha256}]
+                inputs = [{"path": str(item.path), "evidence_id": item.evidence_id, "sha256": item.sha256,
+                           "md5": item.md5}]
             actions[key] = activity.start(
                 phase_of(st), "step_started", f"tool:{st.parser}", st.id, evidence_id=item.evidence_id,
                 inputs=inputs)
@@ -274,6 +321,22 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             except Exception as e:  # noqa: BLE001
                 status = "failed"
                 notes.append(f"row load failed: {type(e).__name__}: {e}")
+        verdict = None
+        if status in _OK and st.parser == "media_hash":
+            try:
+                verdict = acquisition.apply_media_result(item, out.artifacts)
+                notes.append(f"acquisition hashes: {verdict}")
+                manifest.save(case.manifest_path)
+            except Exception as e:  # noqa: BLE001
+                notes.append(f"acquisition comparison failed: {type(e).__name__}: {e}")
+        if status not in _OK and st.parser == "media_hash":
+            note = acquisition.FAILED_NOTE
+            if note not in item.notes:
+                item.notes.append(note)
+                try:
+                    manifest.save(case.manifest_path)
+                except Exception:  # noqa: BLE001
+                    pass
         finished = _now()
         seq = None
         act = act_start(key, item, st)
@@ -282,8 +345,15 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             if status in _OK and st.parser == "hash":  # same shape as the CLI's intake hash record
                 details = {"bytes": item.size, "sha256": out.artifacts.get("sha256"),
                            "md5": out.artifacts.get("md5"), "segments": 1 + len(item.segments)}
+                if item.members:
+                    details.update(segments=len(item.members), members=len(item.members),
+                                   duplicates=len(out.artifacts.get("duplicates") or {}))
             else:
                 details = {"rows_loaded": rows_loaded, "notes": notes, "timeout_s": step_timeout(st)}
+                if verdict is not None:
+                    details.update(acquisition_match=verdict, media_hashes=acquisition.media_hashes(item),
+                                   acquisition_hashes=dict(item.acquisition_hashes),
+                                   duration_s=out.artifacts.get("duration_s"))
             seq = act.finish(
                 status, outputs=list(getattr(out, "outputs", None) or []) + extra,
                 error=None if status in _OK else "; ".join(notes) or "failed",
@@ -292,6 +362,8 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         if status in _OK and st.parser == "hash":
             item.sha256 = out.artifacts.get("sha256", item.sha256)
             item.md5 = out.artifacts.get("md5", item.md5)
+            if item.members:  # log source: identical members are parsed once
+                item.duplicates = dict(out.artifacts.get("duplicates") or {})
             manifest.save(case.manifest_path)
             if activity is not None:  # the manifest now holds the new hashes: log the saved file
                 activity.event("preservation", "artifact_written", "system:pipeline", "manifest",
@@ -300,12 +372,21 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                                message=f"manifest updated with {item.evidence_id} hashes")
             custody.record(
                 "hash", tool=out.tool, tool_version=out.tool_version,
-                args=[item.path.name, *(s.name for s in item.segments)],
+                args=([item.path.name, f"{len(item.members)} member file(s)"] if item.members
+                      else [item.path.name, *(s.name for s in item.segments)]),
                 input_sha256=item.sha256 or "",
                 outputs=[f"sha256:{item.sha256}", f"md5:{item.md5}"],
                 evidence_id=item.evidence_id, command=list(out.command),
                 started_utc=started, finished_utc=finished, sha256=item.sha256, md5=item.md5,
                 **seq_kw(seq))
+        if verdict is not None:
+            custody.record(
+                "acquisition_verified", tool=out.tool, tool_version=out.tool_version,
+                args=[item.path.name, st.id], input_sha256=item.sha256 or "",
+                outputs=[f"match:{verdict}"], evidence_id=item.evidence_id, match=verdict,
+                acquisition_hashes=dict(item.acquisition_hashes),
+                media_hashes=acquisition.media_hashes(item), acquisition_log=item.acquisition_log,
+                command=list(out.command), started_utc=started, finished_utc=finished, **seq_kw(seq))
         custody.record(
             "parse", tool=out.tool, tool_version=out.tool_version,
             args=[st.id, st.parser], input_sha256=item.sha256 or "",
@@ -335,13 +416,56 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         """Per-step ``timeout_s`` from the playbook (None = no limit), else the global setting."""
         return settings.step_timeout_s if st.timeout_s == USE_SETTINGS else st.timeout_s
 
+    def requeue(eid: str) -> None:
+        """An answer made the parse steps of ``eid`` stale: drop their results (running ones are
+        stopped) and queue them again with the item's new settings."""
+        for key in order:
+            if key[0] != eid or planned[key][1].parser not in _ANSWER_STEPS:
+                continue
+            item, st = planned[key]
+            for r in list(running):
+                if r[0] == key:
+                    running.remove(r)
+                    _stop(r[3])
+                    r[4].close()
+            ready[:] = [x for x in ready if x[0] != key]
+            act = actions.pop(key, None)
+            if act is not None:
+                try:
+                    act.finish("failed", error="superseded by an analyst answer; parsed again")
+                except Exception:  # noqa: BLE001
+                    pass
+            records.pop(key, None)
+            arts.pop(key, None)
+            for state, name in ((steps_state, "steps"), (art_state, "artifacts")):
+                state.get(eid, {}).pop(st.id, None)
+            step_keys[key] = _resume_key(item, st, settings, profiles_by_dir, case)
+            todo[key] = (item, st)
+        case.save_state("steps", steps_state)
+        case.save_state("artifacts", art_state)
+
+    def pickup() -> None:
+        if answers is None:
+            return
+        try:
+            stale = answers.poll()
+        except Exception as e:  # noqa: BLE001 - an unreadable questions file never stops a run
+            if activity is not None:
+                activity.report_failure(e)
+            return
+        for eid in dict.fromkeys(stale):
+            requeue(eid)
+
     mpctx = mp.get_context("spawn")
     workers = max(1, settings.workers)
     ready: list = []  # (key, item, st, ctx, module)
     running: list = []  # [key, item, st, proc, conn, spawned_at, run_started_at | None]
     interrupted = "pipeline stopped before the step finished"
     try:
-        while todo or ready or running:
+        while True:
+            pickup()  # between scheduling waves (also once more after the last step finished)
+            if not (todo or ready or running):
+                break
             progressed = True
             while progressed:
                 progressed = False
@@ -356,8 +480,25 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                         continue
                     if not all(d in records for d in deps):
                         continue
+                    if not all((key[0], n) in records for n in st.after):
+                        continue  # ordering only: any status of these steps will do
                     del todo[key]
                     progressed = True
+                    if st.parser == "listing_check":  # the index may have been merged during this run
+                        step_keys[key] = _resume_key(item, st, settings, profiles_by_dir, case)
+                    if st.when and not getattr(item, st.when, None):
+                        skip(key, st, f"{acquisition.CONDITION_NOTE}: {st.when}")
+                        continue
+                    if st.parser == "media_hash" and getattr(settings, "media_hash", "auto") == "off":
+                        item.acquisition_match = "pending"
+                        if acquisition.OFF_NOTE not in item.notes:
+                            item.notes.append(acquisition.OFF_NOTE)
+                        try:
+                            manifest.save(case.manifest_path)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        skip(key, st, f"{acquisition.CONDITION_NOTE}: {acquisition.OFF_NOTE}")
+                        continue
                     try:
                         parser = get_parser(st.parser)
                     except KeyError:
@@ -371,6 +512,10 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                                       case.extracted_dir / (item.label or item.evidence_id))
                     ready.append((key, item, st, ctx, type(parser).__module__))
             while ready and len(running) < workers:
+                if ready[0][2].parser in _ANSWER_STEPS:
+                    pickup()  # before each log_parse / evtx_parse starts
+                    if not ready:
+                        break
                 key, item, st, ctx, module = ready.pop(0)
                 try:
                     parent_conn, child_conn = mpctx.Pipe(duplex=False)

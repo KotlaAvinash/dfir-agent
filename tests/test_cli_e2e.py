@@ -137,8 +137,8 @@ def test_stage_exception_still_writes_report(env, monkeypatch):
 
 def test_unsupported_evidence_skips_lead(env, monkeypatch):
     tmp_path, ev, brief, cfg = env
-    txt = tmp_path / "evidence dir" / "notes.txt"
-    txt.write_text("just some text\n", encoding="utf-8")
+    txt = tmp_path / "evidence dir" / "blob.dat"
+    txt.write_bytes(bytes(range(1, 256)) * 4)  # unidentifiable binary: unsupported
     called = []
     _router(monkeypatch, {"fake": lambda c: called.append(1) or _good_model()})
     res = _run(cfg, "--case-dir", "cases/t 1", str(txt))
@@ -154,7 +154,7 @@ def test_unsupported_evidence_skips_lead(env, monkeypatch):
     recs = [json.loads(l) for l in
             (tmp_path / "cases" / "t 1" / "01_evidence" / "custody.log").read_text(encoding="utf-8").splitlines()]
     h = [r for r in recs if r["action"] == "hash"]
-    assert len(h) == 1 and h[0]["input_sha256"] == sha and h[0]["args"] == ["notes.txt"]
+    assert len(h) == 1 and h[0]["input_sha256"] == sha and h[0]["args"] == ["blob.dat"]
 
 
 def test_hash_failure_is_a_limitation(env, monkeypatch):
@@ -656,3 +656,573 @@ def test_stale_exports_removed_and_logged(env, monkeypatch):
     recs = [json.loads(l) for l in (case_dir / "logs" / "activity.jsonl").read_text(encoding="utf-8").splitlines()]
     rm = [r for r in recs if r.get("action") == "stale_removed" and r.get("details", {}).get("removed")]
     assert rm and any("vanished.csv" in p for p in rm[-1]["details"]["removed"])
+
+
+# ---- Plan E Task 5: log sources ------------------------------------------------------------
+
+_FIXLOGS = Path(__file__).parent / "fixtures" / "logs"
+
+
+def _zs_csv(day: int) -> str:
+    lines = (_FIXLOGS / "zscaler_nss_web.csv").read_text(encoding="utf-8").splitlines()
+    return "\n".join([lines[0]] + [ln.replace("Sep 18", f"Sep {day:02d}") for ln in lines[1:]]) + "\n"
+
+
+def _events_by_eid(case_dir) -> dict:
+    import duckdb
+    con = duckdb.connect(str(case_dir / "_system" / "case.duckdb"))
+    try:
+        return dict(con.execute("SELECT evidence_id, count(*) FROM events GROUP BY 1").fetchall())
+    finally:
+        con.close()
+
+
+def test_log_source_older_file_rerun_no_duplicate_rows(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    logs = tmp_path / "logs"
+    (logs / "zscaler").mkdir(parents=True)
+    for d in (17, 18):
+        (logs / "zscaler" / f"web-{d}.csv").write_text(_zs_csv(d), encoding="utf-8")
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/ls", str(logs)).exit_code == 0
+    case_dir = tmp_path / "cases" / "ls"
+    man = json.loads((case_dir / "_system" / "manifest.json").read_text(encoding="utf-8"))
+    (src,) = [i for i in man["items"] if i.get("source_key")]
+    assert len(man["items"]) == 1 and src["label"] == "L001_zscaler-nss-web-csv"
+    assert _events_by_eid(case_dir) == {src["evidence_id"]: 3}
+    (logs / "zscaler" / "web-16.csv").write_text(_zs_csv(16), encoding="utf-8")  # older, arrives later
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case-dir", "cases/ls", str(logs))
+    assert res.exit_code == 0, res.output
+    man2 = json.loads((case_dir / "_system" / "manifest.json").read_text(encoding="utf-8"))
+    (src2,) = [i for i in man2["items"] if i.get("source_key")]
+    assert len(man2["items"]) == 1
+    assert (src2["evidence_id"], src2["label"]) == (src["evidence_id"], src["label"])
+    assert len(src2["members"]) == 3
+    assert _events_by_eid(case_dir) == {src["evidence_id"]: 3}  # re-parsed once, no duplicates
+    recs = [json.loads(l) for l in (case_dir / "01_evidence" / "custody.log").read_text(encoding="utf-8").splitlines()]
+    assert [r["evidence_id"] for r in recs if r["action"] == "evidence_changed"] == [src["evidence_id"]]
+    lst = case_dir / "01_evidence" / "log_sources" / f"{src['label']}_files.csv"
+    assert lst.is_file()
+    from dfir.activity_export import read_activity
+    acts = list(read_activity(case_dir))
+    assert not [r for r in acts if r["action"] == "inventory"], "undeclared files"
+    ident = [r for r in acts if r.get("action") == "identify" and r.get("evidence_id") == src["evidence_id"]]
+    assert ident and ident[-1]["details"]["log_type"] == "zscaler_nss_web_csv"
+    assert ident[-1]["details"]["log_score"] >= 0.8 and "log_runner_up" in ident[-1]["details"]
+
+
+def test_plan_d_log_items_merged_rows_deleted(env, monkeypatch):
+    from dfir.case import Case
+    from dfir.store.loader import load_rows
+    from dfir.store.schema import open_store
+    tmp_path, ev, brief, cfg = env
+    logs = tmp_path / "logs"
+    (logs / "zs").mkdir(parents=True)
+    a, b = logs / "zs" / "a.csv", logs / "zs" / "b.csv"
+    a.write_text(_zs_csv(17), encoding="utf-8")
+    b.write_text(_zs_csv(18), encoding="utf-8")
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/pd", str(ev)).exit_code == 0  # disk only
+    case_dir = tmp_path / "cases" / "pd"
+    case = Case.at(case_dir)
+    man = json.loads(case.manifest_path.read_text(encoding="utf-8"))
+    for eid, p in (("E002", a), ("E003", b)):  # Plan D wrote one item per log file
+        st = p.stat()
+        man["items"].append({"evidence_id": eid, "path": str(p.resolve()), "segments": [],
+                             "kind": "text_log", "encrypted": False, "size": st.st_size,
+                             "mtime_ns": st.st_mtime_ns, "sha256": None, "md5": None,
+                             "playbook": None, "status": "unsupported", "notes": [],
+                             "label": f"L{eid[1:]}_{p.stem}"})
+    case.manifest_path.write_text(json.dumps(man), encoding="utf-8")
+    rows = tmp_path / "rows.jsonl"
+    rows.write_text(json.dumps({"kind": "event", "ts_utc": "2020-01-01T00:00:00Z", "artifact": "x",
+                                "message": "old per-file row"}) + "\n", encoding="utf-8")
+    con = open_store(case.db_path)
+    try:
+        load_rows(con, rows, "E002", "plan_d")
+    finally:
+        con.close()
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case-dir", "cases/pd", str(ev), str(logs))
+    assert res.exit_code == 0, res.output
+    man2 = json.loads(case.manifest_path.read_text(encoding="utf-8"))
+    by = {i["evidence_id"]: i for i in man2["items"]}
+    assert sorted(by) == ["E001", "E002", "E003", "E004"]
+    assert by["E002"]["status"] == "merged" and by["E003"]["status"] == "merged"
+    assert f"merged into {by['E004']['label']}" in by["E002"]["notes"]
+    counts = _events_by_eid(case_dir)
+    assert "E002" not in counts and counts.get("E004") == 3
+
+
+def test_log_hint_flags_validated(env):
+    tmp_path, ev, brief, cfg = env
+    for args in (["--log-hint", "nokey"], ["--log-hint", "zs=not_a_profile"],
+                 ["--log-tz", "zs=Mars/Base"], ["--log-year", "zs=soon"], ["--log-year", "zs=1800"]):
+        res = _run(cfg, "--case-dir", "cases/h", *args, str(ev))
+        assert res.exit_code == 2, (args, res.output)
+
+
+def test_log_hint_flags_applied(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    logs = tmp_path / "logs"
+    (logs / "Web").mkdir(parents=True)
+    (logs / "Web" / "a.log").write_text("".join(f"hello {i}\n" for i in range(5)), encoding="utf-8")
+    (cfg / "log_hints.yaml").write_text("timezones:\n  web: '+05:30'\nyears:\n  web: 2019\n",
+                                        encoding="utf-8")
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case-dir", "cases/hh", "--log-hint", "logs\\WEB=syslog_rfc3164",
+               "--log-tz", "web/a=+02:00", str(logs))
+    assert res.exit_code == 0, res.output
+    man = json.loads((tmp_path / "cases" / "hh" / "_system" / "manifest.json").read_text(encoding="utf-8"))
+    (src,) = [i for i in man["items"] if i.get("source_key")]
+    assert src["log_type"] == "syslog_rfc3164" and src["log_status"] == "identified"
+    assert src["log_tz"] == "+02:00" and src["log_year"] == 2019  # flag beats the file; longest wins
+
+
+def test_hint_flags_persist_across_runs(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    logs = tmp_path / "logs"
+    (logs / "zs").mkdir(parents=True)
+    (logs / "zs" / "web.csv").write_text(_zs_csv(17), encoding="utf-8")
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/hp", "--log-tz", "zs=+02:00", str(logs)).exit_code == 0
+    case_dir = tmp_path / "cases" / "hp"
+    meta = json.loads((case_dir / "case.json").read_text(encoding="utf-8"))
+    assert meta["log_hints"]["timezones"] == {"zs": "+02:00"}
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case-dir", "cases/hp", str(logs))  # flag omitted on the resume run
+    assert res.exit_code == 0, res.output
+    man = json.loads((case_dir / "_system" / "manifest.json").read_text(encoding="utf-8"))
+    (src,) = [i for i in man["items"] if i.get("source_key")]
+    assert src["log_tz"] == "+02:00"
+    recs = [json.loads(l) for l in (case_dir / "01_evidence" / "custody.log").read_text(encoding="utf-8").splitlines()]
+    assert not [r for r in recs if r["action"] == "evidence_changed"]  # no re-parse
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/hp", "--log-tz", "zs=+03:00", str(logs)).exit_code == 0
+    man = json.loads((case_dir / "_system" / "manifest.json").read_text(encoding="utf-8"))
+    (src,) = [i for i in man["items"] if i.get("source_key")]
+    assert src["log_tz"] == "+03:00"  # an explicit new value wins and re-parses
+
+
+# ---- Plan E Task 7: questions and dfir answer ---------------------------------------------------
+
+_APACHE = '203.0.113.9 - - [18/Sep/2020:04:17:0{n} +0000] "GET /a{n} HTTP/1.1" 200 5 "-" "ua"\n'
+
+
+def _odd_log(logs: Path) -> Path:
+    """10 lines of which 3 are apache combined: unknown to the scorer (< 0.5), parsed generically."""
+    p = logs / "web" / "odd.log"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    junk = "junk line {n}\n"
+    lines = [_APACHE.format(n=0), junk.format(n=0), _APACHE.format(n=1), junk.format(n=1),
+             junk.format(n=2), _APACHE.format(n=2)] + [junk.format(n=n) for n in range(3, 7)]
+    p.write_text("".join(lines), encoding="utf-8")
+    return p
+
+
+def _real_log_playbooks(monkeypatch):
+    """The env fixture swaps every playbook for the fake ok_parser; log sources need the real ones."""
+    from dfir.pipeline.playbooks import load_playbook as real
+    fake = runner.load_playbook
+    monkeypatch.setattr(runner, "load_playbook",
+                        lambda name: real(name) if name in ("log_source", "evtx_logs") else fake(name))
+
+
+def _answer(cfg, case_dir, *args):
+    return CliRunner().invoke(app, ["answer", "--config", str(cfg), "--case-dir", str(case_dir), *args])
+
+
+def _state(case_dir):
+    return json.loads((case_dir / "_system" / "state" / "questions.json").read_text(encoding="utf-8"))["questions"]
+
+
+def _qid_of(case_dir, kind):
+    return next(q["id"] for q in _state(case_dir) if q["kind"] == kind)
+
+
+def _manifest_src(case_dir):
+    man = json.loads((case_dir / "_system" / "manifest.json").read_text(encoding="utf-8"))
+    return [i for i in man["items"] if i.get("source_key")]
+
+
+def _changed_ids(case_dir):
+    recs = [json.loads(l) for l in (case_dir / "01_evidence" / "custody.log").read_text(encoding="utf-8").splitlines()]
+    return [r["evidence_id"] for r in recs if r["action"] == "evidence_changed"]
+
+
+def test_answer_profile_reparsed_once_and_persists_three_runs(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    _real_log_playbooks(monkeypatch)
+    logs = tmp_path / "logs"
+    _odd_log(logs)
+    case_dir = tmp_path / "cases" / "qa"
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case-dir", "cases/qa", str(logs))
+    assert res.exit_code == 0, res.output
+    (src,) = _manifest_src(case_dir)
+    assert src["log_status"] == "unknown" and src["log_type"] == "generic_text"
+    label, eid = src["label"], src["evidence_id"]
+    assert _events_by_eid(case_dir) == {eid: 10}
+    assert "[questions]" in res.stderr and (case_dir / "QUESTIONS.md").is_file()
+    assert "QUESTIONS.md" in (case_dir / "CASE_README.md").read_text(encoding="utf-8")
+    qid = _qid_of(case_dir, "log_type")
+    ans = _answer(cfg, case_dir, qid, "apache_combined")
+    assert ans.exit_code == 0, ans.output
+    q = next(x for x in _state(case_dir) if x["id"] == qid)
+    assert q["status"] == "answered" and q["answer"] == "apache_combined" and q["applied"] is False
+    counts = []
+    for _ in range(2):  # runs 2 and 3
+        _router(monkeypatch, {"fake": lambda c: _good_model()})
+        res = _run(cfg, "--case-dir", "cases/qa", str(logs))
+        assert res.exit_code == 0, res.output
+        counts.append(_events_by_eid(case_dir))
+        (s,) = _manifest_src(case_dir)
+        assert s["label"] == label and s["log_type"] == "apache_combined" and s["log_status"] == "identified"
+        assert s["answered"]["log_type"] == "apache_combined"
+    assert counts == [{eid: 3}, {eid: 3}]  # re-parsed once, stable afterwards
+    assert _changed_ids(case_dir).count(eid) == 1
+    assert next(x for x in _state(case_dir) if x["id"] == qid)["applied"] is True
+    from dfir.activity_export import read_activity
+    acts = list(read_activity(case_dir))
+    assert [r for r in acts if r["action"] == "answer" and r["actor"] == "analyst"]
+    assert not [r for r in acts if r["action"] == "inventory"], "undeclared files"
+
+
+def _custom_profiles(tmp_path, cfg):
+    d = tmp_path / "elsewhere" / "my_profiles"
+    d.mkdir(parents=True)
+    (d / "acme_audit.yaml").write_text(
+        "name: acme_audit\ntitle: Acme audit\nfamily: acme\ncategory: other\nformat: jsonl\n"
+        "required_keys: [acme_evt, acme_who]\nfields:\n  user: acme_who\n  action: acme_evt\n"
+        "  message: acme_evt\n", encoding="utf-8")
+    with open(cfg / "settings.yaml", "a", encoding="utf-8") as fh:
+        fh.write(f"log_profiles_dir: '{d.as_posix()}'\n")
+
+
+def test_custom_log_profiles_dir_honoured_everywhere(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    _real_log_playbooks(monkeypatch)
+    _custom_profiles(tmp_path, cfg)
+    logs = tmp_path / "logs" / "acme"
+    logs.mkdir(parents=True)
+    (logs / "audit.jsonl").write_text(
+        "".join(f'{{"acme_evt": "login{i}", "acme_who": "u{i}"}}\n' for i in range(5)), encoding="utf-8")
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case-dir", "cases/cp", "--log-hint", "acme=acme_audit", str(tmp_path / "logs"))
+    assert res.exit_code == 0, res.output  # the flag validates against the custom dir too
+    case_dir = tmp_path / "cases" / "cp"
+    (src,) = _manifest_src(case_dir)
+    assert src["log_type"] == "acme_audit" and src["log_status"] == "identified"
+    assert list(_events_by_eid(case_dir).values()) == [5]  # identified at intake AND parsed
+    # no hint: identification alone finds it
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/cp2", str(tmp_path / "logs")).exit_code == 0
+    (src2,) = _manifest_src(tmp_path / "cases" / "cp2")
+    assert src2["log_type"] == "acme_audit"
+
+
+def test_answer_validates_against_custom_profiles_dir(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    _real_log_playbooks(monkeypatch)
+    logs = tmp_path / "logs"
+    _odd_log(logs)
+    case_dir = tmp_path / "cases" / "ca"
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/ca", str(logs)).exit_code == 0
+    _custom_profiles(tmp_path, cfg)  # defined after the run: only answer's --config can see it
+    qid = _qid_of(case_dir, "log_type")
+    res = _answer(cfg, case_dir, qid, "ACME_Audit")
+    assert res.exit_code == 0, res.output
+    assert next(x for x in _state(case_dir) if x["id"] == qid)["answer"] == "acme_audit"  # canonicalised
+
+
+def test_answer_writes_no_custody_line(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    _real_log_playbooks(monkeypatch)
+    logs = tmp_path / "logs"
+    _odd_log(logs)
+    case_dir = tmp_path / "cases" / "nc"
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/nc", str(logs)).exit_code == 0
+    custody = case_dir / "01_evidence" / "custody.log"
+    before = custody.read_bytes()
+    assert _answer(cfg, case_dir, _qid_of(case_dir, "log_type"), "apache_combined").exit_code == 0
+    assert custody.read_bytes() == before  # the applying run records answer_applied; answer never writes
+
+
+def test_answer_tz_alias(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    _real_log_playbooks(monkeypatch)
+    logs = tmp_path / "logs"
+    (logs / "zs").mkdir(parents=True)
+    (logs / "zs" / "web.csv").write_text(_zs_csv(17), encoding="utf-8")
+    case_dir = tmp_path / "cases" / "tz"
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/tz", str(logs)).exit_code == 0
+    qid = _qid_of(case_dir, "timezone")
+    assert _answer(cfg, case_dir, "--tz", qid, "-05:00").exit_code == 0  # a leading '-' is a value
+    assert next(x for x in _state(case_dir) if x["id"] == qid)["answer"] == "-05:00"
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/tz", str(logs)).exit_code == 0
+    (s,) = _manifest_src(case_dir)
+    assert s["log_tz"] == "-05:00"
+    import duckdb
+    con = duckdb.connect(str(case_dir / "_system" / "case.duckdb"))
+    try:
+        assert con.execute("SELECT DISTINCT ts_source_tz FROM events").fetchall() == [("-05:00",)]
+    finally:
+        con.close()
+    assert not (case_dir / "QUESTIONS.md").exists()  # nothing open any more
+
+
+def test_bad_values_exit_2(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    logs = tmp_path / "logs"
+    (logs / "zs").mkdir(parents=True)
+    (logs / "zs" / "web.csv").write_text(_zs_csv(17), encoding="utf-8")
+    case_dir = tmp_path / "cases" / "bv"
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/bv", str(logs)).exit_code == 0
+    qid = _qid_of(case_dir, "timezone")
+    for args in ((qid, "Mars/Base"), (qid, "25:99"), (qid, ""), ("--tz", "Q99", "UTC")):
+        assert _answer(cfg, case_dir, *args).exit_code == 2, args
+    assert next(x for x in _state(case_dir) if x["id"] == qid)["status"] == "open"  # nothing recorded
+    assert _answer(cfg, case_dir, qid, "UTC").exit_code == 0
+
+
+def test_unknown_id_and_bad_folder_exit_2(env, tmp_path):
+    tmp_path, ev, brief, cfg = env
+    case_dir = tmp_path / "cases" / "ui"
+    from dfir.case import Case
+    Case.at(case_dir)
+    (case_dir / "case.json").write_text(json.dumps({"layout": 2}), encoding="utf-8")
+    assert _answer(cfg, case_dir, "Q7", "x").exit_code == 2
+    assert _answer(cfg, tmp_path / "nowhere", "Q1", "x").exit_code == 2
+    assert not (tmp_path / "nowhere").exists()  # a bad folder is not created
+
+
+def _zipcrypto_zip(path: Path, name: str, data: bytes, password: str) -> None:
+    """A real traditional-encryption (ZipCrypto) zip, stored: the stdlib can only read those."""
+    import struct
+    import zlib
+    table = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ 0xEDB88320 if c & 1 else c >> 1
+        table.append(c)
+
+    def upd(k, b):
+        k0 = table[(k[0] ^ b) & 0xFF] ^ (k[0] >> 8)
+        k1 = ((k[1] + (k0 & 0xFF)) * 134775813 + 1) & 0xFFFFFFFF
+        k2 = table[(k[2] ^ (k1 >> 24)) & 0xFF] ^ (k[2] >> 8)
+        return [k0, k1, k2]
+
+    keys = [305419896, 591751049, 878082192]
+    for b in password.encode():
+        keys = upd(keys, b)
+    crc = zlib.crc32(data) & 0xFFFFFFFF
+    out = bytearray()
+    for p in bytes(range(11)) + bytes([crc >> 24]) + data:
+        t = (keys[2] | 2) & 0xFFFF
+        out.append(p ^ (((t * (t ^ 1)) >> 8) & 0xFF))
+        keys = upd(keys, p)
+    nm = name.encode()
+    local = struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, 1, 0, 0, 0x21, crc, len(out), len(data),
+                        len(nm), 0) + nm + bytes(out)
+    central = struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, 1, 0, 0, 0x21, crc, len(out),
+                          len(data), len(nm), 0, 0, 0, 0, 0, 0) + nm
+    eocd = struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 1, 1, len(central), len(local), 0)
+    path.write_bytes(local + central + eocd)
+
+
+def test_password_never_written_to_logs(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    pw = "Tr0ub4dor&3-xyz"
+    pkg = tmp_path / "pkg" / "triage.zip"
+    pkg.parent.mkdir()
+    _zipcrypto_zip(pkg, "var/log/auth.log",
+                   b"2026-01-02 03:04:05 host sshd[1]: Accepted password for bob\n" * 5, pw)
+    case_dir = tmp_path / "cases" / "pw"
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case-dir", "cases/pw", str(pkg.parent))
+    assert res.exit_code == 0, res.output
+    qid = _qid_of(case_dir, "archive")
+    assert "password" in next(q for q in _state(case_dir) if q["id"] == qid)["text"]
+    assert _answer(cfg, case_dir, qid, "wrong-password").exit_code == 0
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/pw", str(pkg.parent)).exit_code == 0
+    q = next(x for x in _state(case_dir) if x["id"] == qid)
+    assert q["status"] == "open" and "not accepted" in q["text"]  # the same question, asked again
+    assert _answer(cfg, case_dir, qid, pw).exit_code == 0
+    secret = case_dir / "_system" / "state" / "secrets" / qid
+    assert secret.is_file()  # one-time file until the next run uses it
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case-dir", "cases/pw", str(pkg.parent))
+    assert res.exit_code == 0, res.output
+    assert not secret.exists()  # deleted after use
+    man = json.loads((case_dir / "_system" / "manifest.json").read_text(encoding="utf-8"))
+    assert any(i.get("parent_evidence") for i in man["items"])  # unpacked this time
+    q = next(x for x in _state(case_dir) if x["id"] == qid)
+    assert q["status"] == "answered" and q["applied"] is True
+    for p in case_dir.rglob("*"):
+        if p.is_file():
+            blob = p.read_bytes()
+            assert pw.encode() not in blob and b"wrong-password" not in blob, p
+            if p.suffix == ".zip":  # zip members are compressed: look inside
+                import zipfile
+                with zipfile.ZipFile(p) as z:
+                    for n in z.namelist():
+                        assert pw.encode() not in z.read(n)
+    assert pw not in res.stderr and pw not in res.stdout
+
+
+# ---- Plan E Task 9: logs end to end --------------------------------------------------------------
+
+def _logs_playbooks(monkeypatch):
+    """Real log playbooks; EVTX parsed with a fake reader; the raw image gets hash + media_hash only."""
+    from dfir.pipeline.playbooks import load_playbook as real
+    fake = runner.load_playbook
+
+    def load(name):
+        if name == "log_source":
+            return real(name)
+        if name == "evtx_logs":
+            return Playbook(name, [PlaybookStep("hash", "hash", timeout_s=None),
+                                   PlaybookStep("evtx_parse", "fake_evtx_parse", needs=["hash"])])
+        if name == "windows_disk":
+            return Playbook(name, [PlaybookStep("hash", "hash", timeout_s=None),
+                                   PlaybookStep("media_hash", "media_hash", needs=["hash"],
+                                                when="acquisition_log", timeout_s=None)])
+        return fake(name)
+    monkeypatch.setattr(runner, "load_playbook", load)
+
+
+def _build_log_evidence(root: Path) -> dict:
+    import hashlib
+    import zipfile
+    files = {}
+
+    def put(rel, data):
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+        files[rel] = p
+        return p
+
+    put("crowdstrike/fdr.jsonl", (_FIXLOGS / "crowdstrike_fdr.jsonl").read_bytes())
+    for d in (16, 17, 18):
+        put(f"zscaler/web-{d}.csv", _zs_csv(d))
+    put("linux/auth.log", (_FIXLOGS / "auth.log").read_bytes())
+    put("misc/mystery.csv", "alpha,beta,gamma\n" + "".join(f"v{i},w{i * 7},zz{i}\n" for i in range(12)))
+    auto = (_FIXLOGS / "autoruns.csv").read_text(encoding="utf-8")
+    put("autoruns/autoruns-WS01.csv", b"\xff\xfe" + auto.encode("utf-16-le"))
+    put("autoruns/autorunsc-DC01.csv", b"\xff\xfe" + auto.replace("Updater", "Updater2").encode("utf-16-le"))
+    put("README.txt", "Triage package notes.\nCollected by the response team on site.\n"
+                      "Please keep this folder together with the images.\nContact the case lead for access.\n"
+                      "Nothing in here is parsed.\n")
+    zp = root / "pkg" / "triage-DC01.zip"
+    zp.parent.mkdir(parents=True)
+    with zipfile.ZipFile(zp, "w") as z:
+        z.writestr("uploads/auto/C%3A/Windows/System32/winevt/Logs/Security.evtx", b"ElfFile\x00" + bytes(200))
+    files["pkg/triage-DC01.zip"] = zp
+    img = bytes(510) + b"\x55\xaa" + bytes(range(256)) * 20  # a few KB, MBR signature -> raw_disk
+    put("images/HOST9.dd", img)
+    md5, sha1 = hashlib.md5(img).hexdigest(), hashlib.sha1(img).hexdigest()
+    put("images/HOST9.dd.txt",
+        "Created By AccessData\u00ae FTK\u00ae Imager 9.9.9.9\n\nCase Information:\nAcquired using: ADI9.9.9.9\n\n"
+        "Information for E:\\HOST9\\HOST9:\n\n[Computed Hashes]\n"
+        f" MD5 checksum:    {md5}\n SHA1 checksum:   {sha1}\n\n"
+        "Image Information:\n Acquisition started:   Thu Jan 02 03:04:05 2031\n Segment list:\n"
+        "  E:\\HOST9\\HOST9.dd\n\nImage Verification Results:\n Verification started:  Thu Jan 02 03:14:15 2031\n"
+        f" MD5 checksum:    {md5} : verified\n SHA1 checksum:   {sha1} : verified\n")
+    put("images/HOST9.dd.csv", (_FIXLOGS / "ftk_listing.csv").read_bytes())
+    return files
+
+
+def _logs_by_type(case_dir) -> dict:
+    out = {}
+    for i in _manifest_src(case_dir):
+        out.setdefault(i["log_type"], []).append(i)
+    return out
+
+
+def test_logs_full_run(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    _logs_playbooks(monkeypatch)
+    root = tmp_path / "triage"
+    files = _build_log_evidence(root)
+    before = {k: p.read_bytes() for k, p in files.items()}
+    case_dir = tmp_path / "cases" / "lg"
+    args = ("--case-dir", "cases/lg", "--log-tz", "zscaler=UTC", "--log-tz", "linux=UTC",
+            "--log-year", "linux=2020", str(root))
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, *args)
+    assert res.exit_code == 0, res.output
+    srcs = _logs_by_type(case_dir)
+    assert {"crowdstrike_fdr", "zscaler_nss_web_csv", "linux_auth", "generic_csv", "windows_evtx",
+            "ftk_listing"} <= set(srcs)
+    assert len(srcs["sysinternals_autoruns_csv"]) == 2
+    assert {s["host"] for s in srcs["sysinternals_autoruns_csv"]} == {"WS01", "DC01"}
+    assert len(srcs["zscaler_nss_web_csv"]) == 1 and len(srcs["zscaler_nss_web_csv"][0]["members"]) == 3
+    labels = [i["label"] for i in _manifest_src(case_dir)]
+    assert all(l.startswith("L") for l in labels) and len(set(labels)) == len(labels)
+    # 03_parsed per source and category
+    for s in _manifest_src(case_dir):
+        if s["log_type"] in ("generic_csv", "ftk_listing"):
+            continue
+        csvs = list((case_dir / "03_parsed" / s["label"]).rglob("*.csv"))
+        assert csvs, s["label"]
+    man = json.loads((case_dir / "_system" / "manifest.json").read_text(encoding="utf-8"))
+    # README.txt: listed as a text document, never parsed, never asked about
+    (readme,) = [i for i in man["items"] if i["path"].endswith("README.txt")]
+    assert readme["kind"] == "text_document" and not readme.get("source_key")
+    md = (case_dir / "QUESTIONS.md").read_text(encoding="utf-8")
+    assert "README.txt" not in md
+    qs = [q for q in _state(case_dir) if q["status"] == "open"]
+    assert sorted(q["kind"] for q in qs) == ["host", "log_type", "timezone", "timezone"]
+    tz_srcs = {q["evidence_id"] for q in qs if q["kind"] == "timezone"}
+    assert tz_srcs == {s["evidence_id"] for s in srcs["sysinternals_autoruns_csv"]}
+    (unk,) = srcs["generic_csv"]
+    assert unk["log_status"] == "unknown" and "mystery.csv" in md
+    # register: log types and the acquisition match
+    reg = (case_dir / "01_evidence" / "evidence_register.csv")
+    import csv
+    with reg.open(encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    types = {r["label"]: (r.get("log_type") or "").split(" ")[0] for r in rows}
+    assert {"windows_evtx", "zscaler_nss_web_csv", "crowdstrike_fdr", "linux_auth", "ftk_listing",
+            "generic_csv", "sysinternals_autoruns_csv"} <= set(types.values())
+    (img,) = [i for i in man["items"] if i["path"].endswith("HOST9.dd")]
+    assert img["acquisition_match"] == "match" and img["acquisition_log"] and img["acquisition_listing"]
+    assert [r["acquisition_match"] for r in rows if r["label"] == img["label"]] == ["match"]
+    # every written file is declared
+    from dfir.activity_export import read_activity
+    acts = list(read_activity(case_dir))
+    assert not [r for r in acts if r["action"] == "inventory"], "undeclared files"
+    # answer both timezones, re-run: each Autoruns source re-parsed once; totals stable on a third run
+    ids = [s["evidence_id"] for s in srcs["sysinternals_autoruns_csv"]]
+    steps = json.loads((case_dir / "_system" / "state" / "steps.json").read_text(encoding="utf-8"))
+    for i in ids:  # the short category-heading row is kept (padded), nothing is skipped
+        lp = steps[i]["log_parse"]
+        assert lp["status"] == "done" and "skipped 0" in " ".join(lp["notes"]), lp
+    before_counts = _events_by_eid(case_dir)
+    assert before_counts[srcs["windows_evtx"][0]["evidence_id"]] == 2  # the EVTX inside the zip
+    assert all(before_counts[i] >= 1 for i in ids)
+    for q in qs:
+        if q["kind"] == "timezone":
+            assert _answer(cfg, case_dir, "--tz", q["id"], "+02:00").exit_code == 0
+    totals = []
+    for _ in range(2):
+        _router(monkeypatch, {"fake": lambda c: _good_model()})
+        r = _run(cfg, *args)
+        assert r.exit_code == 0, r.output
+        totals.append(_events_by_eid(case_dir))
+    changed = _changed_ids(case_dir)
+    assert sorted(changed) == sorted(ids)  # once each, nothing else re-parsed
+    assert totals[0] == totals[1] == before_counts
+    assert {s["log_tz"] for s in _logs_by_type(case_dir)["sysinternals_autoruns_csv"]} == {"+02:00"}
+    assert not [q for q in _state(case_dir) if q["status"] == "open" and q["kind"] == "timezone"]
+    assert all(p.read_bytes() == before[k] for k, p in files.items())  # evidence untouched
+    assert not [r for r in read_activity(case_dir) if r["action"] == "inventory"], "undeclared files"

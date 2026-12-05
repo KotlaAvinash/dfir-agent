@@ -13,7 +13,7 @@ import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
-INDEX_COLUMNS = ["path_in_image", "extracted_path", "size_bytes", "sha256", "mtime_utc", "atime_utc",
+INDEX_COLUMNS = ["path_in_image", "extracted_path", "size_bytes", "sha256", "md5", "mtime_utc", "atime_utc",
                  "ctime_utc", "btime_utc", "status", "reason", "step"]
 
 
@@ -43,19 +43,29 @@ def stat_times(path) -> dict:
             "ctime_utc": fmt_time(get("st_ctime")), "btime_utc": fmt_time(get("st_birthtime"))}
 
 
-def copy_hashed(src, dest: Path) -> tuple[str, int]:
-    """Copy ``src`` (opened 'rb') to ``dest`` computing sha256; the file is read-only afterwards.
+def copy_hashed(src, dest: Path) -> tuple[str, int, str]:
+    """Copy ``src`` (opened 'rb') to ``dest`` computing sha256 and md5 in one pass; the file is read-only afterwards.
     An existing read-only ``dest`` is overwritten. A failed copy leaves no partial file."""
+    with src.open("rb") as fi:
+        return write_hashed(fi, dest)
+
+
+def write_hashed(fi, dest: Path, check=None) -> tuple[str, int, str]:
+    """Stream the binary file object ``fi`` into ``dest`` (sha256 and md5 while writing, read-only after).
+    ``check(bytes_so_far)`` may raise to abort; a failed write leaves no partial file."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         os.chmod(dest, stat.S_IWRITE | stat.S_IREAD)
-    h, n = hashlib.sha256(), 0
+    h, m, n = hashlib.sha256(), hashlib.md5(), 0
     try:
-        with src.open("rb") as fi, dest.open("wb") as fo:
+        with dest.open("wb") as fo:
             while chunk := fi.read(1024 * 1024):
-                h.update(chunk)
-                fo.write(chunk)
                 n += len(chunk)
+                if check is not None:
+                    check(n)
+                h.update(chunk)
+                m.update(chunk)
+                fo.write(chunk)
     except BaseException:
         try:
             dest.unlink()
@@ -63,7 +73,7 @@ def copy_hashed(src, dest: Path) -> tuple[str, int]:
             pass
         raise
     os.chmod(dest, stat.S_IREAD)
-    return h.hexdigest(), n
+    return h.hexdigest(), n, m.hexdigest()
 
 
 def write_index_part(path: Path, rows: list[dict]) -> None:
@@ -102,7 +112,7 @@ def load_artifact_index(con, index_csv: Path, evidence_id: str) -> int:
             con.execute(
                 "INSERT INTO artifacts(evidence_id, path, hashes, extracted_path, recovered) "
                 "VALUES (?, ?, ?, ?, false)",
-                [evidence_id, r["path_in_image"], json.dumps({"sha256": r["sha256"]}),
+                [evidence_id, r["path_in_image"], json.dumps({"sha256": r["sha256"], "md5": r.get("md5") or ""}),
                  r["extracted_path"]])
         con.execute("COMMIT")
     except BaseException:

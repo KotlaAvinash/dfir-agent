@@ -1,0 +1,16 @@
+name: ftk_listing
+title: FTK Imager file listing (CSV)
+family: ftk
+category: filesystem
+format: csv
+required_keys: [Filename, Full Path, Size]
+any_keys: [Created, Modified, Accessed]
+path_hints: [ftk, listing]
+ts_spec: 'strptime:%Y-%m-%d %H:%M:%S|%m/%d/%Y %I:%M:%S %p|%m/%d/%Y %H:%M:%S|%Y-%m-%d %H:%M:%S.%f'
+group: per_file
+fields:
+  ts: {sources: [Modified, Created, Accessed]}
+  object_path: Full Path
+  action: Is Deleted
+  event_type: Filename
+  message: Filename

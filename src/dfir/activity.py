@@ -46,6 +46,8 @@ class OutputFile:
     # the file keeps changing after this record (e.g. a log that is still being appended to),
     # so its size/sha256 describe it only as of this record
     point_in_time: bool = False
+    # MD5 of the same single read as sha256 (older records have none)
+    md5: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -59,19 +61,22 @@ def describe_file(path: Path, format: str, rows: int | None = None) -> OutputFil
     p = Path(path).resolve()
     size: int | None = None
     digest: str | None = None
+    md5: str | None = None
     try:
         h = hashlib.sha256()
+        m = hashlib.md5()
         with p.open("rb") as fh:
             while True:
                 chunk = fh.read(_CHUNK)
                 if not chunk:
                     break
                 h.update(chunk)
+                m.update(chunk)
         size = p.stat().st_size
-        digest = h.hexdigest()
+        digest, md5 = h.hexdigest(), m.hexdigest()
     except OSError:
-        size = digest = None
-    return OutputFile(str(p), str(p.parent), p.name, format, size, digest, rows)
+        size = digest = md5 = None
+    return OutputFile(str(p), str(p.parent), p.name, format, size, digest, rows, md5=md5)
 
 
 def output_dict(o: Any) -> dict[str, Any]:
@@ -88,7 +93,7 @@ def output_dict(o: Any) -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         pass
     return {"path": str(o), "folder": None, "file": None, "format": "unknown", "size_bytes": None,
-            "sha256": None, "rows": None}
+            "sha256": None, "rows": None, "md5": None}
 
 
 def _outputs(outputs: Any) -> list[dict[str, Any]]:
@@ -153,7 +158,8 @@ def _fmt_output(o: dict[str, Any]) -> str:
     size = "-" if o.get("size_bytes") is None else f"{o['size_bytes']} bytes"
     sha = o.get("sha256") or "-"
     rows = "-" if o.get("rows") is None else o["rows"]
-    return f"{o.get('path')} | {o.get('format')} | {size} | sha256 {sha} | rows {rows}"
+    md5 = f" | md5 {o['md5']}" if o.get("md5") else ""
+    return f"{o.get('path')} | {o.get('format')} | {size} | sha256 {sha}{md5} | rows {rows}"
 
 
 def _fmt_input(i: Any) -> str:
@@ -163,6 +169,8 @@ def _fmt_input(i: Any) -> str:
             parts.append(str(i["evidence_id"]))
         if i.get("sha256"):
             parts.append(f"sha256 {i['sha256']}")
+        if i.get("md5"):
+            parts.append(f"md5 {i['md5']}")
         return " | ".join(parts)
     return str(i)
 

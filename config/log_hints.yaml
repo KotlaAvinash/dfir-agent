@@ -1,0 +1,10 @@
+# Pre-seeded answers for loose logs (same as --log-hint / --log-tz / --log-year on `dfir run`,
+# which win over this file). Keys are substrings of the log's input-relative path
+# (<input folder name>/<path below it>): case-insensitive, \ and / are the same, longest match wins.
+# A profile hint applies when a source is first identified; later, answer its question instead.
+profiles: {}
+#  export/zscaler: zscaler_nss_web_csv
+timezones: {}
+#  web01/var/log: "+05:30"        # UTC, +HH:MM or an IANA name (Europe/Berlin)
+years: {}
+#  web01/var/log: 2020            # for year-less timestamps (syslog)

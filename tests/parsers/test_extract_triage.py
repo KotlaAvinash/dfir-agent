@@ -122,6 +122,7 @@ def test_index_has_hash_and_times(env):
     (row,) = _part(ctx)
     assert row["path_in_image"] == "C:/Windows/System32/config/SYSTEM"
     assert row["sha256"] == hashlib.sha256(b"hive").hexdigest() and row["size_bytes"] == "4"
+    assert row["md5"] == hashlib.md5(b"hive").hexdigest()
     assert row["mtime_utc"] == "2024-03-01T10:00:00Z" and row["atime_utc"] == "2024-03-01T10:00:01Z"
     assert row["ctime_utc"] == "2024-03-01T10:00:02Z" and row["btime_utc"] == ""
     assert row["status"] == "done" and row["step"] == "extract_triage"

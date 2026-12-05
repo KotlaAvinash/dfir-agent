@@ -1,0 +1,4 @@
+_time,ComputerName,aid,event_simpleName,UserName,ImageFileName,CommandLine,ParentBaseFileName,TargetProcessId
+2020-09-18T04:17:00.123+00:00,DESKTOP-TEST01,aaaabbbbccccddddeeeeffff00001111,ProcessRollup2,alice,\Device\HarddiskVolume3\Windows\System32\cmd.exe,cmd.exe /c whoami,explorer.exe,4321
+2020-09-18T04:17:05.456+00:00,DESKTOP-TEST01,aaaabbbbccccddddeeeeffff00001111,ProcessRollup2,alice,\Device\HarddiskVolume3\Windows\System32\whoami.exe,whoami,cmd.exe,4400
+2020-09-18T04:18:11.001+00:00,DESKTOP-TEST01,aaaabbbbccccddddeeeeffff00001111,ProcessRollup2,bob,\Device\HarddiskVolume3\Windows\System32\net.exe,net user,cmd.exe,4500

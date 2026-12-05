@@ -1,0 +1,15 @@
+name: syslog_rfc3164
+title: Syslog (RFC 3164, BSD)
+family: syslog
+category: system
+format: syslog
+required_keys: [timestamp, host, program]
+path_hints: [syslog, messages, daemon.log, kern.log]
+ts_spec: rfc3164
+fields:
+  ts: timestamp
+  host: host
+  process: program
+  pid: pid
+  message: message
+naive_ts: true

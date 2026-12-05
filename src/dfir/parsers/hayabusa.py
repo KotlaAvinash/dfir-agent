@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import re
 import subprocess
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from typing import Iterator
 
 from dfir.activity import declare_file
 from dfir.intake.manifest import EvidenceItem
+from dfir.pathsafe import fs_key
 from dfir.pipeline.base import StepContext, StepOutput, register
 
 # Hayabusa 4.5.1 renamed ``csv-timeline`` to ``dfir-timeline`` (CSV is still its default output).
@@ -27,14 +29,16 @@ _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\
 csv.field_size_limit(1 << 28)  # Details / ExtraFieldInfo can be very large
 
 
-def build_argv(exe: Path, evtx_dir: Path, out_csv: Path) -> list[str]:
+def build_argv(exe: Path, evtx_dir: Path, out_csv: Path, single_file: bool = False) -> list[str]:
     """Exact hayabusa command line: non-interactive, UTC, verbose profile, no rule update.
 
     Paths are made absolute: hayabusa runs with cwd = its own directory (so it finds
     ./rules and ./config), where relative case paths would resolve to the wrong place.
+    ``single_file``: scan one EVTX file (``-f``) instead of a folder (``-d``, recursive).
     """
     return [str(Path(exe).resolve()), SUBCOMMAND,
-            "-d", str(Path(evtx_dir).resolve()), "-o", str(Path(out_csv).resolve()),
+            "-f" if single_file else "-d", str(Path(evtx_dir).resolve()),
+            "-o", str(Path(out_csv).resolve()),
             "-p", "verbose",
             "-U",   # UTC timestamps
             "-w",   # no wizard prompt
@@ -91,6 +95,14 @@ def csv_to_rows(csv_path: Path, evidence_id: str) -> Iterator[dict]:
             }
 
 
+def _any_evtx(root: Path) -> bool:
+    """Any ``.evtx`` under ``root`` (hayabusa ``-d`` scans sub-folders too)."""
+    for _dirpath, _dirnames, filenames in os.walk(root):
+        if any(n.lower().endswith(".evtx") for n in filenames):
+            return True
+    return False
+
+
 def _tool_version(exe: Path) -> str:
     try:
         p = subprocess.run([str(exe), "help"], capture_output=True, text=True, timeout=30,
@@ -115,13 +127,23 @@ class Hayabusa:
     name = "hayabusa"
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
-        # evtx_dir comes from the dissect_evtx_extract dependency (any dep providing one)
-        evtx_dir_s = next((a.get("evtx_dir") for a in ctx.dep_artifacts.values()
-                           if isinstance(a, dict) and a.get("evtx_dir")), None)
+        # evtx_dir comes from the dissect_evtx_extract dependency (disk images) or evtx_dir /
+        # evtx_file from evtx_source (loose EVTX log sources, scanned where they are)
+        deps = [a for a in ctx.dep_artifacts.values() if isinstance(a, dict)]
+        evtx_dir_s = next((a.get("evtx_dir") for a in deps if a.get("evtx_dir")), None)
+        evtx_file_s = next((a.get("evtx_file") for a in deps if a.get("evtx_file")), None)
+        # allowlist (loose EVTX sources): keep only detections from these member files
+        allowed = next((a.get("include") for a in deps if a.get("include") is not None), None)
+        include = {fs_key(p) for p in allowed} if allowed is not None else None
         evtx_dir = Path(evtx_dir_s).resolve() if evtx_dir_s else None
+        single = evtx_dir is None and bool(evtx_file_s)
+        if single:
+            evtx_dir = Path(evtx_file_s).resolve()
         has_evtx = False
-        if evtx_dir is not None and evtx_dir.is_dir():
-            has_evtx = any(f.is_file() and f.suffix.lower() == ".evtx" for f in evtx_dir.iterdir())
+        if single:
+            has_evtx = evtx_dir.is_file()
+        elif evtx_dir is not None and evtx_dir.is_dir():
+            has_evtx = _any_evtx(evtx_dir)
         if not has_evtx:
             return StepOutput("failed", notes=["no EVTX to scan"], tool="hayabusa")
 
@@ -137,7 +159,7 @@ class Hayabusa:
         log = work / "hayabusa.log"
         out_csv.unlink(missing_ok=True)
         timeout = max(_MIN_TIMEOUT_S, int(ctx.settings.step_timeout_s) - 60)
-        argv = build_argv(exe, evtx_dir, out_csv)  # relative ./rules resolves against cwd
+        argv = build_argv(exe, evtx_dir, out_csv, single)  # relative ./rules resolves against cwd
         cmd = {"command": list(argv), "log_file": log}
 
         def written(rows_file: Path | None = None, rows: int | None = None) -> list:
@@ -169,12 +191,20 @@ class Hayabusa:
                               outputs=written())
 
         rows_file = work / "rows.jsonl"
-        n = 0
+        n = dropped = no_file = 0
         notes: list[str] = []
         try:
             with rows_file.open("w", encoding="utf-8", newline="\n") as out:
                 if have_csv:
                     for row in csv_to_rows(out_csv, item.evidence_id):
+                        if include is not None:
+                            src = (row.get("event") or {}).get("source_file")
+                            if not src:
+                                no_file += 1  # cannot tell whose file: never risk a double
+                                continue
+                            if fs_key(src) not in include:
+                                dropped += 1  # another source's (or a duplicate) EVTX file
+                                continue
                         out.write(json.dumps(row, ensure_ascii=True) + "\n")
                         n += 1
         except (OSError, csv.Error, UnicodeDecodeError) as e:
@@ -185,6 +215,12 @@ class Hayabusa:
         if proc.returncode != 0:
             status = "partial"
             notes.append(f"hayabusa exited {proc.returncode}: {_log_tail(log)}")
+        if dropped:
+            notes.append(f"{dropped} detection(s) dropped: their EVTX file is not a member of this "
+                         "log source (another source's file or a duplicate)")
+        if no_file:
+            notes.append(f"{no_file} detection(s) dropped: no EvtxFile value, so they cannot be "
+                         "attributed to a member of this log source")
         if n == 0:
             notes.append("no detections")
         return StepOutput(status, rows_file, {"csv": str(out_csv), "log": str(log)}, notes,

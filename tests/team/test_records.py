@@ -64,6 +64,28 @@ def test_discussion_messages_votes_decisions_notes(tmp_path):
     assert "ü" in (tmp_path / "messages.jsonl").read_text(encoding="utf-8")
 
 
+def test_persisted_ts_is_real_for_messages_and_votes(tmp_path):
+    r = TeamRecords(tmp_path)
+    m = Message("D1", "critic", "critic-1", "hi", [])
+    v = Vote("D1", "F1", "critic-1", "m", "accept", "why")
+    r.add_message(m)
+    r.add_vote(v)
+    pm = json.loads((tmp_path / "messages.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    pv = json.loads((tmp_path / "votes.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert pm["ts"] and pm["ts"] == m.ts
+    assert pv["ts"] and pv["ts"] == v.ts
+
+
+def test_note_colliding_keys_do_not_overwrite(tmp_path):
+    r = TeamRecords(tmp_path)
+    r.note("budget", ts="bogus", n=1)  # `kind` itself cannot collide: Python rejects the duplicate kwarg
+    n = r.notes("budget")[0]
+    assert n["kind"] == "budget" and n["ts"] != "bogus"
+    assert n["data_ts"] == "bogus" and n["n"] == 1
+    disk = json.loads((tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert disk["kind"] == "budget" and disk["ts"] == n["ts"]
+
+
 def test_finalize_hashes_files(tmp_path):
     r = TeamRecords(tmp_path)
     r.write_task(_task())

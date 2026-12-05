@@ -96,7 +96,8 @@ class TeamRecords:
 
     def _append(self, name: str, rec: dict) -> str:
         ts = _now()
-        line = json.dumps({"ts": ts, **rec}, ensure_ascii=False, default=str)
+        line = json.dumps({"ts": ts, **{k: v for k, v in rec.items() if k != "ts"}},
+                          ensure_ascii=False, default=str)
         with self._lock, self._path(name).open("a", encoding="utf-8", newline="\n") as fh:
             fh.write(line + "\n")
             fh.flush()
@@ -168,7 +169,9 @@ class TeamRecords:
 
     def note(self, kind: str, **data: Any) -> None:
         with self._lock:
-            rec = {"kind": kind, **data}
+            # caller keys that collide with the fixed keys are kept under a "data_" prefix
+            extra = {(f"data_{k}" if k in ("ts", "kind") else k): v for k, v in data.items()}
+            rec = {"kind": kind, **extra}
             ts = self._append("events", rec)
             self._notes.append(json.loads(json.dumps({"ts": ts, **rec}, default=str)))
 
@@ -178,8 +181,11 @@ class TeamRecords:
 
     def finalize(self) -> list[OutputFile]:
         with self._lock:
-            outs = [describe_file(p, "jsonl", rows=sum(1 for _ in p.open("rb")))
-                    for p in sorted(self.dir.glob("*.jsonl"))]
+            outs = []
+            for p in sorted(self.dir.glob("*.jsonl")):
+                with p.open("rb") as fh:
+                    rows = sum(1 for _ in fh)
+                outs.append(describe_file(p, "jsonl", rows=rows))
             if self.activity is not None:
                 self.activity.event("analysis", "artifact_written", "system:team", "records", outputs=outs)
             return outs

@@ -15,7 +15,9 @@ def _mk(b, by="lead-1", title="t"):
 
 def test_lead_creates_open_task(board):
     t = _mk(board)
-    assert t.status == "open" and t.id == "T1" and board.get("T1") is t or board.get("T1").status == "open"
+    assert t.status == "open"
+    assert t.id == "T1"
+    assert board.get("T1").status == "open"
     assert _mk(board, by="orchestrator").status == "open"
     assert board.records.tasks()[0].id == "T1"
 

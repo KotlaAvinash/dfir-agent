@@ -57,7 +57,12 @@ export function mockApiPlugin(): Plugin {
         // SSE: replay activity records at REPLAY_PER_SECOND from Last-Event-ID / after_seq
         const stream = /^\/api\/cases\/([^/?]+)\/stream(?:\?|$)/.exec(url);
         if (stream && method === "GET") {
-          const id = decodeURIComponent(stream[1]);
+          let id: string;
+          try {
+            id = decodeURIComponent(stream[1]);
+          } catch {
+            return send(res, 400, { detail: "malformed percent-encoding in the path" });
+          }
           const c = Object.prototype.hasOwnProperty.call(cases, id) ? cases[id] : undefined;
           if (!c) return send(res, 404, { detail: "case not found" });
           const header = Number.parseInt(String(req.headers["last-event-id"] ?? ""), 10);

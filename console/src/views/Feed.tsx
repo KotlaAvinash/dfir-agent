@@ -1,5 +1,6 @@
 import { memo, useRef, useState } from "react";
 import type { ActivityRecord } from "../api/types";
+import { agentFeed, recordText } from "../live/records";
 import type { DrawerContent } from "../shell/CaseContext";
 import { RecordBody } from "../shell/RecordBody";
 
@@ -21,7 +22,7 @@ export type OpenDrawer = (c: DrawerContent) => void;
 /** One feed line. Memoised on the (immutable) record, so a new record never re-renders old rows. */
 export const FeedRow = memo(function FeedRow({ record, onOpen }: { record: ActivityRecord; onOpen: OpenDrawer }) {
   const who = whoOf(record.actor);
-  const text = record.message ?? record.action;
+  const text = recordText(record);
   return (
     <li data-seq={record.seq}>
       <span className="ts">{record.ts_start.slice(11, 19)}</span>
@@ -71,27 +72,34 @@ export function useFeedHold(newestSeq: number) {
   };
 }
 
-/** A newest-first record feed with the hold policy; shared by the overview and the Analysis screen. */
+/**
+ * The agent feed with the hold policy; shared by the overview and the Analysis screen. It takes
+ * the whole record list (oldest first) so a hold can pick its rows at the freeze point first and
+ * only then keep the newest `limit` of them: records arriving while held never push rows off.
+ */
 export function LiveFeed({
   records,
+  limit,
   label,
   emptyText,
   onOpen,
 }: {
-  /** Newest first. */
+  /** Ascending by seq; any kind, the feed keeps the agent and verifier records. */
   records: readonly ActivityRecord[];
+  limit: number;
   label: string;
   emptyText: string;
   onOpen: OpenDrawer;
 }) {
-  const hold = useFeedHold(records.length ? records[0].seq : 0);
-  const shown = hold.frozenAt === null ? records : records.filter((r) => r.seq <= hold.frozenAt!);
-  const held = records.length - shown.length;
+  const newestAgent = agentFeed(records, 1)[0];
+  const hold = useFeedHold(newestAgent ? newestAgent.seq : 0);
+  const shown = agentFeed(records, limit, hold.frozenAt ?? Number.POSITIVE_INFINITY);
+  const held = hold.frozenAt === null ? 0 : agentFeed(records, Number.POSITIVE_INFINITY).filter((r) => r.seq > hold.frozenAt!).length;
   return (
     <>
       {held > 0 && (
         <button type="button" className="feed-new" onClick={hold.showNew}>
-          {held} new {held === 1 ? "record" : "records"} â€” show
+          {held} new {held === 1 ? "record" : "records"} — show
         </button>
       )}
       {shown.length === 0 ? (

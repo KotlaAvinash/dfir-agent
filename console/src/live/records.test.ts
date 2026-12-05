@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ActivityRecord, Step } from "../api/types";
-import { agentFeed, deriveRunning, mergeRecords, recordFindingKey, slotView, verdictOf } from "./records";
+import { agentFeed, deriveRunning, highestSeq, mergeRecords, nonEmpty, recordFindingKey, recordText, slotView, verdictOf } from "./records";
 
 function rec(seq: number, over: Partial<ActivityRecord> = {}): ActivityRecord {
   return {
@@ -124,5 +124,64 @@ describe("verifier records (real log shape)", () => {
     const old = rec(2, { kind: "finding_verified", status: "failed", error: "why", details: { id: "F3" } });
     expect(recordFindingKey(old)).toBe("3");
     expect(verdictOf(old)).toEqual({ status: "rejected", reason: "why" });
+  });
+});
+
+describe("real-shape records (blank strings, not null)", () => {
+  it("nonEmpty treats a blank string as missing", () => {
+    expect(nonEmpty("")).toBeNull();
+    expect(nonEmpty(null)).toBeNull();
+    expect(nonEmpty("x")).toBe("x");
+  });
+
+  it("a step start with tool \"\" keeps the tool name the server reported", () => {
+    const steps = [step({ action_id: 1, tool: "hayabusa", worker_slot: 2 })];
+    const recs = [rec(1, { tool: "", action: "s0001", message: "", details: { worker_slot: 2 } })];
+    expect(deriveRunning(steps, recs)[0].tool).toBe("hayabusa");
+    // with no server step the action id is shown rather than a blank
+    expect(deriveRunning([], recs)[0].tool).toBe("s0001");
+  });
+
+  it("recordText falls back from a blank message to the tool call and its arguments", () => {
+    const call = rec(1, {
+      kind: "agent_tool_call", actor: "agent:lead", action: "query_events", message: "",
+      details: { arguments: { host: "WS01", limit: 5 }, result_chars: 10 },
+    });
+    expect(recordText(call)).toBe("query_events(host=WS01, limit=5)");
+    expect(recordText(rec(2, { kind: "agent_tool_call", action: "list_hosts", message: "", details: null }))).toBe("list_hosts");
+    expect(recordText(rec(3, { kind: "agent_step", action: "turn", message: "", details: { text: "looking at logons" } }))).toBe("looking at logons");
+    expect(recordText(rec(4, { kind: "stage_failed", action: "parse", message: "", error: "boom" }))).toBe("boom");
+    expect(recordText(rec(5, { message: "hello" }))).toBe("hello");
+  });
+
+  it("an interrupted record closes the step with its action_id (a crashed step after resume)", () => {
+    const recs = [
+      rec(1, { run_id: "r1", tool: "mft", action: "s1" }),
+      rec(2, { run_id: "r1", tool: "evtx", action: "s2" }),
+      rec(10, { run_id: "r2", kind: "interrupted", action_id: 1, status: "interrupted", phase: "examination" }),
+    ];
+    expect(deriveRunning([], recs).map((r) => r.tool)).toEqual(["evtx"]);
+  });
+
+  it("slots come from the latest run only", () => {
+    const recs = [
+      rec(1, { run_id: "r1", tool: "old" }),
+      rec(10, { run_id: "r2", action_id: 10, tool: "new" }),
+    ];
+    expect(deriveRunning([], recs).map((r) => r.tool)).toEqual(["new"]);
+  });
+});
+
+describe("feed and seq helpers", () => {
+  it("agentFeed with maxSeq takes the newest rows at or below the freeze point", () => {
+    const recs = [1, 2, 3, 4, 5, 6].map((n) => rec(n, { actor: "agent:lead", kind: "agent_step" }));
+    expect(agentFeed(recs, 2, 4).map((r) => r.seq)).toEqual([4, 3]);
+  });
+
+  it("highestSeq finds the newest record of the given kinds", () => {
+    const recs = [rec(1), rec(2, { kind: "finding_recorded" }), rec(3, { kind: "agent_step" })];
+    expect(highestSeq(recs, ["step_started"])).toBe(1);
+    expect(highestSeq(recs, ["finding_recorded", "step_started"])).toBe(2);
+    expect(highestSeq(recs, ["run_finished"])).toBe(0);
   });
 });

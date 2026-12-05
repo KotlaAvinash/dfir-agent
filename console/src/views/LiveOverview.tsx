@@ -1,6 +1,6 @@
 import { memo, useCallback } from "react";
 import type { ConnectionState, Finding } from "../api/types";
-import { agentFeed, type RunningTool } from "../live/records";
+import { type RunningTool } from "../live/records";
 import { useLiveActivity } from "../live/useLiveActivity";
 import { useCase } from "../shell/CaseContext";
 import { PHASE_LABELS } from "../shell/model";
@@ -54,7 +54,6 @@ export function LiveOverview() {
   const { detail, loadError, openDrawer } = useCase();
   const live = useLiveActivity();
   const open = useCallback<OpenDrawer>((c) => openDrawer(c), [openDrawer]);
-  const feed = agentFeed(live.records, FEED_ROWS);
 
   if (!detail) return <div className="panel-body">{!loadError && <p className="sub">Loading…</p>}</div>;
 
@@ -119,7 +118,7 @@ export function LiveOverview() {
           <div className="grid g2" style={{ marginTop: 12 }}>
             <div className="card">
               <h3>Live agent feed</h3>
-              <LiveFeed records={feed} label="Live agent feed" emptyText="No agent activity yet." onOpen={open} />
+              <LiveFeed records={live.records} limit={FEED_ROWS} label="Live agent feed" emptyText="No agent activity yet." onOpen={open} />
             </div>
             <div className="card">
               <h3>Latest findings</h3>

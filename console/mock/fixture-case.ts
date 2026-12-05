@@ -16,7 +16,7 @@ import type {
   TimelineRow,
   TrailEntry,
 } from "../src/api/types";
-import { findingKey, recordFindingKey } from "../src/live/records";
+import { findingKey, recordFindingKey, recordText } from "../src/live/records";
 
 export const FIXTURE_CASE_ID = "hackathon-01";
 export const LEGACY_CASE_ID = "legacy-case";
@@ -58,6 +58,8 @@ const iso = (ms: number) => new Date(ms).toISOString();
 const pick = <T>(rand: () => number, xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)];
 
 const CASE_DIR = "C:/cases/hackathon-01";
+/** Paths the log records are absolute Windows paths (Python str(Path)). */
+const CASE_DIR_WIN = "C:\\cases\\hackathon-01";
 const RUN_ID = "20261204T100000Z";
 const T0 = Date.UTC(2026, 11, 4, 10, 0, 0);
 
@@ -184,7 +186,7 @@ function evidenceItems(): EvidenceItem[] {
   const rand = prng(11);
   return [
     { evidence_id: "E001", path: "D:/evidence/WS01-disk.E01", segments: ["D:/evidence/WS01-disk.E02", "D:/evidence/WS01-disk.E03", "D:/evidence/WS01-disk.E04"], kind: "ewf", encrypted: false, size: 48_200_000_000, mtime_ns: 1_764_000_000_000_000_000, sha256: hex(rand, 64), md5: hex(rand, 32), playbook: "windows_disk", status: "pending", notes: [], label: "WS01 system disk", host: "WS01", os: "Windows 10", filesystems: ["NTFS"], probed: true },
-    { evidence_id: "E002", path: "D:/evidence/crowdstrike-fdr-ws01.csv", segments: [], kind: "text_log", encrypted: false, size: 91_000_000, mtime_ns: 1_764_000_100_000_000_000, sha256: hex(rand, 64), md5: hex(rand, 32), playbook: "log_source", status: "pending", notes: ["timestamps have no timezone: assuming UTC"], label: "CrowdStrike FDR export", host: "WS01", os: null, filesystems: [], probed: true, log_type: "crowdstrike_fdr", log_status: "tentative", log_score: 0.62, members: ["D:/evidence/crowdstrike-fdr-ws01.csv", "D:/evidence/crowdstrike-fdr-ws01-2.csv"], acquisition_match: null },
+    { evidence_id: "E002", path: "D:/evidence/crowdstrike-fdr-ws01.csv", segments: [], kind: "log_source", encrypted: false, size: 91_000_000, mtime_ns: 1_764_000_100_000_000_000, sha256: hex(rand, 64), md5: hex(rand, 32), playbook: "log_source", status: "pending", notes: ["timestamps have no timezone: assuming UTC"], label: "CrowdStrike FDR export", host: "WS01", os: null, filesystems: [], probed: true, log_type: "crowdstrike_fdr", log_status: "tentative", log_score: 0.62, members: ["D:/evidence/crowdstrike-fdr-ws01.csv", "D:/evidence/crowdstrike-fdr-ws01-2.csv"], acquisition_match: null },
     { evidence_id: "E003", path: "D:/evidence/backup.vhdx", segments: [], kind: "vhdx", encrypted: true, size: 120_000_000_000, mtime_ns: 1_764_000_200_000_000_000, sha256: null, md5: null, playbook: null, status: "encrypted", notes: ["encrypted: BitLocker, keys required (not supported in M1)"], label: null, host: null, os: null, filesystems: [], probed: false },
   ];
 }
@@ -244,17 +246,18 @@ function buildActivity(idByKey: Map<string, number>): ActivityRecord[] {
   const sha = () => hex(rand, 64);
   const md5 = () => hex(rand, 32);
   const outFile = (rel: string, format: string, rows: number | null, size?: number): OutputFile => {
-    const full = `${CASE_DIR}/${rel}`;
-    const i = full.lastIndexOf("/");
+    const full = `${CASE_DIR_WIN}\\${rel.replace(/\//g, "\\")}`;
+    const i = full.lastIndexOf("\\");
     return { path: full, folder: full.slice(0, i), file: full.slice(i + 1), format, size_bytes: size ?? 1000 + Math.floor(rand() * 5_000_000), sha256: sha(), md5: md5(), rows };
   };
 
   // case opened
   push({ phase: "system", kind: "case_opened", actor: "system:intake", action: "open_case", status: "done", message: "case opened: brief.md copied", outputs: [outFile("00_brief/brief.md", "md", null, 812)] });
+  push({ phase: "system", kind: "run_started", actor: "system:dfir", action: "run", status: "done", message: `run ${RUN_ID}`, tool: "", tool_version: "", details: { case: FIXTURE_CASE_ID, evidence: ["D:\\evidence\\WS01-disk.E01"] } });
 
   // 1 identification
   const p1 = startRec({ phase: "identification", kind: "phase_started", actor: "system:intake", action: "identification", message: "identification started" });
-  for (const [id, label, kind] of [["E001", "WS01-disk.E01", "ewf"], ["E002", "crowdstrike-fdr-ws01.csv", "text_log"], ["E003", "backup.vhdx", "vhdx"]] as const) {
+  for (const [id, label, kind] of [["E001", "WS01-disk.E01", "ewf"], ["E002", "crowdstrike-fdr-ws01.csv", "log_source"], ["E003", "backup.vhdx", "vhdx"]] as const) {
     tick(0.3);
     const s = startRec({ phase: "identification", kind: "step_started", actor: "system:intake", action: "identify", evidence_id: id, message: `identifying ${label}` });
     finish(s, 0.6, { status: "done", message: `${label}: ${kind}${id === "E003" ? " (BitLocker, encrypted)" : ""}` });
@@ -277,22 +280,25 @@ function buildActivity(idByKey: Map<string, number>): ActivityRecord[] {
     const { files } = d;
     if (d.status !== "queued") {
       tick(1);
-      const base = { phase: "examination" as const, kind: "step_started" as const, actor: `tool:${d.tool}`, action: d.action, evidence_id: d.evidence_id, tool: d.tool, tool_version: d.tool_version, command: d.command, message: `${d.tool} ${d.action} on ${d.evidence_id}` };
-      const s = startRec({ ...base, action: d.action });
+      // The log writes the step start with blank tool, version and message (and action = step id);
+      // tool, version and command are filled in by the finish record.
+      const base = { phase: "examination" as const, kind: "step_started" as const, actor: `tool:${d.tool}`, action: d.step_id, evidence_id: d.evidence_id, tool: "", tool_version: "", command: null, message: "" };
+      const s = startRec(base);
+      const filled = { tool: d.tool, tool_version: d.tool_version ?? "", command: d.command };
       if (d.status === "done") {
         const outputs = files.map((f) => outFile(`03_parsed/${d.evidence_id}/${f.file}`, f.format, f.rows));
         if (d.step_id === "E001-evtx-extract") {
-          finish(s, d.elapsed_s ?? 1, { status: "done", outputs: [], message: "100 EVTX files extracted" });
+          finish(s, d.elapsed_s ?? 1, { ...filled, status: "done", outputs: [], message: "100 EVTX files extracted" });
           for (let i = 0; i < 100; i++) {
             const name = `Microsoft-Windows-Fake${String(i).padStart(3, "0")}%4Operational.evtx`;
             tick(0.1);
             push({ phase: "examination", kind: "artifact_written", actor: "tool:dissect.target", action: "extract_file", evidence_id: "E001", status: "done", message: `extracted ${name}`, outputs: [outFile(`02_extracted/E001/evtx/${name}`, "evtx", null)] });
           }
         } else {
-          finish(s, d.elapsed_s ?? 1, { status: "done", outputs, message: `${d.rows ?? 0} rows loaded` });
+          finish(s, d.elapsed_s ?? 1, { ...filled, status: "done", outputs, message: `${d.rows ?? 0} rows loaded` });
         }
       } else if (d.status === "failed") {
-        finish(s, d.elapsed_s ?? 5, { status: "failed", error: d.error, message: `${d.tool} failed` });
+        finish(s, d.elapsed_s ?? 5, { ...filled, status: "failed", error: d.error, message: `${d.tool} failed` });
         push({ phase: "examination", kind: "stage_failed", actor: "system:runner", action: "step_failed", evidence_id: d.evidence_id, status: "failed", error: d.error, message: `${d.step_id} failed: exit code 1` });
       }
     }
@@ -303,7 +309,9 @@ function buildActivity(idByKey: Map<string, number>): ActivityRecord[] {
   startRec({ phase: "analysis", kind: "phase_started", actor: "system:runner", action: "analysis", message: "analysis round 1 started" });
   for (const a of AGENT_DEFS.filter((x) => x.weight > 0)) {
     tick(1);
-    push({ phase: "analysis", kind: "agent_started", actor: `agent:${a.name}`, action: "agent_started", status: "done", message: `${a.role} started`, details: { model: a.model, step_budget: STEP_BUDGET } });
+    // The log writes a start record and, when the agent ends, a finish record of the same kind;
+    // these agents are still running, so only the start exists.
+    startRec({ phase: "analysis", kind: "agent_started", actor: `agent:${a.name}`, action: "run", message: "", details: { model: a.model, max_steps: STEP_BUDGET } });
   }
 
   const findingPositions = [20, 45, 70, 95, 120, 150];
@@ -340,11 +348,15 @@ function buildActivity(idByKey: Map<string, number>): ActivityRecord[] {
       const c = counters[who]++;
       tick(1 + rand() * 4);
       if (c % 3 === 0) {
-        push({ phase: "analysis", kind: "agent_step", actor: `agent:${who}`, action: "step", status: "done", message: THOUGHTS[who][Math.floor(c / 3) % THOUGHTS[who].length], details: { step: Math.floor(c / 3) + 1 } });
+        const text = THOUGHTS[who][Math.floor(c / 3) % THOUGHTS[who].length];
+        push({ phase: "analysis", kind: "agent_step", actor: `agent:${who}`, action: "turn", status: "done", message: text, details: { step: Math.floor(c / 3) + 1, stop: "tool_use", usage: { input_tokens: 1200 + c * 40, output_tokens: 180 }, text } });
       } else {
+        // the log writes an empty message for a tool call; the tool name is the action
         const sql = SQL[who][c % SQL[who].length];
         const rows = Math.floor(rand() * 200);
-        push({ phase: "analysis", kind: "agent_tool_call", actor: `agent:${who}`, action: "sql", status: "done", message: `sql -> ${rows} rows`, details: { tool: "sql", args: { query: sql }, result_rows: rows, is_error: false } });
+        const error = c % 11 === 5;
+        const result = error ? "error: no such column" : `${rows} rows`;
+        push({ phase: "analysis", kind: "agent_tool_call", actor: `agent:${who}`, action: "sql", status: error ? "failed" : "done", message: "", details: { arguments: { query: sql }, result_chars: result.length, result } });
       }
     }
     n++;
@@ -365,16 +377,16 @@ function deriveAgents(activity: ActivityRecord[]): { agents: Agent[]; trails: Re
         entries.push({ index: entries.length + 1, ts: r.ts_start, step, kind, text, tool: null, args: null, is_error: false, ...extra });
       if (r.kind === "agent_step") { step++; add("thought", r.message ?? ""); }
       else if (r.kind === "agent_tool_call") {
-        const d = r.details as { tool: string; args: Record<string, unknown> };
-        add("tool_call", `${d.tool}(${JSON.stringify(d.args)})`, { tool: d.tool, args: d.args });
-        add("tool_result", r.message ?? "");
+        const d = r.details as { arguments: Record<string, unknown>; result: string };
+        add("tool_call", `${r.action}(${JSON.stringify(d.arguments)})`, { tool: r.action, args: d.arguments });
+        add("tool_result", d.result, { is_error: r.status === "failed" });
       } else if (r.kind === "finding_recorded") add("finding", r.message ?? "");
     }
     trails[a.name] = entries;
     const steps = mine.filter((r) => r.kind === "agent_step").length;
     return {
       name: a.name, role: a.role, model: a.model, status: a.status, run_id: mine.length ? RUN_ID : null,
-      current_action: mine.length ? (mine[mine.length - 1].message ?? null) : "waiting for round 1 to finish",
+      current_action: mine.length ? recordText(mine[mine.length - 1]) : "waiting for round 1 to finish",
       steps_used: steps, step_budget: STEP_BUDGET,
       log_path: mine.length ? `logs/4-analysis/agents/${a.name}-${RUN_ID}.log` : null,
     };
@@ -437,11 +449,11 @@ export function buildFixtureCases(): Record<string, FixtureCase> {
   const steps: Step[] = [];
   const startsByStep = new Map<string, number>();
   for (const r of activity) {
-    if (r.kind === "step_started") startsByStep.set(`${r.evidence_id}|${r.action}|${r.tool}`, r.seq);
+    if (r.kind === "step_started" && r.phase === "examination") startsByStep.set(r.action, r.seq);
   }
   for (const d of STEP_DEFS) {
     const { files, log_tail, ...rest } = d;
-    const id = startsByStep.get(`${d.evidence_id}|${d.action}|${d.tool}`) ?? 0;
+    const id = startsByStep.get(d.step_id) ?? 0;
     const fin = activity.find((r) => r.action_id === id && r.kind === "step_finished");
     steps.push({ ...rest, action_id: id, outputs: fin?.outputs ?? [], log_tail: log_tail ?? null });
   }
@@ -468,7 +480,7 @@ export function buildFixtureCases(): Record<string, FixtureCase> {
     phases: phasesFor(steps, agents, findings),
     agents_active: agents.filter((a) => a.status === "running").length,
     tools_running: steps.filter((s) => s.status === "running").length,
-    case_dir: CASE_DIR, last_seq: activity.length, open_questions: qs.filter((q) => q.status === "open").length,
+    case_dir: CASE_DIR_WIN, last_seq: activity.length, open_questions: qs.filter((q) => q.status === "open").length,
   };
 
   return {

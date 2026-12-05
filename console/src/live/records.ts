@@ -1,4 +1,40 @@
-import type { ActivityRecord, Step } from "../api/types";
+import type { ActivityKind, ActivityRecord, Step } from "../api/types";
+
+/** The log writes "" (not null) for text fields it has nothing to say for, so `??` is not enough. */
+export function nonEmpty(v: string | null | undefined): string | null {
+  return typeof v === "string" && v !== "" ? v : null;
+}
+
+const SUMMARY_MAX = 80;
+
+function argsSummary(args: unknown): string {
+  if (!args || typeof args !== "object") return "";
+  const text = Object.entries(args as Record<string, unknown>)
+    .map(([k, v]) => `${k}=${typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(v)}`)
+    .join(", ");
+  return text.length > SUMMARY_MAX ? `${text.slice(0, SUMMARY_MAX - 1)}…` : text;
+}
+
+/** One line describing a record: its message, else error, else what it did (tool call + arguments). */
+export function recordText(r: ActivityRecord): string {
+  const message = nonEmpty(r.message);
+  if (message) return message;
+  const d = r.details as { arguments?: unknown; text?: unknown } | null;
+  if (r.kind === "agent_tool_call") {
+    const args = argsSummary(d?.arguments);
+    return args ? `${r.action}(${args})` : r.action;
+  }
+  if (r.kind === "agent_step" && typeof d?.text === "string" && d.text !== "") {
+    return d.text.length > 200 ? `${d.text.slice(0, 199)}…` : d.text;
+  }
+  return nonEmpty(r.error) ?? r.action;
+}
+
+/** The highest seq among records of the given kinds (0 when there is none). Cap-proof, unlike a count. */
+export function highestSeq(records: readonly ActivityRecord[], kinds: readonly ActivityKind[]): number {
+  for (let i = records.length - 1; i >= 0; i--) if (kinds.includes(records[i].kind)) return records[i].seq;
+  return 0;
+}
 
 /**
  * Append-only merge of activity records keyed by `seq`.
@@ -66,15 +102,25 @@ export function deriveRunning(steps: readonly Step[], records: readonly Activity
       startedAt: null, message: null, want: s.worker_slot,
     });
   }
+  // Only the latest run can have running tools; a recovery record (kind interrupted) carries the
+  // run id of the run it closes, so it does not name the latest run.
+  let latestRun: string | null = null;
+  for (let i = records.length - 1; i >= 0; i--) {
+    if (records[i].kind !== "interrupted") {
+      latestRun = records[i].run_id;
+      break;
+    }
+  }
   for (const r of records) {
     if (r.kind === "step_started") {
+      if (latestRun !== null && r.run_id !== latestRun) continue;
       const prev = running.get(r.action_id);
       running.set(r.action_id, {
-        actionId: r.action_id, tool: r.tool ?? prev?.tool ?? r.action, action: r.action,
-        evidenceId: r.evidence_id, startedAt: r.ts_start, message: r.message,
+        actionId: r.action_id, tool: nonEmpty(r.tool) ?? prev?.tool ?? r.action, action: r.action,
+        evidenceId: r.evidence_id, startedAt: r.ts_start, message: nonEmpty(r.message),
         want: slotOf(r.details) ?? prev?.want ?? null,
       });
-    } else if (r.kind === "step_finished") {
+    } else if (r.kind === "step_finished" || r.kind === "interrupted") {
       running.delete(r.action_id);
     }
   }
@@ -114,10 +160,15 @@ export function slotView(running: readonly RunningTool[], minSlots: number): (Ru
 }
 
 /** The records that belong in the live agent feed (agents and the verifier), newest first. */
-export function agentFeed(records: readonly ActivityRecord[], limit: number): ActivityRecord[] {
+export function agentFeed(
+  records: readonly ActivityRecord[],
+  limit: number,
+  maxSeq = Number.POSITIVE_INFINITY,
+): ActivityRecord[] {
   const out: ActivityRecord[] = [];
   for (let i = records.length - 1; i >= 0 && out.length < limit; i--) {
     const r = records[i];
+    if (r.seq > maxSeq) continue;
     if (r.actor.startsWith("agent:") || r.actor === "system:verifier") out.push(r);
   }
   return out;

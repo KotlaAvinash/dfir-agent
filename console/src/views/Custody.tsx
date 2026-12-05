@@ -1,13 +1,26 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { getCustody } from "../api/client";
+import type { ActivityKind } from "../api/types";
+import { highestSeq } from "../live/records";
 import { useCase } from "../shell/CaseContext";
 import { Section, useResource } from "./phases/common";
 import { distinctRuns, RunSelect } from "./shared/controls";
 
+const CUSTODY_KINDS: readonly ActivityKind[] = [
+  "case_opened", "step_finished", "artifact_written", "phase_finished", "run_started", "run_finished", "interrupted",
+];
+
 /** The custody log, in file order; the run filter keeps the records one run wrote. */
 export function Custody() {
-  const { caseId, detail, view } = useCase();
-  const res = useResource(() => getCustody(caseId), caseId, `${view?.status ?? ""}|${view?.phases.map((p) => p.status).join(",") ?? ""}`);
+  const { caseId, detail, view, liveRecords } = useCase();
+  // The custody log grows when evidence is hashed, tools write files or a run starts and ends:
+  // reload on the newest such record (a count would stall once the live store is at its cap).
+  const custodySeq = useMemo(() => highestSeq(liveRecords, CUSTODY_KINDS), [liveRecords]);
+  const res = useResource(
+    () => getCustody(caseId),
+    caseId,
+    `${custodySeq}|${view?.status ?? ""}|${view?.phases.map((p) => p.status).join(",") ?? ""}`,
+  );
   const [picked, setPicked] = useState<string | null>(null);
   const all = res.data ?? [];
   const runs = detail?.runs ?? distinctRuns([detail?.run_id, ...all.map((c) => c.run_id)]);

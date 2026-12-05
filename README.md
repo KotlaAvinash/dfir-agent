@@ -15,7 +15,8 @@ Findings, Agents and Custody views work like a forensic tool, and everything is 
 > The screens below come from the approved design prototype
 > ([docs/design/console-prototype.html](docs/design/console-prototype.html)) and use
 > **illustrative data**. The pipeline, agents and report behind them are implemented; the console
-> itself is being built.
+> front end is complete as a UI preview running on a mock case, and its real server (Plan B) is
+> still to come.
 
 ### Analyst console (UI preview)
 

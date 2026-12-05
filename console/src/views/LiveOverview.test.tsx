@@ -310,3 +310,96 @@ describe("feed hold policy", () => {
     expect(holdBar()).toBeNull();
   });
 });
+
+describe("real-shape records (the log writes empty strings, not null)", () => {
+  it("shows a tool call with an empty message as its tool name and arguments, and it opens the drawer", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    act(() =>
+      push(
+        record(LAST + 1, {
+          kind: "agent_tool_call", action: "query_events", message: "", tool: "", tool_version: "", status: "done",
+          details: { arguments: { host: "WS01" }, result_chars: 12, result: "x" },
+        }),
+      ),
+    );
+    const btn = await within(feed()).findByRole("button", { name: "query_events(host=WS01)" });
+    await user.click(btn);
+    expect(screen.getByRole("complementary", { name: /details/i })).toHaveTextContent("query_events");
+  });
+
+  it("keeps the tool name from the server when the step start record has tool \"\"", async () => {
+    render(<App />);
+    await ready();
+    const slots = () => within(screen.getByLabelText("Worker slots")).getAllByRole("listitem");
+    const busy = fx.steps.filter((s) => s.status === "running")[0];
+    act(() =>
+      push(
+        record(LAST + 1, {
+          kind: "step_started", action_id: busy.action_id, actor: "tool:x", tool: "", tool_version: "", action: busy.step_id,
+          phase: "examination", status: "started", message: "", details: { worker_slot: busy.worker_slot },
+        }),
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    expect(slots()[busy.worker_slot as number]).toHaveTextContent(busy.tool);
+  });
+});
+
+describe("a held feed never changes", () => {
+  it("keeps the same rows while records arrive past the 300-row window", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await ready();
+    act(() => {
+      for (let i = 1; i <= 310; i++) push(record(LAST + i, { message: `base ${i}` }));
+    });
+    await within(feed()).findByText("base 310");
+    await user.hover(feed());
+    const before = feedRows().map((r) => r.textContent);
+    expect(before).toHaveLength(300);
+    act(() => {
+      for (let i = 311; i <= 360; i++) push(record(LAST + i, { message: `late ${i}` }));
+    });
+    await screen.findByRole("button", { name: /50 new records/i });
+    expect(feedRows().map((r) => r.textContent)).toEqual(before);
+    await user.unhover(feed());
+    await within(feed()).findByText("late 360");
+    expect(feedRows()).toHaveLength(300);
+  });
+});
+
+describe("a case whose activity log appears later", () => {
+  it("starts streaming once the log shows up and polls until then", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let calls = 0;
+      vi.mocked(getCase).mockImplementation(async (id: string) => {
+        calls += 1;
+        return calls < 3
+          ? detailOf(id, { has_activity_log: false, status: "running", last_seq: 0 })
+          : detailOf(id, { has_activity_log: true, status: "running", last_seq: 7 });
+      });
+      render(<App />);
+      await screen.findByRole("tablist");
+      await screen.findByText(/no activity log/i, { selector: "p" });
+      expect(subscribeActivity).not.toHaveBeenCalled();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+      });
+      expect(subscribeActivity).not.toHaveBeenCalled();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+      });
+      await waitFor(() => expect(subscribeActivity).toHaveBeenCalledWith(FIXTURE_CASE_ID, 7, expect.any(Function), expect.any(Function)));
+      const after = vi.mocked(getCase).mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10000);
+      });
+      expect(vi.mocked(getCase).mock.calls.length).toBe(after);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

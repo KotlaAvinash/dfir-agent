@@ -115,7 +115,11 @@ export function toCaseRelative(path: string, caseDir: string | null | undefined)
   return rel;
 }
 
-export const commandLine = (argv: readonly string[]): string => argv.map(shellWord).join(" ");
+/**
+ * A tool command as one PowerShell line. The `& ` call operator is always present: a program path
+ * that needed quoting (a space in it) is only a string to PowerShell without it.
+ */
+export const commandLine = (argv: readonly string[]): string => `& ${argv.map(shellWord).join(" ")}`;
 
 // ---- small components -------------------------------------------------------------------------
 

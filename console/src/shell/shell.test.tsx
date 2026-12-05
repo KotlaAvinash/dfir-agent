@@ -234,7 +234,7 @@ describe("header", () => {
     act(() => {
       push(record({ seq: d.last_seq + 1, kind: "step_started", status: "started" }));
       push(record({ seq: d.last_seq + 2, kind: "finding_recorded", phase: "analysis", status: "done" }));
-      push(record({ seq: d.last_seq + 3, kind: "agent_started", phase: "analysis", status: "done" }));
+      push(record({ seq: d.last_seq + 3, kind: "agent_started", phase: "analysis", status: "started" }));
     });
     await waitFor(() => expect(within(header).getByLabelText("Findings")).toHaveTextContent(String(d.finding_count + 1)));
     expect(within(header).getByLabelText("Tools running")).toHaveTextContent(String(d.tools_running + 1));

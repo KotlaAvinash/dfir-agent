@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { getSteps } from "../../api/client";
 import type { Step } from "../../api/types";
-import { deriveRunning, slotView } from "../../live/records";
+import { deriveRunning, highestSeq, slotView } from "../../live/records";
 import { MIN_SLOTS } from "../../live/useLiveActivity";
 import { useCase } from "../../shell/CaseContext";
 import {
@@ -63,10 +63,7 @@ export function Examination() {
   const hasLog = detail?.has_activity_log ?? false;
 
   // Reload the step list whenever a step starts or finishes; rows keep their identity (step_id).
-  const stepEvents = useMemo(
-    () => liveRecords.reduce((n, r) => n + (r.kind === "step_started" || r.kind === "step_finished" ? 1 : 0), 0),
-    [liveRecords],
-  );
+  const stepEvents = useMemo(() => highestSeq(liveRecords, ["step_started", "step_finished", "interrupted"]), [liveRecords]);
   const steps = useResource(() => getSteps(caseId), caseId, stepEvents, hasLog);
 
   const slots = useMemo(() => slotView(deriveRunning(steps.data ?? [], liveRecords), MIN_SLOTS), [steps.data, liveRecords]);

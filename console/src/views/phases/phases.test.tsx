@@ -163,7 +163,7 @@ describe("Identification", () => {
     expect(within(qpanel).getAllByRole("listitem")).toHaveLength(2);
     expect(qpanel).toHaveTextContent(/Which timezone are they in/);
     expect(qpanel).toHaveTextContent(/crowdstrike_fdr/);
-    const cmd = "dfir answer --case-dir C:/cases/hackathon-01 Q2 <value>";
+    const cmd = "dfir answer --case-dir C:\\cases\\hackathon-01 Q2 <value>";
     expect(within(qpanel).getByText(cmd)).toBeInTheDocument();
     expect(qpanel).not.toHaveTextContent("Q3");
     await user.click(within(qpanel).getByRole("button", { name: /copy command for Q2/i }));
@@ -281,9 +281,9 @@ describe("Examination", () => {
     await userEvent.click(row);
     const drawer = await screen.findByRole("complementary", { name: /details/i });
     expect(drawer).toHaveTextContent(step.tool_version!);
-    expect(within(drawer).getByText(step.command.join(" "))).toBeInTheDocument();
+    expect(within(drawer).getByText(commandLine(step.command))).toBeInTheDocument();
     await user.click(within(drawer).getByRole("button", { name: /copy command/i }));
-    expect(await navigator.clipboard.readText()).toBe(step.command.join(" "));
+    expect(await navigator.clipboard.readText()).toBe(commandLine(step.command));
     if (step.log_tail) expect(drawer).toHaveTextContent(step.log_tail.split("\n")[0]);
     const o = step.outputs[0];
     const outRow = within(drawer).getByText(o.path).closest("tr")!;
@@ -291,7 +291,7 @@ describe("Examination", () => {
     expect(outRow).toHaveTextContent(o.sha256!);
     expect(outRow).toHaveTextContent(o.md5!);
     const link = within(outRow).getByRole("link", { name: /download/i });
-    expect(link.getAttribute("href")).toBe(`/api/cases/${FIXTURE_CASE_ID}/files?path=${encodeURIComponent(o.path.replace("C:/cases/hackathon-01/", ""))}`);
+    expect(link.getAttribute("href")).toBe(`/api/cases/${FIXTURE_CASE_ID}/files?path=${encodeURIComponent(o.path.replace("C:\\cases\\hackathon-01\\", "").replace(/\\/g, "/"))}`);
   });
 
   it("shows the error and log tail of a failed tool run in the drawer", async () => {
@@ -529,7 +529,9 @@ describe("shell-safe copied commands (PowerShell)", () => {
     expect(shellWord("a`b")).toBe("'a`b'");
     expect(shellWord("100%")).toBe("'100%'");
     expect(shellWord("")).toBe("''");
-    expect(commandLine(["tool", "-x", "D:/a b/$MFT"])).toBe("tool -x 'D:/a b/$MFT'");
+    expect(commandLine(["tool", "-x", "D:/a b/$MFT"])).toBe("& tool -x 'D:/a b/$MFT'");
+    // a quoted program path is a string to PowerShell unless the call operator runs it
+    expect(commandLine(["C:/Program Files/Tools/t.exe", "-x"])).toBe("& 'C:/Program Files/Tools/t.exe' -x");
   });
 
   it("doubles every character PowerShell treats as a single quote", () => {
@@ -554,7 +556,7 @@ describe("shell-safe copied commands (PowerShell)", () => {
     const table = await screen.findByRole("table", { name: /tool runs/i });
     await userEvent.click(within(table).getAllByRole("row")[1]);
     const drawer = await screen.findByRole("complementary", { name: /details/i });
-    expect(within(drawer).getByText("tool 'C:/cases/hackathon-01/E001/$MFT'")).toBeInTheDocument();
+    expect(within(drawer).getByText("& tool 'C:/cases/hackathon-01/E001/$MFT'")).toBeInTheDocument();
   });
 });
 
@@ -609,5 +611,100 @@ describe("Reporting paging", () => {
     const preview = await screen.findByLabelText("Report preview");
     expect(await within(preview).findByRole("heading", { name: "Incident report" })).toBeInTheDocument();
     expect(getFileText).toHaveBeenCalledWith(FIXTURE_CASE_ID, "07_reports/final/report.md");
+  });
+});
+
+describe("refreshes keep working once the live store is at its cap", () => {
+  /** 5010 records of one kind fills the 5000-record store; a few more then keep its length at 5000. */
+  async function fillCap(kind: ActivityRecord["kind"]) {
+    const base = fx.detail.last_seq;
+    act(() => {
+      for (let i = 1; i <= 5010; i++) push(record(base + i, { kind, actor: "tool:x", status: "done", phase: "examination" }));
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    return base + 5010;
+  }
+  const more = (from: number, kind: ActivityRecord["kind"], extra: Partial<ActivityRecord> = {}) =>
+    act(() => {
+      for (let i = 1; i <= 3; i++) push(record(from + i, { kind, actor: "tool:x", status: "done", phase: "examination", ...extra }));
+    });
+
+  it("Examination reloads the steps on a new step event", async () => {
+    await openPhase(/examination/i);
+    await screen.findByRole("table", { name: /tool runs/i });
+    const top = await fillCap("step_finished");
+    await waitFor(() => expect(getSteps).toHaveBeenCalled());
+    const before = vi.mocked(getSteps).mock.calls.length;
+    more(top, "step_finished");
+    await waitFor(() => expect(vi.mocked(getSteps).mock.calls.length).toBeGreaterThan(before));
+  });
+
+  it("Reporting reloads the findings on a new verdict", async () => {
+    await openPhase(/reporting/i);
+    const top = await fillCap("finding_verified");
+    await new Promise((r) => setTimeout(r, 100));
+    const before = vi.mocked(getFindings).mock.calls.length;
+    more(top, "finding_verified", { actor: "system:verifier", details: { finding_id: 1, decision: "verified" } });
+    await waitFor(() => expect(vi.mocked(getFindings).mock.calls.length).toBeGreaterThan(before));
+  });
+
+  it("Analysis reloads the agents when another agent starts", async () => {
+    await openPhase(/analysis/i);
+    await screen.findByLabelText("Agents");
+    const top = await fillCap("agent_started");
+    await new Promise((r) => setTimeout(r, 100));
+    const before = vi.mocked(getAgents).mock.calls.length;
+    more(top, "agent_started", { actor: "agent:new", status: "started" });
+    await waitFor(() => expect(vi.mocked(getAgents).mock.calls.length).toBeGreaterThan(before));
+  });
+
+  it("Custody reloads on new custody-relevant records", async () => {
+    render(<App />);
+    const bar = await screen.findByRole("navigation", { name: "Workspace" });
+    await userEvent.click(within(bar).getByRole("button", { name: /^custody$/i }));
+    await screen.findByRole("table", { name: "Custody" });
+    const top = await fillCap("step_finished");
+    await new Promise((r) => setTimeout(r, 100));
+    const before = vi.mocked(getCustody).mock.calls.length;
+    more(top, "step_finished");
+    await waitFor(() => expect(vi.mocked(getCustody).mock.calls.length).toBeGreaterThan(before));
+  });
+
+  it("the overview reloads running steps when a step starts", async () => {
+    render(<App />);
+    await screen.findByLabelText("Worker slots");
+    const before = vi.mocked(getSteps).mock.calls.length;
+    more(fx.detail.last_seq, "step_started", { status: "started" });
+    await waitFor(() => expect(vi.mocked(getSteps).mock.calls.length).toBeGreaterThan(before));
+  });
+});
+
+describe("empty strings from the real log", () => {
+  it("Analysis shows the tool call of an agent whose latest record has an empty message", async () => {
+    await openPhase(/analysis/i);
+    const list = await screen.findByLabelText("Agents");
+    const agent = fx.agents[0];
+    act(() =>
+      push(
+        record(fx.detail.last_seq + 1, {
+          kind: "agent_tool_call", actor: `agent:${agent.name}`, action: "query_events", message: "", status: "done",
+          details: { arguments: { host: "WS01" } },
+        }),
+      ),
+    );
+    await waitFor(() => expect(list).toHaveTextContent("query_events(host=WS01)"));
+  });
+
+  it("the activity log shows the error of a stage_failed record with an empty message", async () => {
+    render(<App />);
+    const bar = await screen.findByRole("navigation", { name: "Workspace" });
+    vi.mocked(getActivity).mockImplementation(async () => ({
+      records: [record(900, { kind: "stage_failed", phase: "examination", actor: "system:dfir", action: "parse", message: "", error: "hayabusa exited 2", status: "failed" })],
+      next_after_seq: null,
+      total: 1,
+    }));
+    await userEvent.click(within(bar).getByRole("button", { name: /activity log/i }));
+    const table = await screen.findByRole("table", { name: "Activity log" });
+    expect(within(table).getByText("hayabusa exited 2")).toBeInTheDocument();
   });
 });

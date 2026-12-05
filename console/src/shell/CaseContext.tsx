@@ -58,6 +58,9 @@ const LIVE_CAP = 5000;
 /** The server snapshot is re-read at most this often while records keep arriving. */
 const REFETCH_MS = 1500;
 
+/** How often a case without an activity log is re-read while it could still start one. */
+const LOG_POLL_MS = 3000;
+
 interface Snapshot {
   detail: CaseDetail;
   fetchedAt: number;
@@ -77,7 +80,8 @@ export function CaseProvider({ caseId, children }: { caseId: string; children: R
 
   const accept = useCallback((detail: CaseDetail) => {
     setSnap({ detail, fetchedAt: Date.now() });
-    setStreamFrom((from) => from ?? (detail.has_activity_log ? detail.last_seq : -1));
+    // -1 = no activity log yet; it becomes the log's last seq once the log appears
+    setStreamFrom((from) => (from === null || from < 0 ? (detail.has_activity_log ? detail.last_seq : -1) : from));
   }, []);
 
   // initial load (and manual reload)
@@ -96,6 +100,28 @@ export function CaseProvider({ caseId, children }: { caseId: string; children: R
       cancelled = true;
     };
   }, [caseId, reloadKey, accept]);
+
+  // A case that has no activity log yet (a run about to start) is polled until the log appears.
+  const waitingForLog =
+    snap !== null && !snap.detail.has_activity_log && (snap.detail.status === "running" || snap.detail.status === "idle");
+  useEffect(() => {
+    if (!waitingForLog) return;
+    let stopped = false;
+    const t = setInterval(() => {
+      getCase(caseId).then(
+        (d) => {
+          if (!stopped) accept(d);
+        },
+        () => {
+          // try again on the next tick
+        },
+      );
+    }, LOG_POLL_MS);
+    return () => {
+      stopped = true;
+      clearInterval(t);
+    };
+  }, [waitingForLog, caseId, accept]);
 
   // live stream: one connection per open case that has an activity log
   const buffer = useRef<ActivityRecord[]>([]);

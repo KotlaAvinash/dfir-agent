@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import ReactMarkdown from "react-markdown";
 import { getActivity, getFileText, getFindings } from "../../api/client";
 import type { ActivityRecord, Finding, OutputFile } from "../../api/types";
-import { mergeRecords, recordFindingKey, verdictOf } from "../../live/records";
+import { highestSeq, mergeRecords, recordFindingKey, verdictOf } from "../../live/records";
 import { useCase } from "../../shell/CaseContext";
 import { FindingBody } from "../shared/FindingBody";
 import { Empty, ErrorNote, Loading, OutputFilesTable, PhaseHeader, Section, StatusPill, toCaseRelative, useResource } from "./common";
@@ -55,7 +55,7 @@ export function Reporting() {
   const { caseId, detail, view, liveRecords, openDrawer } = useCase();
   const hasLog = detail?.has_activity_log ?? false;
 
-  const verdicts = useMemo(() => liveRecords.reduce((n, r) => n + (r.kind === "finding_verified" ? 1 : 0), 0), [liveRecords]);
+  const verdicts = useMemo(() => highestSeq(liveRecords, ["finding_verified"]), [liveRecords]);
   const findings = useResource(() => getFindings(caseId), caseId, `${view?.findings ?? 0}|${verdicts}`);
   const page = useResource(() => loadReportingRecords(caseId), caseId, 0, hasLog);
 

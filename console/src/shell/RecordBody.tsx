@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import type { ActivityRecord } from "../api/types";
+import { commandLine } from "../views/phases/common";
 
 /** Field list used by the drawer for an activity record. All values render as text. */
 export function RecordBody({ record }: { record: ActivityRecord }) {
@@ -30,10 +31,10 @@ export function RecordBody({ record }: { record: ActivityRecord }) {
             ))}
         </tbody>
       </table>
-      {record.command && (
+      {record.command && record.command.length > 0 && (
         <>
           <h3 className="hint">Command line</h3>
-          <pre>{record.command.join(" ")}</pre>
+          <pre>{commandLine(record.command)}</pre>
         </>
       )}
       {record.outputs.length > 0 && (

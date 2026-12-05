@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getActivity, getAgents, getFindings, getSteps } from "../api/client";
 import type { ActivityRecord, Agent, ConnectionState, Finding, PhaseState, Step } from "../api/types";
 import { useCase } from "../shell/CaseContext";
-import { deriveRunning, findingKey, mergeRecords, recordFindingKey, slotView, verdictOf, type RunningTool } from "./records";
+import { deriveRunning, findingKey, highestSeq, mergeRecords, recordFindingKey, slotView, verdictOf, type RunningTool } from "./records";
 
 /** How many of the newest records the first page asks for. */
 const FIRST_PAGE = 200;
@@ -66,7 +66,7 @@ export function useLiveActivity(): LiveActivity {
   const [findings, setFindings] = useState<Finding[]>([]);
   const [error, setError] = useState<string | null>(null);
 
-  // First page + running steps: once per case, as soon as the case is known.
+  // First page: once per case, as soon as the case is known.
   useEffect(() => {
     if (!loaded || !hasLog) return;
     let cancelled = false;
@@ -79,6 +79,16 @@ export function useLiveActivity(): LiveActivity {
         if (!cancelled) setError(e instanceof Error ? e.message : "could not load recent activity");
       },
     );
+    return () => {
+      cancelled = true;
+    };
+  }, [caseId, loaded, hasLog]);
+
+  // Steps follow step events (by newest seq, not a count: the live store is capped).
+  const stepSeq = useMemo(() => highestSeq(liveRecords, ["step_started", "step_finished", "interrupted"]), [liveRecords]);
+  useEffect(() => {
+    if (!loaded || !hasLog) return;
+    let cancelled = false;
     getSteps(caseId).then(
       (s) => {
         if (!cancelled) setSteps(s);
@@ -90,7 +100,7 @@ export function useLiveActivity(): LiveActivity {
     return () => {
       cancelled = true;
     };
-  }, [caseId, loaded, hasLog]);
+  }, [caseId, loaded, hasLog, stepSeq]);
 
   // Side lists follow the counters: refetch when the number of findings or active agents changes.
   const findingCount = view?.findings ?? 0;

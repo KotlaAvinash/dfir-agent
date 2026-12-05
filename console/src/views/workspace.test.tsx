@@ -478,7 +478,7 @@ describe("Questions", () => {
     await openWorkspace(/questions/i);
     const qpanel = await screen.findByLabelText("Open questions");
     expect(within(qpanel).getAllByRole("listitem")).toHaveLength(2);
-    const cmd = "dfir answer --case-dir C:/cases/hackathon-01 Q2 <value>";
+    const cmd = "dfir answer --case-dir C:\\cases\\hackathon-01 Q2 <value>";
     await user.click(within(qpanel).getByRole("button", { name: /copy command for Q2/i }));
     expect(await navigator.clipboard.readText()).toBe(cmd);
     expect(screen.getByText(/Q3 = WS01/)).toBeInTheDocument();

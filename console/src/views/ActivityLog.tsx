@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { getActivity } from "../api/client";
 import { PHASES, type ActivityKind, type ActivityPage, type ActivityParams, type ActivityPhase, type ActivityStatus } from "../api/types";
+import { recordText } from "../live/records";
 import { useCase } from "../shell/CaseContext";
 import { RecordBody } from "../shell/RecordBody";
 import { CopyButton, NoLog, Section, StatusPill, useResource } from "./phases/common";
@@ -13,7 +14,7 @@ const MAX_ROWS = 500;
 const KINDS: readonly ActivityKind[] = [
   "phase_started", "phase_finished", "step_started", "step_finished", "agent_started", "agent_step",
   "agent_tool_call", "finding_recorded", "finding_verified", "artifact_written", "stage_failed",
-  "case_opened", "run_finished", "interrupted",
+  "case_opened", "run_started", "run_finished", "interrupted",
 ];
 const STATUSES: readonly ActivityStatus[] = ["started", "done", "partial", "failed", "skipped", "interrupted"];
 const ALL_PHASES: readonly ActivityPhase[] = [...PHASES, "system"];
@@ -172,7 +173,7 @@ export function ActivityLog() {
                     <td>
                       <StatusPill status={r.status} />
                     </td>
-                    <td className="wrap">{r.message ?? r.error ?? r.action}</td>
+                    <td className="wrap">{recordText(r)}</td>
                     <td onClick={(e) => e.stopPropagation()}>
                       {r.outputs.map((o) => (
                         <div key={o.path} className="output">

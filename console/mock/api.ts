@@ -129,10 +129,16 @@ export function handleApi(
     return json(405, { detail: "method not allowed" });
   }
 
-  const id = decodeURIComponent(parts[2]);
+  let id: string;
+  let rest: string[];
+  try {
+    id = decodeURIComponent(parts[2]);
+    rest = parts.slice(3).map((p) => decodeURIComponent(p));
+  } catch {
+    return badRequest("malformed percent-encoding in the path");
+  }
   const c = Object.prototype.hasOwnProperty.call(cases, id) ? cases[id] : undefined;
   if (!c) return notFound("case");
-  const rest = parts.slice(3).map(decodeURIComponent);
 
   if (method === "POST") {
     if (rest.length === 1 && rest[0] === "stop") {

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { getActivity, getAgents, getTrail } from "../../api/client";
 import type { ActivityRecord, Agent, TrailEntry } from "../../api/types";
-import { agentFeed, mergeRecords } from "../../live/records";
+import { highestSeq, mergeRecords, recordText } from "../../live/records";
 import { useCase } from "../../shell/CaseContext";
 import { LiveFeed } from "../Feed";
 import { NoLog, PhaseHeader, Section, StatusPill, useResource } from "./common";
@@ -113,7 +113,7 @@ export function Analysis() {
   const { caseId, detail, view, liveRecords, openDrawer } = useCase();
   const hasLog = detail?.has_activity_log ?? false;
 
-  const startedAgents = useMemo(() => liveRecords.reduce((n, r) => n + (r.kind === "agent_started" ? 1 : 0), 0), [liveRecords]);
+  const startedAgents = useMemo(() => highestSeq(liveRecords, ["agent_started"]), [liveRecords]);
   const analysis = view?.phases.find((p) => p.phase === "analysis");
   const agents = useResource(
     () => getAgents(caseId),
@@ -128,7 +128,6 @@ export function Analysis() {
     hasLog,
   );
   const records = useMemo(() => mergeRecords(page.data?.records ?? [], liveRecords), [page.data, liveRecords]);
-  const feed = useMemo(() => agentFeed(records, FEED_ROWS), [records]);
 
   // the current action of an agent is the message of its latest record
   const latest = useMemo(() => {
@@ -159,7 +158,7 @@ export function Analysis() {
               <ul className="agents" aria-label="Agents">
                 {list.map((a) => {
                   const current = latest.get(a.name);
-                  const action = current ? (current.message ?? current.action) : a.current_action;
+                  const action = current ? recordText(current) : a.current_action;
                   const pct = a.step_budget ? Math.min(100, Math.round((a.steps_used / a.step_budget) * 100)) : 0;
                   const open = () =>
                     openDrawer({ kind: "Agent", title: `${a.name} (${a.role})`, body: <TrailBody caseId={caseId} agent={a} /> });
@@ -211,7 +210,7 @@ export function Analysis() {
                 Could not load recent activity: {page.error}
               </p>
             )}
-            <LiveFeed records={feed} label="Analysis feed" emptyText="No agent activity yet." onOpen={openDrawer} />
+            <LiveFeed records={records} limit={FEED_ROWS} label="Analysis feed" emptyText="No agent activity yet." onOpen={openDrawer} />
           </div>
         </>
       )}

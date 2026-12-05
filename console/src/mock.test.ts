@@ -277,3 +277,37 @@ describe("stream replay", () => {
     expect(streamAfter(all, all.length)).toEqual([]);
   });
 });
+
+describe("malformed percent-encoding", () => {
+  it("answers 400 instead of throwing", () => {
+    expect(handleApi(cases, "GET", "/api/cases/%E0%A4%A")?.status).toBe(400);
+    expect(handleApi(cases, "GET", `${base}/files/%E0%A4%A`)?.status).toBe(400);
+  });
+});
+
+describe("fixture records follow the shapes the Python log writes", () => {
+  const acts = cases[FIXTURE_CASE_ID].activity;
+  it("step starts carry blank tool and message; the finish fills the tool in", () => {
+    const start = acts.find((r) => r.kind === "step_started" && r.phase === "examination")!;
+    expect(start.tool).toBe("");
+    expect(start.message).toBe("");
+    const fin = acts.find((r) => r.kind === "step_finished" && r.action_id === start.seq)!;
+    expect(fin.tool).not.toBe("");
+    expect(fin.command?.length).toBeGreaterThan(0);
+  });
+  it("agent tool calls have an empty message and the tool as action", () => {
+    const call = acts.find((r) => r.kind === "agent_tool_call")!;
+    expect(call.message).toBe("");
+    expect(call.action).toBe("sql");
+    expect(call.details).toHaveProperty("arguments");
+    expect(acts.some((r) => r.kind === "agent_tool_call" && r.status === "failed")).toBe(true);
+    const step = acts.find((r) => r.kind === "agent_step")!;
+    expect(step.action).toBe("turn");
+    expect(step.details).toHaveProperty("usage");
+  });
+  it("has a run_started record and absolute backslash output paths", () => {
+    expect(acts.find((r) => r.kind === "run_started")?.actor).toBe("system:dfir");
+    const out = acts.flatMap((r) => r.outputs)[0];
+    expect(out.path).toMatch(/^[A-Z]:\\/);
+  });
+});

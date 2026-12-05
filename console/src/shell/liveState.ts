@@ -58,17 +58,25 @@ export function applyRecords(base: CaseDetail, records: readonly ActivityRecord[
         for (const o of r.outputs) view.events += o.rows ?? 0;
         break;
       case "agent_started":
-        view.agentsActive += 1;
+        // the log writes a start record and, when the agent ends, a finish record of the same kind
+        if (r.status === "started") view.agentsActive += 1;
+        else view.agentsActive = Math.max(0, view.agentsActive - 1);
         break;
       case "finding_recorded":
         view.findings += 1;
         break;
+      case "run_started":
+        view.status = "running";
+        break;
       case "run_finished":
-        view.status = r.status === "failed" ? "failed" : "done";
+        view.status = r.status === "failed" ? "failed" : r.status === "interrupted" ? "stopped" : "done";
         view.agentsActive = 0;
         view.toolsRunning = 0;
         break;
       case "interrupted":
+        // only a genuine stop marker: not the "record unusable" fallback (status failed) and not a
+        // recovery record that closes one old step (action_id is that step's seq, not its own)
+        if (r.status !== "interrupted" || r.action_id !== r.seq) break;
         view.status = "stopped";
         view.agentsActive = 0;
         view.toolsRunning = 0;

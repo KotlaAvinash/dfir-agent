@@ -44,6 +44,7 @@ export type ActivityKind =
   | "artifact_written"
   | "stage_failed"
   | "case_opened"
+  | "run_started"
   | "run_finished"
   // written by the log itself when a run died without a finish record
   | "interrupted";

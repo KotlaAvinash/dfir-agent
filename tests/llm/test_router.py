@@ -117,3 +117,52 @@ def test_switch_note_same_model_keeps_thinking(ypath, altenv):
     conv.step(user_text="2")
     (note,) = conv.drain_notes()
     assert "preserved" in note and "dropped" not in note
+
+
+PRICED = """
+roles:
+  lead:
+    - {provider: a, model: m1, price_in: 3.0, price_out: 15.0}
+    - {provider: b, model: m2}
+  reviewer:
+    - {provider: a, model: m3, price_in: 1.0}
+voters:
+  - {provider: a, model: v0, price_in: 1.0, price_out: 5.0}
+  - {provider: a, model: v1}
+  - {provider: a, model: v2, price_in: 2.0, price_out: 10.0}
+"""
+
+
+def _ypath2(tmp_path, text):
+    p = tmp_path / "models2.yaml"
+    p.write_text(text)
+    return p
+
+
+def test_prices_from_entries(tmp_path):
+    r = Router(_ypath2(tmp_path, PRICED), factories={})
+    assert r.prices() == {"m1": (3.0, 15.0), "v0": (1.0, 5.0), "v2": (2.0, 10.0)}
+
+
+def test_voter_models_round_robin_rotation(tmp_path):
+    opened = []
+
+    def fa(cfg):
+        opened.append(cfg["model"])
+        return FakeModel([OK()])
+
+    r = Router(_ypath2(tmp_path, PRICED), factories={"a": fa})
+    voters = r.voter_models("lead")
+    assert len(voters) == 3
+    for v in voters:
+        v.start("s", []).step(user_text="x")
+    assert opened == ["v0", "v1", "v2"]  # model i tries entry i first
+    assert [v.role for v in voters] == ["voter0", "voter1", "voter2"]
+    assert [[e["model"] for e in v._entries] for v in voters] == [
+        ["v0", "v1", "v2"], ["v1", "v2", "v0"], ["v2", "v0", "v1"]]
+
+
+def test_voter_models_default_role_list(ypath):
+    r = Router(ypath, factories={})
+    voters = r.voter_models("lead")
+    assert len(voters) == 1 and voters[0].role == "lead"

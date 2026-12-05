@@ -77,6 +77,8 @@ class Settings:
     max_open_questions: int = 10  # open analyst questions shown in full; the rest are rolled up
     log_profiles_dir: Path | None = None  # user log profiles (config/log_profiles); None = built-ins only
     media_hash: str = "auto"  # auto: hash the image content when an acquisition log is attached; off: skip
+    agent_mode: str = "single"  # single: one lead agent; team: debating team of roles (dfir.team)
+    team: dict = field(default_factory=dict)  # raw team settings, parsed by dfir.team.config.TeamSettings
 
     def llm_model_defaults(self) -> dict:
         """Per-model config defaults handed to the model factories (entries in models.yaml win)."""
@@ -105,4 +107,13 @@ def load_settings(path: Path) -> Settings:
     if mh not in ("auto", "off"):
         raise ValueError(f"settings: media_hash must be auto or off, not {data['media_hash']!r}")
     data["media_hash"] = mh
+    if data.get("agent_mode", "single") not in ("single", "team"):
+        raise ValueError(f"settings: agent_mode must be single or team, not {data['agent_mode']!r}")
+    team = data.get("team")
+    if team is None:
+        data["team"] = team = {}
+    if not isinstance(team, dict):
+        raise ValueError("settings: team must be a mapping")
+    if team.get("research_policy", "A") not in ("A", "B", "C"):
+        raise ValueError(f"settings: team.research_policy must be A, B or C, not {team['research_policy']!r}")
     return Settings(tools=tools, **data)

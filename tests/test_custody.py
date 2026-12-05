@@ -159,3 +159,14 @@ def test_chained_flag(tmp_path):
     Custody(p).record("new")
     assert verify_custody(p).chained
     assert not verify_custody(tmp_path / "missing.jsonl").chained
+
+
+def test_blank_lines_are_ignored_by_writer_and_verifier(tmp_path):
+    p = tmp_path / "custody.jsonl"
+    c = Custody(p)
+    c.record("a")
+    with p.open("ab") as f:
+        f.write(b"\n\r\n\n")  # stray blank lines (editor, crash, manual touch)
+    c.record("b")
+    r = verify_custody(p)
+    assert r.ok and r.first_bad_line is None and r.chained

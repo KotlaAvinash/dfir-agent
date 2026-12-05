@@ -109,6 +109,8 @@ class CustodyCheck:
 def verify_custody(path: Path) -> CustodyCheck:
     """Verify the hash chain.
 
+    Blank lines are skipped (and not hashed), matching how the writer finds the previous line.
+
     Lines without ``prev_sha256`` are legacy and accepted only as a prefix before
     the first chained line. ``chained`` distinguishes a verified chain from a fully
     legacy (unchained) log, which is ``ok`` but proves nothing.
@@ -133,6 +135,8 @@ def verify_custody(path: Path) -> CustodyCheck:
         for raw in f:
             n += 1
             line = _strip_eol(raw)
+            if not line:
+                continue  # blank lines are ignored here exactly as the writer's _last_line ignores them
             problem = None
             try:
                 obj = json.loads(line.decode("utf-8"))

@@ -182,3 +182,15 @@ def test_inventory_never_hashes_archive_secrets(tmp_path):
     found = inventory_undeclared(tmp_path, set())
     names = {o.path.replace("\\", "/").rsplit("/", 1)[-1] for o in found}
     assert "other.bin" in names and "Q001" not in names and "questions.lock" not in names
+
+
+def test_inventory_skips_loader_temp_files(tmp_path):
+    """_system/tmp holds DuckDB spill files and the loader's short-lived spools: like the lock
+    files they are scratch, never case outputs."""
+    tmp = tmp_path / "_system" / "tmp"
+    tmp.mkdir(parents=True)
+    (tmp / "duckdb_temp_storage-0.tmp").write_bytes(b"x")
+    (tmp / "dfir-load-1.fix.jsonl").write_text("{}", encoding="utf-8")
+    (tmp_path / "_system" / "tmpfile.txt").write_text("x", encoding="utf-8")
+    names = {o.path.replace("\\", "/").rsplit("/", 1)[-1] for o in inventory_undeclared(tmp_path, set())}
+    assert names == {"tmpfile.txt"}

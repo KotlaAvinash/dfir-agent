@@ -23,6 +23,7 @@ llm_context_keep_tool_uses: 10           # ... keeping the most recent N tool us
 llm_context_clear_at_least_tokens: 100000  # ... and only if at least this much can be freed (cache-friendly)
 agent_db_memory_limit: "4GB"   # DuckDB memory cap for the agent's SQL connection
 agent_db_threads: 4
+loader_memory_limit: "8GB"     # DuckDB memory cap while loading parser rows; bigger loads spill to _system/tmp
 # cases_root: D:/dfir-cases   # default: dfir-cases next to the dfir checkout
 # Files copied out of Windows images into 02_extracted (globs relative to the system volume;
 # {a,b} sets are expanded by the parser). Over-cap files are skipped and noted in _index.csv.

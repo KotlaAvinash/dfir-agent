@@ -113,26 +113,21 @@ def _dump(con):
     return ev, det
 
 
-def test_bulk_path_parity_and_malformed(tmp_path, monkeypatch):
-    import dfir.store.loader as ld
+def test_large_file_parity_with_row_by_row_path_and_malformed(tmp_path):
+    import legacy_loader_oracle as legacy
     rows = _big_rows(10_001)
     big = tmp_path / "big.jsonl"
     _write(big, rows[:50] + ["{broken"] + rows[50:])
-    assert ld._count_lines(big) > 10_000
 
-    con_bulk = open_store(tmp_path / "bulk.duckdb")
+    con_new = open_store(tmp_path / "new.duckdb")
     stats = {}
-    calls = []
-    orig = ld._stage_bulk
-    monkeypatch.setattr(ld, "_stage_bulk", lambda *a: (calls.append(1), orig(*a))[1])
-    assert load_rows(con_bulk, big, "E1", "t", stats=stats) == 10_001
-    assert calls and stats["skipped"] == 1
+    assert load_rows(con_new, big, "E1", "t", stats=stats) == 10_001
+    assert stats["skipped"] == 1
 
-    con_small = open_store(tmp_path / "small.duckdb")
-    monkeypatch.setattr(ld, "BULK_THRESHOLD", 10**9)
-    assert load_rows(con_small, big, "E1", "t") == 10_001
-    assert _dump(con_bulk) == _dump(con_small)
-    assert con_bulk.execute("select count(*) from detections").fetchone()[0] == 21
+    con_old = open_store(tmp_path / "old.duckdb")
+    assert legacy.load_rows(con_old, big, "E1", "t") == 10_001
+    assert _dump(con_new) == _dump(con_old)
+    assert con_new.execute("select count(*) from detections").fetchone()[0] == 21
 
 
 def test_load_rolls_back_mid_transaction(tmp_path, monkeypatch):
@@ -158,21 +153,16 @@ def test_load_rolls_back_mid_transaction(tmp_path, monkeypatch):
     assert con.execute("select count(*) from detections").fetchone()[0] == 1
 
 
-def test_unicode_line_separators_kept_both_paths(tmp_path, monkeypatch):
-    import dfir.store.loader as ld
+def test_unicode_line_separators_kept(tmp_path):
     msgs = ["a\u2028b", "c\u0085d", "e\u2029f"]
     f = tmp_path / "u.jsonl"
     f.write_text("\n".join(json.dumps({"kind": "event", "message": m}, ensure_ascii=False)
                            for m in msgs), encoding="utf-8", newline="\n")
-    got = []
-    for thr in (10**9, 0):
-        monkeypatch.setattr(ld, "BULK_THRESHOLD", thr)
-        con = open_store(tmp_path / f"u{thr}.duckdb")
-        stats = {}
-        assert load_rows(con, f, "E1", "t", stats=stats) == 3
-        assert stats["skipped"] == 0
-        got.append(sorted(r[0] for r in con.execute("select message from events").fetchall()))
-    assert got[0] == got[1] == sorted(msgs)
+    con = open_store(tmp_path / "u.duckdb")
+    stats = {}
+    assert load_rows(con, f, "E1", "t", stats=stats) == 3
+    assert stats["skipped"] == 0
+    assert sorted(r[0] for r in con.execute("select message from events").fetchall()) == sorted(msgs)
 
 
 def test_category_family_source_file_set(tmp_path):

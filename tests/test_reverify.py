@@ -258,7 +258,10 @@ def test_every_step_input_bound_after_run(env, monkeypatch):
     _run_case(env, monkeypatch)
     recs = _records(_case(tmp_path) / "01_evidence" / "custody.log")
     bound = {(r["evidence_id"], r["step"]) for r in recs if r["action"] == "step_input_bound"}
-    assert bound, "the parse step ran before the hash step finished: it must have been backfilled"
+    # Whether a parse record lacks the input hash depends on timing (since plan H2 task 5 a step
+    # with rows is recorded after its load, which in step-key order may follow the hash step):
+    # every parse record either names its input hash or has been bound to it afterwards.
+    assert [r for r in recs if r["action"] == "parse"]
     for r in recs:
         if r["action"] == "parse" and not r["input_sha256"]:
             assert (r["evidence_id"], r["step"]) in bound

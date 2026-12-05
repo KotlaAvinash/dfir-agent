@@ -89,6 +89,27 @@ class RowsThenHangParser:
 
 
 @register
+class SlowRowsParser:
+    """Like ok_parser, but finishes after 1.5 s (so a step keyed after it finishes first)."""
+    name = "slow_rows_parser"
+
+    def run(self, item, ctx):
+        time.sleep(1.5)
+        return OkParser().run(item, ctx)
+
+
+@register
+class MarkerParser:
+    """Writes ``marker`` in its work dir when it runs (proves the step started)."""
+    name = "marker_parser"
+
+    def run(self, item, ctx):
+        ctx.work_dir.mkdir(parents=True, exist_ok=True)
+        (ctx.work_dir / "marker").write_text("x", encoding="utf-8")
+        return StepOutput("done", None, {}, [])
+
+
+@register
 class ParamsParser:
     name = "params_parser"
 

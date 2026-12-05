@@ -160,6 +160,8 @@ def _excluded(case_dir: Path, p: Path) -> bool:
     if rel.as_posix().startswith("_system/state/secrets/") or p.name == "questions.lock" \
             or p.name == "run.lock" or p.name.startswith("run.lock.stale-"):
         return True  # archive passwords are never hashed or listed
+    if rel.parts[:2] == ("_system", "tmp"):
+        return True  # DuckDB spill files and the loader's short-lived spools: scratch, like the locks
     return rel.parts[0] == "logs" and p.name in _PHASE_LOG_NAMES
 
 

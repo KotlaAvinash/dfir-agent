@@ -255,6 +255,7 @@ class Case:
     manifest_path = property(lambda self: self._sub("_system", "manifest.json"))
     state_dir = property(lambda self: self._sub("_system", "state"))
     work_dir = property(lambda self: self._sub("_system", "work"))
+    tmp_dir = property(lambda self: self._sub("_system", "tmp"))  # loader spill/spool scratch (not inventoried)
     readme_path = property(lambda self: self._sub("CASE_README.md"))
     questions_path = property(lambda self: self._sub("QUESTIONS.md"))
     meta_path = property(lambda self: self._sub("case.json"))

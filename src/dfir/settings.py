@@ -90,6 +90,7 @@ class Settings:
     llm_context_clear_at_least_tokens: int = 100000
     agent_db_memory_limit: str = "4GB"
     agent_db_threads: int = 4
+    loader_memory_limit: str = "8GB"  # DuckDB memory cap while loading rows (spills to _system/tmp)
     cases_root: Path | None = None
     probe_timeout_s: int = 120
     triage_targets: list[str] = field(default_factory=lambda: list(DEFAULT_TRIAGE_TARGETS))

@@ -1,31 +1,143 @@
-"""Load parser ``rows.jsonl`` into the case store.
+"""Load parser ``rows.jsonl`` into the case store: one pass, deterministic ids.
 
-Both paths (row inserts for small files, DuckDB ``read_json`` for >10k lines)
-land raw values in the same all-text staging table, and one shared SQL step
-converts and inserts, so results are identical.
+**Single pass.** Events go in with one ``INSERT … SELECT`` straight from DuckDB ``read_json``
+(newline-delimited, explicit ``columns``, ``ignore_errors``) ``WITH ORDINALITY``; nothing is staged
+in temp copies. The ordinal is the line's position in the file, and each valid row's id is
+``base + row_number() OVER (ORDER BY ordinal)``. ``base`` is the current ``max(id)`` of the table,
+or the id sequence's high-water mark when that is higher (so an id that was handed out and then
+deleted is never given to another event: findings may still cite it). After each load the
+sequence is advanced past the new maximum, so an inserter relying on the column's
+``DEFAULT nextval`` cannot collide with a later load. Detections are a second, narrow scan with
+the same numbering (``event_ids[1]`` is the detection's event id). A short pre-scan finds the
+distinct artifacts (for ``category``/``family``) and the rare rows described below.
+
+**Stored values** are exactly what the former Python row-by-row path stored:
+
+- scalar columns: JSON strings as-is, integers and booleans as their text; floats, objects and
+  arrays are formatted by Python (``_scalar``: ``str(float)``, ``json.dumps`` with its default
+  separators and ``ensure_ascii``);
+- ``extra`` of an event: compact JSON with ``ensure_ascii=True`` (``_json``); DuckDB's own
+  serialisation is kept where it is byte-identical, non-ASCII characters are escaped in SQL, and
+  values whose number or control-character formatting would differ go through Python;
+- detection rows take their event fields from the nested ``event`` object as before (DuckDB
+  ``json_extract``), ``mitre`` is the list of ``str()`` of its items.
+
+The rows that need Python (floats outside DuckDB's matching range, nested objects in scalar
+columns, odd ``mitre`` lists) are found by the pre-scan, converted in Python through two temp files
+and joined back by ordinal; parsers write integers and strings, so there are normally none.
+
+**Malformed lines** (bad JSON, non-objects, unknown or missing ``kind``, a detection without an
+``event``) are skipped and counted in ``stats["skipped"]`` (non-blank lines minus rows loaded), as
+before. Two edge cases differ from the old Python reader: a line with invalid UTF-8 is skipped
+(it was decoded with replacement characters) and an object with duplicate keys keeps the first
+value (Python kept the last). Parsers write ``ensure_ascii`` JSON from Python dicts, which has
+neither.
+
+**Determinism across a run (``RowLoader``).** Ids stay small sequential integers (agents and
+reports cite them), so they depend on the order loads are applied. The runner hands every
+finished step to one loader thread: ``submit`` (rows to replace) or ``release`` (nothing to load:
+failed, skipped, no rows file). The thread keeps a reorder buffer and applies a step's load only
+once every step planned in this run that sorts before it in ``(evidence_id, step_id)`` order has
+finished, whatever its status. A step that finished again later (re-queued by an analyst answer)
+is applied when it arrives. So loading the same rows into a fresh case database gives the same
+ids however the steps' processes happen to finish. Only database insertion waits: step execution
+is never blocked, the scheduler keeps starting steps while a load runs. A load that fails becomes
+that step's failure; it never stops the thread and still releases its slot.
+
+The loader thread works on its own cursor of the runner's connection (one process; DuckDB allows
+concurrent connections of one database instance) with ``TimeZone = 'UTC'``, ``memory_limit``
+(setting ``loader_memory_limit``) and ``temp_directory`` (``<case>/_system/tmp``), where DuckDB
+spills sorts and windows of big loads.
 """
 from __future__ import annotations
 
 import json
+import os
+import queue
+import tempfile
+import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
 
 from dfir.export.parsed import categorise
 
-BULK_THRESHOLD = 10_000
-
 _EVENT_FIELDS = (
     "ts_utc", "ts_source_tz", "host", "artifact", "event_type", "user", "process",
     "pid", "parent_process", "src_ip", "dst_ip", "object_path", "action", "message",
     "raw_ref", "source_file",
 )
-_TOP = ("kind", *_EVENT_FIELDS, "rule_id", "rule_name", "severity")
-_STAGE_COLS = ", ".join(f"{c} VARCHAR" for c in _TOP) + ", extra JSON, mitre VARCHAR[], event JSON"
-_JSON_COLUMNS = (
-    "{" + ", ".join(f"'{c}': 'VARCHAR'" for c in _TOP)
-    + ", 'extra': 'JSON', 'mitre': 'VARCHAR[]', 'event': 'JSON'}"
-)
+_RULE_FIELDS = ("rule_id", "rule_name", "severity")
+_READ = ("kind", *_EVENT_FIELDS, *_RULE_FIELDS, "extra", "mitre", "event")
+_COLUMNS = "{" + ", ".join(f"'{c}': '{'VARCHAR' if c == 'kind' else 'JSON'}'" for c in _READ) + "}"
+_FIX_COLUMNS = ("{'ord': 'BIGINT', " + ", ".join(f"'{c}': 'VARCHAR'" for c in (*_EVENT_FIELDS, *_RULE_FIELDS))
+                + ", 'extra': 'VARCHAR', 'mitre': 'VARCHAR[]'}")
+
+# DuckDB's JSON text differs from Python's for these (checked against Python on random doubles and
+# every ASCII character): exponents ("1e-7" vs "1e-07"), floats >= 1e16 written in full, floats
+# < 1e-4 written as 0.0000…, and upper-case hex in control-character escapes. ':' is prepended to
+# the text so a bare number matches like one after a key.
+_PY_EXTRA = r"[:,\[]-?[0-9]+(\.[0-9]+)?[eE]|[:,\[]-?[0-9]{17,}\.|[:,\[]-?0\.0000|\\u00[01][A-F]"
+_NON_ASCII = "[^ -~]"
+
+
+def _esc_ascii(x: str) -> str:
+    """SQL: ``x`` with every character outside printable ASCII escaped like Python's ensure_ascii
+    (lower-case ``\\uXXXX``, surrogate pairs above the BMP)."""
+    cp = "unicode(ch)"
+    return (f"array_to_string(list_transform(string_split({x}, ''), lambda ch: CASE "
+            f"WHEN {cp} BETWEEN 32 AND 126 THEN ch "
+            f"WHEN {cp} < 65536 THEN '\\u' || lpad(lower(hex({cp})), 4, '0') "
+            f"ELSE '\\u' || lower(hex(55296 + (({cp} - 65536) >> 10))) "
+            f"|| '\\u' || lower(hex(56320 + (({cp} - 65536) & 1023))) END), '')")
+
+
+def _fast(c: str) -> str:
+    """SQL text of a JSON scalar column when DuckDB already gives Python's ``_scalar`` text."""
+    return (f"CASE json_type({c}) WHEN 'VARCHAR' THEN json_extract_string({c}, '$') "
+            f"WHEN 'BIGINT' THEN {c}::VARCHAR WHEN 'UBIGINT' THEN {c}::VARCHAR "
+            f"WHEN 'BOOLEAN' THEN {c}::VARCHAR END")
+
+
+def _odd(c: str) -> str:
+    return f"json_type({c}) NOT IN ('VARCHAR', 'BIGINT', 'UBIGINT', 'BOOLEAN', 'NULL')"
+
+
+def _odd_extra(x: str) -> str:
+    return f"regexp_matches(':' || {x}::VARCHAR, '{_PY_EXTRA}')"
+
+
+def _fast_extra(x: str) -> str:
+    return (f"CASE WHEN regexp_matches({x}::VARCHAR, '{_NON_ASCII}') "
+            f"THEN ({_esc_ascii(f'{x}::VARCHAR')})::JSON ELSE {x} END")
+
+
+def _str_list(m: str) -> str:
+    return f"coalesce(len(list_filter(json_type({m}, '$[*]'), lambda ty: ty <> 'VARCHAR')), 0) = 0"
+
+
+def _fast_mitre(m: str) -> str:
+    return f"CASE WHEN json_type({m}) = 'ARRAY' AND {_str_list(m)} THEN from_json({m}, '[\"VARCHAR\"]') END"
+
+
+def _odd_mitre(m: str) -> str:
+    return f"(json_type({m}) = 'ARRAY' AND NOT {_str_list(m)})"
+
+
+def _valid(t: str = "") -> str:
+    return (f"{t}kind IN ('event', 'detection') AND ({t}kind = 'event' OR {t}event IS NOT NULL)")
+
+
+def _odd_row(t: str = "") -> str:
+    ev = " OR ".join([_odd(f"{t}{c}") for c in _EVENT_FIELDS] + [_odd_extra(f"{t}extra")])
+    det = " OR ".join([_odd(f"{t}{c}") for c in _RULE_FIELDS] + [_odd_mitre(f"{t}mitre")])
+    return f"(({t}kind = 'event' AND ({ev})) OR ({t}kind = 'detection' AND ({det})))"
+
+
+def _src(alias: str) -> str:
+    return (f"read_json($path, format='newline_delimited', columns={_COLUMNS}, ignore_errors=true) "
+            f"WITH ORDINALITY AS {alias}({', '.join(_READ)}, ord)")
 
 
 def _scalar(v):
@@ -42,46 +154,6 @@ def _json(v):
     return None if v is None else json.dumps(v, separators=(",", ":"))
 
 
-def _iter_objs(fh):
-    for line in fh:
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            yield obj
-
-
-def _stage_small(con, rows_file: Path) -> int:
-    batch = []
-    # newline="\n": split on LF only (str.splitlines() would also split on
-    # U+2028/U+2029/U+0085 that may legitimately occur inside JSON strings).
-    with rows_file.open("r", encoding="utf-8", errors="replace", newline="\n") as fh:
-        lines = list(_iter_objs(fh))
-    for obj in lines:
-        mitre = obj.get("mitre")
-        batch.append((
-            *(_scalar(obj.get(c)) for c in _TOP),
-            _json(obj.get("extra")),
-            [str(m) for m in mitre] if isinstance(mitre, list) else None,
-            _json(obj.get("event")),
-        ))
-    if batch:
-        ph = ", ".join("?" * (len(_TOP) + 3))
-        con.executemany(f"INSERT INTO _stage VALUES ({ph})", batch)
-    return len(batch)
-
-
-def _stage_bulk(con, rows_file: Path) -> None:
-    con.execute(
-        f"INSERT INTO _stage SELECT * FROM read_json(?, format='newline_delimited', "
-        f"columns={_JSON_COLUMNS}, ignore_errors=true)",
-        [str(rows_file)],
-    )
-
-
 def _count_lines(rows_file: Path) -> int:
     n = 0
     with rows_file.open("rb") as f:
@@ -91,75 +163,201 @@ def _count_lines(rows_file: Path) -> int:
     return n
 
 
-def _pick(c: str) -> str:
-    """Event field: for detections it lives in the nested ``event`` object."""
-    if c == "extra":
-        return "CASE WHEN kind='detection' THEN json_extract(event, '$.extra') ELSE extra END"
-    return f"CASE WHEN kind='detection' THEN json_extract_string(event, '$.{c}') ELSE {c} END"
+def _temp_path(tmp_dir, suffix: str) -> Path:
+    d = Path(tmp_dir) if tmp_dir else Path(tempfile.gettempdir())
+    d.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix="dfir-load-", suffix=suffix, dir=d)
+    os.close(fd)
+    return Path(name)
 
 
-def _insert_detections(con, evidence_id: str, parser: str) -> None:
-    con.execute("""
-        INSERT INTO detections(rule_id, rule_name, severity, mitre, event_ids, evidence_id, parser)
-        SELECT f.rule_id, f.rule_name, f.severity, f.mitre, [i.id], ?, ?
-        FROM _flat f JOIN _ids i USING (rn) WHERE f.kind = 'detection' ORDER BY i.id""",
-        [evidence_id, parser])
+def _build_fixes(con, path: str, tmp_dir) -> tuple[bool, set]:
+    """Rows needing Python formatting -> temp table ``_fix`` (by ordinal); returns (any, the
+    fixed artifact values). DuckDB streams them to a temp file, Python converts them line by line."""
+    cols = [f"CASE WHEN kind = 'event' AND {_odd(c)} THEN {c}::VARCHAR END AS {c}" for c in _EVENT_FIELDS]
+    cols += [f"CASE WHEN kind = 'detection' AND {_odd(c)} THEN {c}::VARCHAR END AS {c}" for c in _RULE_FIELDS]
+    cols.append(f"CASE WHEN kind = 'event' AND {_odd_extra('extra')} THEN extra::VARCHAR END AS extra")
+    cols.append(f"CASE WHEN kind = 'detection' AND {_odd_mitre('mitre')} THEN mitre::VARCHAR END AS mitre")
+    raw = _temp_path(tmp_dir, ".raw.jsonl")
+    fixed = _temp_path(tmp_dir, ".fix.jsonl")
+    arts: set = set()
+    try:
+        raw_sql = str(raw).replace("'", "''")
+        con.execute(f"COPY (SELECT ord, {', '.join(cols)} FROM {_src('t')} WHERE {_valid()} AND {_odd_row()} "
+                     f"ORDER BY ord) TO '{raw_sql}' (FORMAT json)", {"path": path})
+        n = 0
+        with open(raw, "r", encoding="utf-8", newline="\n") as fi, \
+                open(fixed, "w", encoding="ascii", newline="\n") as fo:
+            for line in fi:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                out = {"ord": rec["ord"]}
+                for c in (*_EVENT_FIELDS, *_RULE_FIELDS):
+                    if rec.get(c) is not None:
+                        out[c] = _scalar(json.loads(rec[c]))
+                if rec.get("extra") is not None:
+                    out["extra"] = _json(json.loads(rec["extra"]))
+                if rec.get("mitre") is not None:
+                    out["mitre"] = [str(m) for m in json.loads(rec["mitre"])]
+                if "artifact" in out:
+                    arts.add(out["artifact"])
+                fo.write(json.dumps(out) + "\n")
+                n += 1
+        if not n:
+            return False, arts
+        con.execute(f"CREATE OR REPLACE TEMP TABLE _fix AS SELECT * FROM read_json(?, "
+                    f"format='newline_delimited', columns={_FIX_COLUMNS})", [str(fixed)])
+        return True, arts
+    finally:
+        for p in (raw, fixed):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def _id_base(con, table: str) -> int:
+    """Next ids start after this: max(id), or the sequence's high-water mark when higher."""
+    mx = con.execute(f"SELECT coalesce(max(id), 0) FROM {table}").fetchone()[0]
+    row = con.execute("SELECT last_value FROM duckdb_sequences() WHERE sequence_name = ? "
+                      "AND database_name = current_database()", [f"{table}_seq"]).fetchone()
+    return max(int(mx), int(row[0]) if row and row[0] is not None else 0)
+
+
+def _advance_seq(con, table: str, top: int) -> None:
+    """Move ``<table>_seq`` to ``top`` so a DEFAULT nextval never hands out a loaded id."""
+    row = con.execute("SELECT last_value FROM duckdb_sequences() WHERE sequence_name = ? "
+                      "AND database_name = current_database()", [f"{table}_seq"]).fetchone()
+    if row is None:
+        return
+    k = top - (int(row[0]) if row[0] is not None else 0)
+    if k > 0:
+        con.execute(f"SELECT max(nextval('{table}_seq')) FROM range(?)", [k]).fetchall()
+
+
+def _val(c: str, fix: bool) -> str:
+    return f"coalesce(x.{c}, {_fast(f't.{c}')})" if fix else _fast(f"t.{c}")
+
+
+def _insert_events(con, params: dict, fix: bool) -> int:
+    join = "LEFT JOIN _fix x ON x.ord = t.ord" if fix else ""
+    fields = ", ".join(
+        f"CASE WHEN t.kind = 'detection' THEN json_extract_string(t.event, '$.{c}') "
+        f"ELSE {_val(c, fix)} END AS {c}" for c in _EVENT_FIELDS)
+    extra = f"coalesce(x.extra::JSON, {_fast_extra('t.extra')})" if fix else _fast_extra("t.extra")
+    r = con.execute(f"""
+        INSERT INTO events(id, ts_utc, ts_source_tz, evidence_id, host, artifact, parser,
+            event_type, user, process, pid, parent_process, src_ip, dst_ip, object_path,
+            action, message, extra, raw_ref, category, family, source_file)
+        SELECT $base + row_number() OVER (ORDER BY f.ord) AS id,
+            try_cast(f.ts_utc AS TIMESTAMPTZ), f.ts_source_tz, $eid, f.host, f.artifact, $parser,
+            f.event_type, f.user, f.process, try_cast(f.pid AS BIGINT), f.parent_process,
+            f.src_ip, f.dst_ip, f.object_path, f.action, f.message,
+            CASE WHEN f.ts_utc IS NOT NULL AND try_cast(f.ts_utc AS TIMESTAMPTZ) IS NULL
+                 THEN json_merge_patch(coalesce(f.extra, '{{}}'::JSON), json_object('_ts_raw', f.ts_utc))
+                 ELSE f.extra END,
+            f.raw_ref, c.category, c.family, f.source_file
+        FROM (SELECT t.ord, {fields},
+                     CASE WHEN t.kind = 'detection' THEN json_extract(t.event, '$.extra')
+                          ELSE {extra} END AS extra
+              FROM {_src('t')} {join} WHERE {_valid('t.')}) f
+        LEFT JOIN _cat c ON f.artifact IS NOT DISTINCT FROM c.artifact
+        ORDER BY id""", params)
+    return int(r.fetchone()[0])
+
+
+def _insert_detections(con, params: dict, fix: bool) -> int:
+    join = "LEFT JOIN _fix x ON x.ord = t.ord" if fix else ""
+    rules = ", ".join(f"CASE WHEN t.kind = 'detection' THEN {_val(c, fix)} END AS {c}" for c in _RULE_FIELDS)
+    mitre = f"coalesce(x.mitre, {_fast_mitre('t.mitre')})" if fix else _fast_mitre("t.mitre")
+    r = con.execute(f"""
+        INSERT INTO detections(id, rule_id, rule_name, severity, mitre, event_ids, evidence_id, parser)
+        SELECT $dbase + row_number() OVER (ORDER BY d.ord) AS id, d.rule_id, d.rule_name, d.severity,
+               d.mitre, [$base + d.rn], $eid, $parser
+        FROM (SELECT t.ord, t.kind, {rules},
+                     CASE WHEN t.kind = 'detection' THEN {mitre} END AS mitre,
+                     row_number() OVER (ORDER BY t.ord) AS rn
+              FROM {_src('t')} {join} WHERE {_valid('t.')}) d
+        WHERE d.kind = 'detection'
+        ORDER BY id""", params)
+    return int(r.fetchone()[0])
+
+
+def _insert(con, rows_file: Path, evidence_id: str, parser: str, settings, tmp_dir) -> int:
+    """Insert one rows file inside the caller's transaction; return events inserted."""
+    path = str(rows_file)
+    groups = con.execute(f"""
+        SELECT art, count(*) FILTER (WHERE kind = 'detection'), count(*) FILTER (WHERE odd)
+        FROM (SELECT kind, CASE WHEN kind = 'detection' THEN json_extract_string(event, '$.artifact')
+                                ELSE {_fast('artifact')} END AS art, {_odd_row()} AS odd
+              FROM {_src('t')} WHERE {_valid()})
+        GROUP BY art""", {"path": path}).fetchall()
+    arts = {g[0] for g in groups}
+    ndet = sum(g[1] for g in groups)
+    fix = False
+    if any(g[2] for g in groups):
+        fix, fixed_arts = _build_fixes(con, path, tmp_dir)
+        arts |= fixed_arts
+    con.execute("CREATE OR REPLACE TEMP TABLE _cat(artifact VARCHAR, category VARCHAR, family VARCHAR)")
+    if arts:
+        con.executemany("INSERT INTO _cat VALUES (?, ?, ?)", [(a, *categorise(a, settings)) for a in arts])
+    base = _id_base(con, "events")
+    params = {"path": path, "eid": evidence_id, "parser": parser, "base": base}
+    n = _insert_events(con, params, fix) if groups else 0
+    if ndet:
+        dbase = _id_base(con, "detections")
+        nd = _insert_detections(con, {**params, "dbase": dbase}, fix)
+        _advance_seq(con, "detections", dbase + nd)
+    _advance_seq(con, "events", base + n)
+    con.execute("DROP TABLE IF EXISTS _cat")
+    con.execute("DROP TABLE IF EXISTS _fix")
+    return n
+
+
+def _delete(con, evidence_id: str, parser: str) -> None:
+    con.execute("""DELETE FROM entity_events WHERE event_id IN
+                   (SELECT id FROM events WHERE evidence_id = ? AND parser = ?)""", [evidence_id, parser])
+    con.execute("DELETE FROM events WHERE evidence_id = ? AND parser = ?", [evidence_id, parser])
+    con.execute("DELETE FROM detections WHERE evidence_id = ? AND parser = ?", [evidence_id, parser])
+
+
+def _rollback(con) -> None:
+    try:
+        con.execute("ROLLBACK")
+    except Exception:  # noqa: BLE001 - the original error is the one to report
+        pass
 
 
 def load_rows(con: duckdb.DuckDBPyConnection, rows_file: Path, evidence_id: str,
-              parser: str, stats: dict | None = None, settings=None) -> int:
+              parser: str, stats: dict | None = None, settings=None, tmp_dir=None) -> int:
     """Insert events (and detections) from ``rows_file``; return events inserted.
 
-    Malformed lines (bad JSON, non-objects, unknown/missing ``kind``) are skipped
-    and counted in ``stats["skipped"]`` if a dict is passed.  ``category``/``family`` come from
-    ``categorise(artifact, settings)`` (default maps when ``settings`` is None).
-    """
-    rows_file = Path(rows_file)
-    nlines = _count_lines(rows_file)
+    Malformed lines (bad JSON, non-objects, unknown/missing ``kind``) are skipped and counted in
+    ``stats["skipped"]`` if a dict is passed. ``category``/``family`` come from
+    ``categorise(artifact, settings)`` (default maps when ``settings`` is None). ``parser`` is the
+    rows' key in the store (the step id in the pipeline). ``tmp_dir``: where the rare rows that need
+    Python formatting are spooled (default: the system temp folder)."""
+    return replace_rows(con, rows_file, evidence_id, parser, stats, settings, tmp_dir, delete=False)
+
+
+def replace_rows(con: duckdb.DuckDBPyConnection, rows_file: Path | None, evidence_id: str,
+                 parser: str, stats: dict | None = None, settings=None, tmp_dir=None,
+                 delete: bool = True) -> int:
+    """One transaction: remove the key's old rows (``delete``) and load ``rows_file`` (None: only
+    remove). Returns events inserted; rolls everything back on any error."""
+    nlines = 0
+    if rows_file is not None:
+        rows_file = Path(rows_file)
+        nlines = _count_lines(rows_file)  # also raises early when the file is missing
     con.execute("BEGIN")
     try:
-        con.execute(f"CREATE OR REPLACE TEMP TABLE _stage({_STAGE_COLS})")
-        if nlines > BULK_THRESHOLD:
-            _stage_bulk(con, rows_file)
-        else:
-            _stage_small(con, rows_file)
-        # numbered, valid rows only; nested detection events carry the fields
-        con.execute("""
-            CREATE OR REPLACE TEMP TABLE _num AS
-            SELECT row_number() OVER () AS rn, * FROM _stage
-            WHERE kind IN ('event','detection')
-              AND (kind = 'event' OR event IS NOT NULL)""")
-        n = con.execute("SELECT count(*) FROM _num").fetchone()[0]
-        con.execute("""
-            CREATE OR REPLACE TEMP TABLE _ids AS
-            SELECT rn, nextval('events_seq') AS id FROM _num""")
-        sel = ", ".join(f"{_pick(c)} AS {c}" for c in (*_EVENT_FIELDS, "extra"))
-        con.execute(f"CREATE OR REPLACE TEMP TABLE _flat AS SELECT rn, kind, rule_id, rule_name, severity, mitre, {sel} FROM _num")
-        con.execute("CREATE OR REPLACE TEMP TABLE _cat(artifact VARCHAR, category VARCHAR, family VARCHAR)")
-        arts = [r[0] for r in con.execute("SELECT DISTINCT artifact FROM _flat").fetchall()]
-        if arts:
-            con.executemany("INSERT INTO _cat VALUES (?, ?, ?)",
-                            [(a, *categorise(a, settings)) for a in arts])
-        con.execute(f"""
-            INSERT INTO events(id, ts_utc, ts_source_tz, evidence_id, host, artifact, parser,
-                event_type, user, process, pid, parent_process, src_ip, dst_ip, object_path,
-                action, message, extra, raw_ref, category, family, source_file)
-            SELECT i.id, try_cast(f.ts_utc AS TIMESTAMPTZ), f.ts_source_tz, ?, f.host, f.artifact, ?,
-                f.event_type, f.user, f.process, try_cast(f.pid AS BIGINT), f.parent_process,
-                f.src_ip, f.dst_ip, f.object_path, f.action, f.message,
-                CASE WHEN f.ts_utc IS NOT NULL AND try_cast(f.ts_utc AS TIMESTAMPTZ) IS NULL
-                     THEN json_merge_patch(coalesce(f.extra, '{{}}'::JSON),
-                                           json_object('_ts_raw', f.ts_utc))
-                     ELSE f.extra END,
-                f.raw_ref, c.category, c.family, f.source_file
-            FROM _flat f JOIN _ids i USING (rn)
-            LEFT JOIN _cat c ON f.artifact IS NOT DISTINCT FROM c.artifact ORDER BY i.id""", [evidence_id, parser])
-        _insert_detections(con, evidence_id, parser)
-        con.execute("DROP TABLE IF EXISTS _stage; DROP TABLE IF EXISTS _num; "
-                    "DROP TABLE IF EXISTS _ids; DROP TABLE IF EXISTS _flat; DROP TABLE IF EXISTS _cat")
+        if delete:
+            _delete(con, evidence_id, parser)
+        n = _insert(con, rows_file, evidence_id, parser, settings, tmp_dir) if rows_file is not None else 0
         con.execute("COMMIT")
     except BaseException:
-        con.execute("ROLLBACK")
+        _rollback(con)
         raise
     if stats is not None:
         stats["skipped"] = nlines - n
@@ -170,14 +368,10 @@ def delete_rows(con: duckdb.DuckDBPyConnection, evidence_id: str, parser: str) -
     """Remove one step's events, detections and entity links (before a reload)."""
     con.execute("BEGIN")
     try:
-        con.execute("""DELETE FROM entity_events WHERE event_id IN
-                       (SELECT id FROM events WHERE evidence_id = ? AND parser = ?)""",
-                    [evidence_id, parser])
-        con.execute("DELETE FROM events WHERE evidence_id = ? AND parser = ?", [evidence_id, parser])
-        con.execute("DELETE FROM detections WHERE evidence_id = ? AND parser = ?", [evidence_id, parser])
+        _delete(con, evidence_id, parser)
         con.execute("COMMIT")
     except BaseException:
-        con.execute("ROLLBACK")
+        _rollback(con)
         raise
 
 
@@ -192,5 +386,167 @@ def delete_evidence_rows(con: duckdb.DuckDBPyConnection, evidence_id: str) -> No
         con.execute("DELETE FROM artifacts WHERE evidence_id = ?", [evidence_id])
         con.execute("COMMIT")
     except BaseException:
-        con.execute("ROLLBACK")
+        _rollback(con)
         raise
+
+
+# --- loader thread ---------------------------------------------------------------------------
+
+_UNITS = {"b": 1, "kb": 10**3, "mb": 10**6, "gb": 10**9, "tb": 10**12,
+          "kib": 2**10, "mib": 2**20, "gib": 2**30, "tib": 2**40}
+_THREAD_BYTES = 64 * 2**20  # read_json takes a 32 MiB buffer per thread; leave as much to work in
+
+
+def _threads_for(memory_limit) -> int | None:
+    """Fewer DuckDB threads when the memory limit is small (each scanning thread holds a read
+    buffer), else None (keep DuckDB's default). Only a lower count than the default is returned."""
+    s = str(memory_limit).strip().lower().replace(" ", "")
+    num = s.rstrip("abcdefghijklmnopqrstuvwxyz")
+    unit = s[len(num):] or "b"
+    try:
+        size = float(num) * _UNITS[unit]
+    except (ValueError, KeyError):
+        return None
+    cpus = os.cpu_count() or 1
+    want = max(1, int(size // _THREAD_BYTES))
+    return want if want < cpus else None
+
+@dataclass
+class LoadResult:
+    """Outcome of one ``RowLoader.submit``: events inserted, malformed lines skipped, or the error."""
+    key: tuple
+    token: object = None
+    rows: int = 0
+    skipped: int = 0
+    error: str | None = None
+
+
+@dataclass
+class _Job:
+    key: tuple
+    rows_file: Path | None
+    token: object
+
+
+class RowLoader:
+    """Applies step loads on a thread of its own, in ``(evidence_id, step_id)`` order (see the
+    module docstring). ``keys``: every step planned in this run that will finish (submit or release).
+
+    ``submit(key, rows_file)`` replaces the key's rows (``rows_file`` None: only removes them);
+    ``release(key)`` marks a step finished with nothing to load. Results come back through
+    ``get``/``poll`` as ``LoadResult``s (one per submit, never for a release). ``close()`` stops the
+    thread after everything handed over so far (loads still waiting for an earlier step are then
+    applied in key order); ``close(abandon=True)`` interrupts the running load (rolled back) and
+    drops the rest."""
+
+    def __init__(self, con: duckdb.DuckDBPyConnection, keys, settings=None, tmp_dir=None,
+                 memory_limit: str | None = None):
+        self._settings = settings
+        self._tmp = Path(tmp_dir) if tmp_dir else None
+        memory_limit = memory_limit or getattr(settings, "loader_memory_limit", None)
+        self._con = con.cursor()
+        try:
+            self._con.execute("SET TimeZone = 'UTC'")
+            if memory_limit:
+                self._con.execute("SET memory_limit = ?", [str(memory_limit)])
+                threads = _threads_for(memory_limit)
+                if threads is not None:
+                    self._con.execute("SET threads = ?", [threads])
+            if self._tmp is not None:
+                self._tmp.mkdir(parents=True, exist_ok=True)
+                self._con.execute("SET temp_directory = ?", [str(self._tmp)])
+        except BaseException:
+            self._con.close()
+            raise
+        self._order = sorted(set(keys))
+        self._index = {k: i for i, k in enumerate(self._order)}
+        self._pos = 0
+        self._finished: set = set()
+        self._waiting: dict[tuple, list[_Job]] = {}
+        self._jobs: queue.Queue = queue.Queue()
+        self._results: queue.Queue = queue.Queue()
+        self._abandon = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="dfir-loader", daemon=True)
+        self._thread.start()
+
+    # -- caller side --
+    def submit(self, key: tuple, rows_file: Path | None, token=None) -> None:
+        self._jobs.put(("load", tuple(key), _Job(tuple(key), rows_file, token)))
+
+    def release(self, key: tuple) -> None:
+        self._jobs.put(("release", tuple(key), None))
+
+    def get(self, timeout: float | None = None) -> LoadResult | None:
+        try:
+            return self._results.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def poll(self) -> list[LoadResult]:
+        out = []
+        while True:
+            try:
+                out.append(self._results.get_nowait())
+            except queue.Empty:
+                return out
+
+    @property
+    def alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def close(self, abandon: bool = False, timeout: float | None = 60) -> None:
+        if abandon:
+            self._abandon.set()
+            try:
+                self._con.interrupt()
+            except Exception:  # noqa: BLE001
+                pass
+        self._jobs.put(None)
+        self._thread.join(timeout if abandon else None)
+
+    # -- loader thread --
+    def _run(self) -> None:
+        try:
+            while not self._abandon.is_set():
+                msg = self._jobs.get()
+                if msg is None:
+                    break
+                kind, key, job = msg
+                self._finished.add(key)
+                if job is not None:
+                    i = self._index.get(key)
+                    if i is None or i < self._pos:  # unplanned, or its slot has already passed
+                        self._apply(job)
+                    else:
+                        self._waiting.setdefault(key, []).append(job)
+                self._advance()
+            if not self._abandon.is_set():  # drain: whatever still waits, in key order
+                for key in sorted(self._waiting):
+                    for job in self._waiting.pop(key):
+                        if self._abandon.is_set():
+                            return
+                        self._apply(job)
+        finally:
+            try:
+                self._con.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _advance(self) -> None:
+        while self._pos < len(self._order) and self._order[self._pos] in self._finished:
+            for job in self._waiting.pop(self._order[self._pos], []):
+                if self._abandon.is_set():
+                    return
+                self._apply(job)
+            self._pos += 1
+
+    def _apply(self, job: _Job) -> None:
+        stats: dict = {}
+        try:
+            n = replace_rows(self._con, job.rows_file, job.key[0], job.key[1], stats,
+                             settings=self._settings, tmp_dir=self._tmp)
+            res = LoadResult(job.key, job.token, n, int(stats.get("skipped", 0)))
+        except BaseException as e:  # noqa: BLE001 - a failed load fails its step, never the thread
+            res = LoadResult(job.key, job.token, error=f"{type(e).__name__}: {e}")
+        if not self._abandon.is_set():
+            self._results.put(res)

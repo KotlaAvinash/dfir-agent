@@ -53,6 +53,13 @@ def test_agent_db_limits_defaults_and_repo_config():
     assert st.agent_db_memory_limit == "4GB" and st.agent_db_threads == 4
 
 
+def test_loader_memory_limit_default_and_repo_config():
+    from dfir.settings import Settings
+    assert Settings(workers=1, tools={}).loader_memory_limit == "8GB"
+    st = load_settings(Path(__file__).resolve().parents[1] / "config" / "settings.yaml")
+    assert st.loader_memory_limit == "8GB"
+
+
 def test_repo_dissect_plugins_are_real_functions():
     # M2: `amcache` is only a namespace; the config must name real record functions.
     from dissect.target.plugin import find_functions

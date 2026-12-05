@@ -956,3 +956,123 @@ def test_hash_outputs_redescribes_missing_md5(tmp_path):
     _hash_outputs(out)
     assert out.outputs[0].md5 == hashlib.md5(b"data").hexdigest()
     assert out.outputs[0].sha256 == hashlib.sha256(b"data").hexdigest()
+
+
+# --- plan H2 task 5: loads run on the loader thread, in step-key order ---------------------------
+
+def _wait_for(path, timeout=30):
+    import time as _t
+    end = _t.monotonic() + timeout
+    while _t.monotonic() < end:
+        if path.exists():
+            return True
+        _t.sleep(0.05)
+    return False
+
+
+def test_scheduler_starts_steps_while_a_load_runs(env, monkeypatch):
+    """With one worker, step b can only start once a's process is done; a's load blocks until b has
+    run, which only works if the scheduler does not wait for a's rows to be inserted."""
+    import dfir.store.loader as ld
+    case, manifest, settings, con, pbdir, _ = env
+    settings.workers = 1
+    _write_pb(pbdir, "t", [("a", "ok_parser", []), ("b", "marker_parser", [])])
+    marker = case.work_dir / "E001" / "b" / "marker"
+    seen = {}
+    real = ld.replace_rows
+
+    def slow_load(c, rows_file, eid, key, *a, **k):
+        if key == "a":
+            seen["b_started_during_load"] = _wait_for(marker)
+        return real(c, rows_file, eid, key, *a, **k)
+    monkeypatch.setattr(ld, "replace_rows", slow_load)
+    recs = {r.step_id: r.status for r in run_pipeline(case, manifest, settings, con)}
+    assert seen == {"b_started_during_load": True}
+    assert recs == {"a": "done", "b": "done"}
+    assert _count(con) == 3
+
+
+def test_ids_follow_step_key_order_not_finish_order(env, tmp_path):
+    case, manifest, settings, con, pbdir, _ = env
+    settings.workers = 2
+    _write_pb(pbdir, "t", [("a", "slow_rows_parser", []), ("b", "ok_parser", [])])
+    recs = {r.step_id: r.status for r in run_pipeline(case, manifest, settings, con)}
+    assert recs == {"a": "done", "b": "done"}
+    got = con.execute("SELECT id, parser FROM events ORDER BY id").fetchall()
+    assert got == [(1, "a"), (2, "a"), (3, "a"), (4, "b"), (5, "b"), (6, "b")]
+
+
+def test_failed_load_fails_the_step_and_it_reloads_next_run(env, monkeypatch):
+    import dfir.store.loader as ld
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("a", "ok_parser", []), ("b", "ok_parser", []), ("c", "after_parser", ["a"])])
+    real = ld.replace_rows
+
+    def failing(c, rows_file, eid, key, *a, **k):
+        if key == "a":
+            raise RuntimeError("disk gone")
+        return real(c, rows_file, eid, key, *a, **k)
+    monkeypatch.setattr(ld, "replace_rows", failing)
+    act = ActivityLog(case.dir, "r1")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con, activity=act)}
+    assert recs["a"].status == "failed" and recs["a"].notes[-1] == "row load failed: RuntimeError: disk gone"
+    assert recs["b"].status == "done"
+    assert recs["c"].status == "done"  # a's process succeeded: its artifacts were there to use
+    assert case.load_state("steps")["E001"]["a"]["status"] == "failed"
+    assert con.execute("SELECT DISTINCT parser FROM events").fetchall() == [("b",)]
+    fin = _fin(load_activity(case.dir), "a")[0]
+    assert fin["status"] == "failed" and "disk gone" in fin["error"]
+    monkeypatch.setattr(ld, "replace_rows", real)
+    recs = {r.step_id: r.status for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["a"] == "done"
+    assert con.execute("SELECT parser, count(*) FROM events GROUP BY 1 ORDER BY 1").fetchall() == [("a", 3), ("b", 3)]
+
+
+def test_interrupt_while_a_load_waits_leaves_the_step_unfinished(env, monkeypatch):
+    """Ctrl-C while a's rows are being inserted: the loader is abandoned, a is not recorded as done
+    (the next run loads it again) and its activity record is finished as interrupted."""
+    import threading
+    import dfir.store.loader as ld
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("a", "ok_parser", [])])
+    in_load = threading.Event()
+    real = ld.replace_rows
+
+    def slow(c, rows_file, eid, key, *a, **k):
+        in_load.set()
+        threading.Event().wait(1.0)
+        return real(c, rows_file, eid, key, *a, **k)
+    monkeypatch.setattr(ld, "replace_rows", slow)
+    real_sleep = runner.time.sleep
+
+    def sl(x):
+        if in_load.is_set():
+            raise KeyboardInterrupt
+        real_sleep(x)
+    monkeypatch.setattr(runner.time, "sleep", sl)
+    act = ActivityLog(case.dir, "r1")
+    real_get = ld.RowLoader.get
+    monkeypatch.setattr(ld.RowLoader, "get", lambda self, timeout=None: (
+        (_ for _ in ()).throw(KeyboardInterrupt) if in_load.is_set() else real_get(self, timeout)))
+    with pytest.raises(KeyboardInterrupt):
+        run_pipeline(case, manifest, settings, con, activity=act)
+    assert "a" not in case.load_state("steps").get("E001", {})
+    fin = _fin(load_activity(case.dir), "a")
+    assert len(fin) == 1 and fin[0]["status"] == "interrupted"
+    assert not [t for t in threading.enumerate() if t.name.startswith("dfir-loader") and t.is_alive()]
+    monkeypatch.setattr(ld, "replace_rows", real)
+    monkeypatch.setattr(ld.RowLoader, "get", real_get)
+    monkeypatch.setattr(runner.time, "sleep", real_sleep)
+    recs = {r.step_id: r.status for r in run_pipeline(case, manifest, settings, con)}
+    assert recs == {"a": "done"} and _count(con) == 3
+
+
+def test_loader_spills_under_case_tmp_with_configured_limit(env):
+    case, manifest, settings, con, pbdir, _ = env
+    settings.loader_memory_limit = "512MB"
+    _write_pb(pbdir, "t", [("a", "ok_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    assert (case.dir / "_system" / "tmp").is_dir()
+    assert con.execute("SELECT current_setting('temp_directory')").fetchone()[0].replace("\\", "/") \
+        == str(case.dir / "_system" / "tmp").replace("\\", "/")
+    assert "488" in con.execute("SELECT current_setting('memory_limit')").fetchone()[0]

@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "types": ["vite/client", "node", "@testing-library/jest-dom/vitest"] },
+  "include": ["mock", "e2e", "playwright.config.ts", "vite.config.ts", "src/**/*.test.ts", "src/**/*.test.tsx", "src/test-setup.ts"]
+}

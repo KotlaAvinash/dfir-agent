@@ -2,13 +2,171 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import time
+import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+
+import psutil
 
 from dfir.custody import Custody
 
 
 LAYOUT = 2
+
+LOCK_NAME = "run.lock"
+_PID_TOLERANCE_S = 2.0   # process create_time may trail the lock's started_utc by this much
+_TORN_LOCK_GRACE_S = 5.0  # an unreadable lock younger than this is still being written
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write ``path`` atomically: tmp file in the same folder, fsync, then os.replace."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+class CaseBusy(RuntimeError):
+    """Another live run holds the case lock; ``holder`` is its lock record."""
+
+    def __init__(self, holder: dict):
+        self.holder = holder
+        super().__init__(f"case is being processed by PID {holder.get('pid')} "
+                         f"since {holder.get('started_utc')}")
+
+
+def _parse_utc(s) -> float | None:
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def _holder_alive(rec: dict) -> bool:
+    """True when the lock record names a running process (guards against PID reuse: the
+    process must have started before the lock was written)."""
+    try:
+        if rec.get("host") != socket.gethostname():
+            return False  # a folder copied from another machine: nothing here to wait for
+        pid = int(rec["pid"])
+        if not psutil.pid_exists(pid):
+            return False
+        started = _parse_utc(rec.get("started_utc"))
+        if started is None:
+            return False
+        return psutil.Process(pid).create_time() <= started + _PID_TOLERANCE_S
+    except psutil.NoSuchProcess:
+        return False
+    except (psutil.Error, KeyError, ValueError, TypeError):
+        return False
+
+
+class CaseLock:
+    """One run at a time per case: ``_system/state/run.lock`` holds {pid, started_utc, run_id, host}.
+
+    Use as a context manager, or ``acquire()`` / ``release()``. ``acquire`` raises ``CaseBusy`` when
+    a live process holds the lock; a lock left by a dead process is taken over (``stale`` then holds
+    the old record). ``CaseLock.holder(case_dir)`` reads the lock without touching it.
+    """
+
+    def __init__(self, case_dir: Path, run_id: str):
+        self.case_dir = Path(case_dir)
+        self.run_id = run_id
+        self.path = self.case_dir / "_system" / "state" / LOCK_NAME
+        self.stale: dict | None = None
+        self._held = False
+
+    @staticmethod
+    def holder(case_dir: Path) -> dict | None:
+        """The live holder's lock record, or None when the case is not locked by a live run."""
+        rec = _read_lock(Path(case_dir) / "_system" / "state" / LOCK_NAME)
+        return rec if rec and _holder_alive(rec) else None
+
+    def _create(self) -> bool:
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            return False
+        rec = {"pid": os.getpid(), "started_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+               .replace("+00:00", "Z"), "run_id": self.run_id, "host": socket.gethostname()}
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec))
+            fh.flush()
+            os.fsync(fh.fileno())
+        self._held = True
+        return True
+
+    def acquire(self) -> "CaseLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(3):
+            if self._create():
+                return self
+            rec = _read_lock(self.path)
+            if rec is None:
+                try:
+                    young = time.time() - self.path.stat().st_mtime < _TORN_LOCK_GRACE_S
+                except OSError:
+                    continue  # vanished: try to create it
+                if young:
+                    raise CaseBusy({"pid": "unknown", "started_utc": "unknown"})
+            elif _holder_alive(rec):
+                raise CaseBusy(rec)
+            # stale: move it aside under a unique name; only one racer's rename can succeed
+            aside = self.path.with_name(f"{LOCK_NAME}.stale-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+            try:
+                os.replace(self.path, aside)
+            except OSError:
+                continue  # someone else took it over first: retry the create (loser gets CaseBusy)
+            moved = _read_lock(aside)
+            if moved != rec:  # we moved a lock another racer had just created: put it back
+                try:
+                    os.link(aside, self.path)
+                except OSError:
+                    pass
+                _unlink(aside)
+                raise CaseBusy(moved or {"pid": "unknown", "started_utc": "unknown"})
+            _unlink(aside)
+            self.stale = rec or {}
+        raise CaseBusy(_read_lock(self.path) or {"pid": "unknown", "started_utc": "unknown"})
+
+    def release(self) -> None:
+        """Remove the lock if it is still ours (our pid and run id); never raises."""
+        if not self._held:
+            return
+        self._held = False
+        try:
+            rec = _read_lock(self.path)
+            if rec and rec.get("pid") == os.getpid() and rec.get("run_id") == self.run_id:
+                self.path.unlink()
+        except Exception:  # noqa: BLE001 - releasing must never mask the run's own outcome
+            pass
+
+    def __enter__(self) -> "CaseLock":
+        return self.acquire()
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+def _read_lock(path: Path) -> dict | None:
+    try:
+        rec = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def _unlink(path: Path) -> None:
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
 
 
 class LayoutError(ValueError):
@@ -108,9 +266,7 @@ class Case:
 
     def write_meta(self, meta: dict) -> None:
         """Write case.json atomically: temp file in the same dir, then os.replace."""
-        tmp = self.meta_path.with_name(self.meta_path.name + ".tmp")
-        tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.meta_path)
+        atomic_write_text(self.meta_path, json.dumps(meta, indent=2, ensure_ascii=False))
 
     def set_brief(self, text: str) -> None:
         self.brief_dir.mkdir(parents=True, exist_ok=True)
@@ -131,6 +287,4 @@ class Case:
         """Write state/<name>.json atomically: temp file in the same dir, then os.replace."""
         self.state_dir.mkdir(parents=True, exist_ok=True)
         path = self.state_dir / f"{name}.json"
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False))

@@ -21,7 +21,7 @@ from dfir.activity_export import (export_csv, export_md, inventory_undeclared, l
                                   read_activity, zip_phase_logs)
 from dfir.agents.lead import run_lead
 from dfir.agents.loop import AgentResult
-from dfir.case import Case
+from dfir.case import Case, CaseBusy, CaseLock
 from dfir.case_folder import (check_case_folder, default_case_folder, default_cases_root,
                               repo_root)
 from dfir.custody import Custody, anchor_state, check_anchor, verify_custody
@@ -264,11 +264,32 @@ def run(
     try:
         the_case = Case.at(folder)
         the_case.meta()
-        # Written now so a folder that already has content is always resumable.
-        _write_case_json(the_case, case, evidence, investigator, flag_hints)
+        # One run per case: taken before anything else is written for this run.
+        run_id = new_run_id(_existing_run_ids(the_case.activity_path))
+        lock = CaseLock(the_case.dir, run_id)
+        lock.acquire()
+    except CaseBusy as e:
+        raise _fail(str(e))
     except ValueError as e:  # LayoutError, corrupt case.json (JSONDecodeError)
         raise _fail(f"{folder}: {e}")
     except OSError as e:  # permission denied, path too long, ...
+        raise _fail(f"cannot create the case folder {folder}: {type(e).__name__}: {e}")
+    try:
+        _run_locked(lock, the_case, run_id, evidence, case, brief_text, config, settings, investigator,
+                    flag_hints)
+    finally:
+        lock.release()
+
+
+def _run_locked(lock, the_case, run_id, evidence, case, brief_text, config, settings, investigator,
+                flag_hints) -> None:
+    folder = the_case.dir
+    try:
+        # Written now so a folder that already has content is always resumable.
+        _write_case_json(the_case, case, evidence, investigator, flag_hints)
+    except ValueError as e:
+        raise _fail(f"{folder}: {e}")
+    except OSError as e:
         raise _fail(f"cannot create the case folder {folder}: {type(e).__name__}: {e}")
     case_investigator = investigator
     custody = Custody(the_case.custody_path)
@@ -279,8 +300,11 @@ def run(
         if not any(l.startswith("activity log write failed") for l in limitations):
             limitations.append(msg)  # once per run
 
-    activity = ActivityLog(the_case.dir, new_run_id(_existing_run_ids(the_case.activity_path)),
-                           on_error=on_log_error)
+    activity = ActivityLog(the_case.dir, run_id, on_error=on_log_error)
+    if lock.stale:
+        activity.event("system", "stale_lock_taken", _ACTOR, "run", status="done",
+                       message=f"took over a stale run lock left by PID {lock.stale.get('pid')}",
+                       details={"stale": lock.stale})
     exit_code = 0
     interrupted: str | None = None
     phases: dict[str, Action] = {}

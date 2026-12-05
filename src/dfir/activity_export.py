@@ -157,7 +157,8 @@ def _excluded(case_dir: Path, p: Path) -> bool:
     rel = p.relative_to(case_dir)
     if rel.as_posix() == "logs/activity.jsonl" or p.name.endswith(".duckdb.wal"):
         return True
-    if rel.as_posix().startswith("_system/state/secrets/") or p.name == "questions.lock":
+    if rel.as_posix().startswith("_system/state/secrets/") or p.name == "questions.lock" \
+            or p.name == "run.lock" or p.name.startswith("run.lock.stale-"):
         return True  # archive passwords are never hashed or listed
     return rel.parts[0] == "logs" and p.name in _PHASE_LOG_NAMES
 

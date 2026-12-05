@@ -38,6 +38,7 @@ PINS = {
     "typer": "typer>=0.29,<0.30",
     "anthropic": "anthropic>=2.17,<3",
     "openai": "openai>=3.63,<4",
+    "psutil": "psutil>=7.2.2,<8",
 }
 
 
@@ -293,7 +294,8 @@ def _rules_install(settings: Settings) -> None:
 def _register_builtins() -> None:
     register_dependency(Dependency("python", _python_check))
     for name, module in [("dissect", "dissect.target"), ("duckdb", "duckdb"), ("pyyaml", "yaml"),
-                         ("typer", "typer"), ("anthropic", "anthropic"), ("openai", "openai")]:
+                         ("typer", "typer"), ("anthropic", "anthropic"), ("openai", "openai"),
+                         ("psutil", "psutil")]:
         register_dependency(_package_dep(name, module))
     register_dependency(Dependency("hayabusa", _hayabusa_check, _hayabusa_install))
     register_dependency(Dependency("hayabusa_rules", _rules_check, _rules_install))

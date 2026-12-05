@@ -99,7 +99,8 @@ class Manifest:
         data = {"items": [i.to_dict() for i in self.items]}
         if self.log_ids:
             data["log_ids"] = self.log_ids
-        Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
+        from dfir.case import atomic_write_text  # tmp file + fsync + os.replace
+        atomic_write_text(Path(path), json.dumps(data, indent=2))
 
     @classmethod
     def load(cls, path: Path) -> "Manifest":

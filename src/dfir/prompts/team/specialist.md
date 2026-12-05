@@ -20,7 +20,7 @@ You may also be called as a witness in a debate about a claim from another famil
 {"position": "for" | "against" | "neutral", "argument": "..."}
 ```
 
-Cite the event ids you relied on in the argument. Choose "neutral" if your family's data says nothing relevant.
+Choose exactly one value for `position`. Cite the event ids you relied on in the argument. Choose "neutral" if your family's data says nothing relevant.
 
 ## Final message
 

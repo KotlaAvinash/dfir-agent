@@ -18,4 +18,4 @@ Short prose, then this JSON as the last thing in your message:
 {"position": "agree" | "disagree" | "uncertain", "argument": "..."}
 ```
 
-The argument states your reasons and the event ids you relied on.
+Choose exactly one value for `position`. The argument states your reasons and the event ids you relied on.

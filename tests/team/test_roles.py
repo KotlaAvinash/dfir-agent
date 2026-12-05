@@ -72,6 +72,27 @@ def test_specialist_prompt_names_family():
     assert "Role: Specialist Analyst (browser)" in text
 
 
+def test_voter_prompt_has_no_tools():
+    text = load_voter_prompt()
+    assert "You have no tools and no skills: answer from the material in this message only" in text
+    all_tools = {t for r in ROLES.values() for t in r.tools}
+    for tool in all_tools:
+        assert f"`{tool}`" not in text
+
+
+def test_every_prompt_names_its_tools():
+    for role in list(ROLES.values()) + [specialist(f) for f in FAMILIES]:
+        text = load_prompt(role)
+        for tool in role.tools:
+            assert f"`{tool}`" in text, (role.name, tool)
+
+
+def test_choice_json_says_choose_one():
+    for text in (load_voter_prompt(), load_prompt(ROLES["reviewer"]),
+                 load_prompt(specialist("eventlogs"))):
+        assert "Choose exactly one value" in text
+
+
 def test_tools_match_design():
     assert ROLES["reviewer"].tools == ("sql", "search", "timeline", "detections", "load_skill")
     assert "web_lookup" in ROLES["researcher"].tools

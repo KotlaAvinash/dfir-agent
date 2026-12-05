@@ -370,3 +370,52 @@ def test_settings_reach_anthropic_model_through_router(tmp_path):
 def _with_client(model, client):
     model._client = client
     return model
+
+
+def _fallback_run(second_model_id):
+    """Primary anthropic model m1 fails on turn 3; fallback anthropic model takes over via seed()."""
+    from dfir.llm.router import Router
+    import tempfile, pathlib
+    req = httpx.Request("POST", "http://x")
+    r1 = canned(stop_reason="tool_use", text="a", tool=("sql", {"query": "q"}))
+    r2 = canned(text=None)  # thinking only: neutral turn text is empty
+    primary = StubAnthropic([r1, r2, anthropic.APIConnectionError(request=req)])
+    second = StubAnthropic([canned(text="recovered")])
+    y = pathlib.Path(tempfile.mkdtemp()) / "models.yaml"
+    y.write_text("roles: {lead: [{provider: p, model: m1}, {provider: s, model: %s}]}" % second_model_id,
+                 encoding="utf-8")
+    facts = {"p": lambda cfg: AnthropicModel(cfg["model"], client=primary),
+             "s": lambda cfg: AnthropicModel(cfg["model"], client=second)}
+    conv = Router(y, factories=facts).for_role("lead").start("s", [SQL_SPEC])
+    conv.step(user_text="go")
+    conv.step(tool_results=[ToolResult("tu_1", "rows")])
+    t = conv.step(user_text="again")
+    assert t.text == "recovered"
+    return conv, second.requests[0]["messages"], r1, r2
+
+
+def _assert_no_empty_text(msgs):
+    for m in msgs:
+        if isinstance(m["content"], list):
+            for b in m["content"]:
+                d = b if isinstance(b, dict) else vars(b)
+                assert not (d["type"] == "text" and not d["text"])
+
+
+def test_fallback_to_different_model_replays_neutral_without_thinking():
+    conv, msgs, _, _ = _fallback_run("m2")
+    _assert_no_empty_text(msgs)
+    assistants = [m for m in msgs if m["role"] == "assistant"]
+    assert len(assistants) == 2
+    assert all(b["type"] != "thinking" for m in assistants for b in m["content"])
+    assert assistants[1]["content"] == [{"type": "text", "text": "(no output)"}]
+    assert msgs[-1]["role"] == "user" and msgs[-1]["content"][0]["text"] == "again"
+    assert "thinking blocks dropped" in " ".join(conv.drain_notes())
+
+
+def test_fallback_to_same_model_id_keeps_thinking_blocks():
+    conv, msgs, r1, r2 = _fallback_run("m1")
+    _assert_no_empty_text(msgs)
+    assistants = [m for m in msgs if m["role"] == "assistant"]
+    assert assistants[0]["content"] is r1.content and assistants[1]["content"] is r2.content
+    assert "thinking blocks preserved" in " ".join(conv.drain_notes())

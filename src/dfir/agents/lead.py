@@ -121,6 +121,11 @@ def build_case_context(case: Case, manifest: Manifest, step_records: list[StepRe
 def _schema(con) -> str:
     lines = ["# Database schema (DuckDB)"]
     for t in SCHEMA_TABLES:
+        try:
+            if not con.execute(f'SELECT 1 FROM "{t}" LIMIT 1').fetchone():
+                continue  # empty tables only mislead the agent
+        except Exception:  # table missing
+            continue
         cols = con.execute(
             "SELECT column_name, data_type FROM information_schema.columns "
             "WHERE table_schema = 'main' AND table_name = ? ORDER BY ordinal_position", [t]).fetchall()

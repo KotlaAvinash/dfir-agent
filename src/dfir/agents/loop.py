@@ -7,16 +7,17 @@ from pathlib import Path
 
 from ..activity import ActivityLog, describe_file
 from ..llm.types import ChatModel, ModelError, ToolCall, ToolResult, Turn
-from .tools import ToolBox
+from .tools import ToolBox, _wrap
 
 WRAPUP_TEXT = "Step budget reached. Record any remaining findings now, then give your final summary."
-CONTINUE_TEXT = "Continue."
+CONTINUE_TEXT = ("Your last response was cut off at the output limit and any tool calls in it were "
+                 "not executed. Continue, more briefly, and repeat any tool call you still need.")
 WRAPUP_EXTRA_STEPS = 3
 
 
 @dataclass
 class AgentResult:
-    status: str  # "done" | "max_steps" | "model_error" | "refusal"
+    status: str  # "done" | "max_steps" | "model_error" | "refused"
     final_text: str
     steps: int
     error: str = ""
@@ -26,7 +27,7 @@ def _run_tool(toolbox: ToolBox, call: ToolCall) -> ToolResult:
     try:
         return toolbox.call(call)
     except Exception as e:  # ToolBox.call should never raise; guard anyway
-        return ToolResult(call.id, f"tool error: {type(e).__name__}: {e}", True)
+        return ToolResult(call.id, _wrap(call.name, f"tool error: {type(e).__name__}: {e}"), True)
 
 
 def _run_tools(toolbox: ToolBox, calls: list[ToolCall], obs: "_Obs") -> list[ToolResult]:
@@ -152,24 +153,24 @@ def _run_agent(model: ChatModel, system: str, task: str, toolbox: ToolBox, max_s
                     extra["model"] = info["model"] = getattr(conv, "model_name", model.name)
                 log(steps, "assistant", turn.text, turn.tool_calls, usage=turn.usage, **extra)
                 obs.turn(steps, turn)
+                drain = getattr(conv, "drain_notes", None)
+                for note in (drain() if drain else []):
+                    log(steps, "note", note)
+                    obs.text(f"  NOTE {note}\n")
                 return turn
 
             turn = step(user_text=task)
             continued = False
             wrapping = False
             while True:
-                if turn.stop == "refusal":
-                    return AgentResult("refusal", turn.text, steps)
-                if turn.stop == "max_tokens":
+                if turn.stop == "refusal":  # never execute tool calls from a refused response
+                    return AgentResult("refused", turn.text, steps,
+                                       "model refused the request" + (f": {turn.text[:300]}" if turn.text else ""))
+                if turn.stop == "max_tokens":  # truncated: tool calls are not executed
                     if continued:
                         return AgentResult("max_steps" if wrapping else "done", turn.text, steps)
                     continued = True
-                    results = _run_tools(toolbox, turn.tool_calls, obs)
-                    if results:
-                        log(steps, "tool", tool_results=results)
-                        turn = step(tool_results=results, user_text=CONTINUE_TEXT)
-                    else:
-                        turn = step(user_text=CONTINUE_TEXT)
+                    turn = step(user_text=CONTINUE_TEXT)
                     continue
                 continued = False
                 if turn.stop != "tool_use" or not turn.tool_calls:

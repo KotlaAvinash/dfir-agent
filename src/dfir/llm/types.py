@@ -31,6 +31,19 @@ class Turn:
     tool_calls: list[ToolCall] = field(default_factory=list)
     stop: str = "end"  # "end" | "tool_use" | "max_tokens" | "refusal"
     usage: dict = field(default_factory=dict)
+    # backend-private replay data ({"model": id, "messages": [...]}); only reused for the same model id
+    raw: dict | None = field(default=None, repr=False, compare=False)
+
+
+@dataclass
+class Exchange:
+    """One completed step in neutral form: what was sent and the turn that came back.
+
+    Used to replay a conversation on a different model (provider-specific blocks such as
+    thinking are deliberately not part of it)."""
+    user_text: str | None
+    tool_results: list[ToolResult] | None
+    turn: Turn
 
 
 class ModelError(Exception):
@@ -40,6 +53,8 @@ class ModelError(Exception):
 class Conversation(Protocol):
     def step(self, user_text: str | None = None,
              tool_results: list[ToolResult] | None = None) -> Turn: ...
+
+    def seed(self, exchanges: list[Exchange]) -> None: ...
 
 
 class ChatModel(Protocol):

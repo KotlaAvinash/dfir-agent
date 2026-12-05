@@ -201,7 +201,7 @@ def test_doctor_exit_codes(env, monkeypatch):
     res = CliRunner().invoke(app, ["doctor", "--config", str(cfg)])
     assert res.exit_code == 1
     assert "[FAIL] hayabusa: not found" in res.stdout
-    monkeypatch.setattr(doctor, "fix_missing", lambda s: list(ALL_OK))
+    monkeypatch.setattr(doctor, "fix_missing", lambda s, allow_install=False: list(ALL_OK) if allow_install else pytest.fail("doctor --fix must allow install"))
     res = CliRunner().invoke(app, ["doctor", "--config", str(cfg), "--fix"])
     assert res.exit_code == 0, res.output
 
@@ -284,7 +284,7 @@ def test_rerun_without_new_data_skips_lead(env, monkeypatch):
     assert len(calls) == 1
     assert "lead skipped: no new data since last run" in res.stderr
     md = _report(tmp_path)
-    assert md.count("Suspicious test event") == 1 and "Exec summary" in md
+    assert md.count("### 1. Suspicious test event") == 1 and "Exec summary" in md  # no duplicated finding; summary bullet is separate
     assert [(t, s) for t, s, _ in _findings(tmp_path / "cases" / "t 1")] == [
         ("Suspicious test event", "verified")]
 

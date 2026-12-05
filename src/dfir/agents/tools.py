@@ -18,6 +18,7 @@ import duckdb
 
 from dfir.llm.types import ToolCall, ToolResult, ToolSpec
 from dfir.settings import Settings
+from dfir.verify.claims import check_finding
 
 _SEVERITIES = ("info", "low", "medium", "high", "critical")
 _CONFIDENCES = ("low", "medium", "high")
@@ -33,9 +34,14 @@ _PAREN = r"(?:\s|--[^\n]*\n|/\*.*?\*/)*\("
 _DENY = re.compile(
     r"\bread_\w*|\bsniff_csv\b|\bparquet_\w*|\w+_scan\b|\bhttpfs\b|\bduckdb_secrets\b"
     r"|\b(?:glob|query|query_table)\b" + _PAREN, re.I | re.S)
-_FALLBACK_START = re.compile(r"^\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*(select|with)\b", re.I | re.S)
-_FORBIDDEN_WORDS = re.compile(r"\b(copy|attach|detach|install|load|pragma|set|export|import|call|"
-                              r"insert|update|delete|drop|create|alter)\b", re.I)
+_CLOSE_TAG = re.compile(r"<\s*/\s*evidence_data", re.I)
+
+
+def _wrap(tool: str, text: str) -> str:
+    """Mark tool output as untrusted case data; the data cannot close the wrapper."""
+    safe = _CLOSE_TAG.sub(r"<\\/evidence_data", text)
+    tool = re.sub(r"[^\w.-]", "_", tool)  # tool name may be model-supplied (unknown-tool path)
+    return f'<evidence_data untrusted="true" tool="{tool}">\n{safe}\n</evidence_data>'
 
 
 class _ArgError(Exception):
@@ -64,21 +70,15 @@ def _check_sql(con, query: str) -> str:
     if m:
         raise _ArgError(f"forbidden construct in query: {m.group(0).strip()!r} "
                         "(file, network and external-scan access is not allowed)")
-    if hasattr(con, "extract_statements"):
-        try:
-            stmts = con.extract_statements(query)
-        except Exception as e:  # parser error
-            raise _ArgError(f"could not parse query: {e}") from None
-        if len(stmts) != 1:
-            raise _ArgError("exactly one statement is allowed")
-        if stmts[0].type != duckdb.StatementType.SELECT:
-            raise _ArgError("only SELECT / WITH ... SELECT statements are allowed")
-        return _strip_tail(stmts[0].query)
-    # Fallback: regex rule (single statement, SELECT/WITH start, no write keywords).
-    body = _strip_tail(query)
-    if ";" in body or not _FALLBACK_START.match(body) or _FORBIDDEN_WORDS.search(low):
-        raise _ArgError("only a single SELECT / WITH statement is allowed")
-    return body
+    try:
+        stmts = con.extract_statements(query)
+    except Exception as e:  # parser error
+        raise _ArgError(f"could not parse query: {e}") from None
+    if len(stmts) != 1:
+        raise _ArgError("exactly one statement is allowed")
+    if stmts[0].type != duckdb.StatementType.SELECT:
+        raise _ArgError("only SELECT / WITH ... SELECT statements are allowed")
+    return _strip_tail(stmts[0].query)
 
 
 def _cell(v) -> str:
@@ -143,7 +143,7 @@ class ToolBox:
                      "Run one read-only SQL SELECT (or WITH ... SELECT) against the case DuckDB. "
                      "Tables: events(id, ts_utc, ts_source_tz, evidence_id, host, artifact, parser, "
                      "event_type, user, process, pid, parent_process, src_ip, dst_ip, object_path, "
-                     "action, message, extra, raw_ref), entities, entity_events, detections(id, rule_id, "
+                     "action, message, extra, raw_ref), detections(id, rule_id, "
                      "rule_name, severity, mitre, event_ids, ...), artifacts, findings. "
                      "`user` and `ts_utc` (TIMESTAMPTZ, UTC) are ordinary columns. "
                      f"Results are capped at {cap} rows; add your own LIMIT/ORDER BY and aggregate "
@@ -175,7 +175,10 @@ class ToolBox:
                           [])),
             ToolSpec("record_finding",
                      "Record a draft finding. It must cite at least one event id taken from the `id` column "
-                     "of events returned by the other tools; a verifier checks citations later.",
+                     "of events returned by the other tools. Every IP, hash, "
+                     "path, user, domain and timestamp in the title and narrative must appear in the cited "
+                     "events or the verifier rejects the finding: put context-only facts in a sentence without those tokens, or cite the events "
+                     "that contain them. Unsupported claims are listed in this tool's result.",
                      _obj({"title": {"type": "string"},
                            "severity": {"type": "string", "enum": list(_SEVERITIES)},
                            "confidence": {"type": "string", "enum": list(_CONFIDENCES)},
@@ -190,7 +193,7 @@ class ToolBox:
     # ------------------------------------------------------------------- call
     def call(self, call: ToolCall) -> ToolResult:
         def err(msg: str) -> ToolResult:
-            return ToolResult(call.id, self._truncate(msg), True)
+            return ToolResult(call.id, _wrap(call.name, self._truncate(msg)), True)
 
         try:
             handler = self._handlers.get(call.name)
@@ -209,7 +212,7 @@ class ToolBox:
             missing = [r for r in spec.input_schema["required"] if r not in args]
             if missing:
                 return err(f"invalid arguments: missing {', '.join(missing)}")
-            return ToolResult(call.id, self._truncate(handler(**args)))
+            return ToolResult(call.id, _wrap(call.name, self._truncate(handler(**args))))
         except _ArgError as e:
             return err(str(e))
         except duckdb.Error as e:
@@ -371,4 +374,15 @@ class ToolBox:
                                 details={"finding_id": row[0], "title": title, "severity": severity,
                                          "confidence": confidence, "event_ids": list(event_ids),
                                          "mitre": list(mitre), "round": self.round})
-        return f"recorded finding F{row[0]}"
+        msg = f"recorded finding F{row[0]}"
+        try:
+            check = check_finding(self.con, {"title": title, "narrative": narrative, "event_ids": event_ids})
+        except Exception:  # advisory only; the end-of-run verification stays authoritative
+            return msg
+        if check.unsupported:
+            msg += ("\nWARNING: unsupported claims (not found in the cited events): "
+                    + ", ".join(check.unsupported[:10])
+                    + "\nThe verifier will reject this finding unless you fix it: record a corrected finding "
+                      "that cites the events containing these values (add them to event_ids) or rephrase "
+                      "the title/narrative without those tokens.")
+        return msg

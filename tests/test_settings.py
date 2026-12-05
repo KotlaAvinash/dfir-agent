@@ -16,6 +16,14 @@ def test_load_settings_resolves_tool_paths(tmp_path):
     assert s.dissect_plugins_fast == ["evtx", "prefetch"]
 
 
+def test_agent_db_limits_defaults_and_repo_config():
+    from dfir.settings import Settings
+    s = Settings(workers=1, tools={})
+    assert s.agent_db_memory_limit == "4GB" and s.agent_db_threads == 4
+    st = load_settings(Path(__file__).resolve().parents[1] / "config" / "settings.yaml")
+    assert st.agent_db_memory_limit == "4GB" and st.agent_db_threads == 4
+
+
 def test_repo_dissect_plugins_are_real_functions():
     # M2: `amcache` is only a namespace; the config must name real record functions.
     from dissect.target.plugin import find_functions

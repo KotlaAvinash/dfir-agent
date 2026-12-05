@@ -145,7 +145,8 @@ def _limitations(manifest, step_records, lead, rejected, extra) -> list[str]:
         else:
             out.append(f"{len(its)} files of kind {kind} unsupported (see the evidence register)")
     if rejected:
-        out.append(f"{rejected} finding(s) rejected by the deterministic verifier (cited events missing or absent).")
+        out.append(f"{rejected} finding(s) rejected by the deterministic verifier (no or missing cited events, "
+                   "or claims not found in the cited events); see \"Rejected by verifier\".")
     if lead.status != "done":
         out.append(f"Lead agent status: {lead.status}" + (f": {lead.error}" if lead.error else ""))
     out.extend(extra)
@@ -157,14 +158,23 @@ def write_report(case, manifest, step_records, lead, con, extra_limitations: lis
     """Write the report files. With ``activity`` each written file gets its own artifact_written
     event; ``seqs`` (if given) is filled with {written path: activity seq}."""
     findings = _load_findings(con)
-    rejected = con.execute("SELECT count(*) FROM findings WHERE status = 'rejected'").fetchone()[0]
+    rejected_rows = con.execute("SELECT id, title, severity, verify_note FROM findings "
+                                "WHERE status = 'rejected' ORDER BY id").fetchall()
+    rejected = len(rejected_rows)
     detections = con.execute(
         "SELECT rule_name, severity, count(*) AS n FROM detections "
         "GROUP BY rule_id, rule_name, severity ORDER BY n DESC, rule_name LIMIT 20").fetchall()
 
-    md = [f"# DFIR Report — {_line(case.dir.name)}", "", "## Executive summary", "",
-          _quote(lead.final_text) if (lead.final_text or "").strip() else "_No summary was produced by the lead agent._", "",
-          "## Evidence", "", "| ID | File | Kind | SHA-256 | MD5 | Status |", "|---|---|---|---|---|---|"]
+    md = [f"# DFIR Report — {_line(case.dir.name)}", "", "## Executive summary", ""]
+    if findings:
+        md += [f"{len(findings)} verified finding(s):", ""]
+        md += [f"- {_line(f['title'])} (severity: {_line(f['severity'])})" for f in findings]
+    else:
+        md.append("No verified findings.")
+    md += ["", "## Lead agent narrative (unverified)", "",
+           "_Free text written by the lead agent; it is not checked against the evidence._", "",
+           _quote(lead.final_text) if (lead.final_text or "").strip() else "_No summary was produced by the lead agent._", "",
+           "## Evidence", "", "| ID | File | Kind | SHA-256 | MD5 | Status |", "|---|---|---|---|---|---|"]
     for it in manifest.items:
         md.append(f"| {_cell(it.evidence_id)} | {_cell(it.path.name)} | {_cell(it.kind)} | "
                   f"{_cell(it.sha256 or 'pending')} | {_cell(it.md5 or 'pending')} | {_cell(it.status)} |")
@@ -179,6 +189,14 @@ def write_report(case, manifest, step_records, lead, con, extra_limitations: lis
                "| Event ID | ts_utc | Artifact | Message | Raw ref |", "|---|---|---|---|---|"]
         md += [f"| {e['id']} | {_cell(e['ts_utc'])} | {_cell(e['artifact'])} | {_cell(e['message'])} | "
                f"{_cell(e['raw_ref'])} |" for e in f["events"]]
+        md.append("")
+    if rejected_rows:
+        md += ["## Rejected by verifier", "",
+               "_Findings the lead recorded that the deterministic verifier did not accept (not part of "
+               "the verified findings above); listed so nothing is silently dropped._", "",
+               "| ID | Title | Severity | Verifier note |", "|---|---|---|---|"]
+        md += [f"| F{fid} | {_cell(title)} | {_cell(sev)} | {_cell(note)} |"
+               for fid, title, sev, note in rejected_rows]
         md.append("")
     md += ["## Detection summary", ""]
     if detections:

@@ -51,14 +51,12 @@ def test_router_falls_back_on_first_step_error(ypath, altenv):
     assert seen["model"] == "alt-m" and seen["base_url"] == "http://alt" and seen["api_key"] == "k"
 
 
-def test_router_no_fallback_after_bound(ypath, altenv):
+def test_router_midrun_error_propagates_when_no_next_model(ypath):
     a = FakeModel([OK(), ModelError("later")])
-    b = FakeModel([OK()])
-    conv = Router(ypath, factories={"a": lambda c: a, "b": lambda c: b}).for_role("lead").start("s", [])
+    conv = Router(ypath, factories={"a": lambda c: a}).for_role("lead").start("s", [])
     conv.step(user_text="1")
     with pytest.raises(ModelError, match="later"):
         conv.step(user_text="2")
-    assert b.calls == []
 
 
 def test_router_skips_entries_with_missing_env(ypath):
@@ -90,3 +88,32 @@ def test_router_programming_errors_propagate(ypath, altenv):
     r = Router(ypath, factories={"a": lambda c: Buggy(), "b": lambda c: FakeModel([OK()])})
     with pytest.raises(KeyError):
         r.for_role("lead").start("s", []).step(user_text="x")
+
+
+def test_midrun_failure_switches_model_once(ypath, altenv):
+    from dfir.llm.types import ToolCall, ToolResult
+    call_turn = Turn("t", [ToolCall("c1", "sql", {})], "tool_use", {})
+    a = FakeModel([call_turn, ModelError("down")])
+    b = FakeModel([OK(), ModelError("down too")])
+    conv = Router(ypath, factories={"a": lambda c: a, "b": lambda c: b}).for_role("lead").start("s", [])
+    conv.step(user_text="go")
+    t = conv.step(tool_results=[ToolResult("c1", "rows")])
+    assert t.text == "ok" and conv.model_name == "fake"
+    assert b.calls == [{"user_text": None, "tool_results": [ToolResult("c1", "rows")]}]
+    seeded = b.seeded[0]
+    assert [e.user_text for e in seeded] == ["go"] and seeded[0].turn is call_turn
+    notes = conv.drain_notes()
+    assert len(notes) == 1 and "switched" in notes[0] and "thinking" in notes[0]
+    assert conv.drain_notes() == []
+    with pytest.raises(ModelError, match="down too"):  # only one switch per run
+        conv.step(user_text="again")
+
+
+def test_switch_note_same_model_keeps_thinking(ypath, altenv):
+    a = FakeModel([OK(), ModelError("down")])
+    b = FakeModel([OK()])
+    conv = Router(ypath, factories={"a": lambda c: a, "b": lambda c: b}).for_role("lead").start("s", [])
+    conv.step(user_text="1")
+    conv.step(user_text="2")
+    (note,) = conv.drain_notes()
+    assert "preserved" in note and "dropped" not in note

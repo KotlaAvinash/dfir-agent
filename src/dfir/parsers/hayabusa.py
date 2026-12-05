@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import functools
 import json
 import os
 import re
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Iterator
 
 from dfir.activity import declare_file
+from dfir.deps import rules_fingerprint
 from dfir.intake.manifest import EvidenceItem
 from dfir.pathsafe import fs_key
 from dfir.pipeline.base import StepContext, StepOutput, register
@@ -103,14 +105,27 @@ def _any_evtx(root: Path) -> bool:
     return False
 
 
-def _tool_version(exe: Path) -> str:
+@functools.lru_cache(maxsize=16)
+def _probe_version(exe: str, mtime_ns: int) -> str:
     try:
-        p = subprocess.run([str(exe), "help"], capture_output=True, text=True, timeout=30,
-                           stdin=subprocess.DEVNULL, cwd=str(exe.parent))
+        p = subprocess.run([exe, "help"], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL, cwd=str(Path(exe).parent))
         m = _VERSION.search((p.stdout or "") + (p.stderr or ""))
         return m.group(1) if m else "unknown"
     except Exception:
         return "unknown"
+
+
+def _tool_version(exe: Path) -> str:
+    """Hayabusa's version, probed once per (exe path, mtime)."""
+    try:
+        mtime = Path(exe).stat().st_mtime_ns
+    except OSError:
+        mtime = 0
+    return _probe_version(str(exe), mtime)
+
+
+_tool_version.cache_clear = _probe_version.cache_clear  # type: ignore[attr-defined]
 
 
 def _log_tail(log: Path, n: int = 8) -> str:
@@ -151,7 +166,8 @@ class Hayabusa:
         if not exe.is_file():
             return StepOutput("failed", notes=[f"hayabusa executable not found: {exe}"],
                               tool="hayabusa")
-        version = _tool_version(exe)
+        rules_fp = rules_fingerprint(exe.parent / "rules")
+        version = f"{_tool_version(exe)} rules:{rules_fp[:12]}"
 
         work = Path(ctx.work_dir).resolve()
         work.mkdir(parents=True, exist_ok=True)
@@ -223,5 +239,5 @@ class Hayabusa:
                          "attributed to a member of this log source")
         if n == 0:
             notes.append("no detections")
-        return StepOutput(status, rows_file, {"csv": str(out_csv), "log": str(log)}, notes,
+        return StepOutput(status, rows_file, {"csv": str(out_csv), "log": str(log), "rules_fingerprint": rules_fp}, notes,
                           tool="hayabusa", tool_version=version, outputs=written(rows_file, n), **cmd)

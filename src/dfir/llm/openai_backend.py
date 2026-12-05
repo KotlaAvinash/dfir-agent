@@ -5,7 +5,7 @@ import re
 
 import openai
 
-from .types import ModelError, ToolCall, ToolResult, ToolSpec, Turn
+from .types import Exchange, ModelError, ToolCall, ToolResult, ToolSpec, Turn
 
 _STOP = {"tool_calls": "tool_use", "stop": "end", "length": "max_tokens",
          "content_filter": "refusal", "function_call": "tool_use"}
@@ -55,9 +55,44 @@ class OpenAIConversation:
         except openai.OpenAIError as e:
             raise ModelError(f"openai {type(e).__name__}: {e}") from e
 
+    def _unanswered_ids(self) -> list[str]:
+        if self.history and self.history[-1].get("role") == "assistant":
+            return [c["id"] for c in self.history[-1].get("tool_calls") or []]
+        return []
+
+    def seed(self, exchanges: list[Exchange]) -> None:
+        """Rebuild history from neutral exchanges."""
+        native = self._m.tool_mode == "native"
+        for ex in exchanges:
+            self._append_inputs(ex.user_text, ex.tool_results)
+            t = ex.turn
+            if native:
+                asst: dict = {"role": "assistant", "content": t.text}
+                if t.tool_calls:
+                    asst["tool_calls"] = [{"id": c.id, "type": "function", "function": {
+                        "name": c.name, "arguments": json.dumps(c.arguments)}} for c in t.tool_calls]
+                self.history.append(asst)
+            elif t.tool_calls:
+                body = json.dumps({"tool_calls": [{"name": c.name, "arguments": c.arguments}
+                                                  for c in t.tool_calls]})
+                self.history.append({"role": "assistant", "content": "```json\n" + body + "\n```"})
+            else:
+                self.history.append({"role": "assistant", "content": t.text})
+
     def step(self, user_text: str | None = None,
              tool_results: list[ToolResult] | None = None) -> Turn:
         native = self._m.tool_mode == "native"
+        self._append_inputs(user_text, tool_results)
+        return self._complete(native)
+
+    def _append_inputs(self, user_text, tool_results) -> None:
+        native = self._m.tool_mode == "native"
+        if native:
+            answered = {r.call_id for r in tool_results or []}
+            for tid in self._unanswered_ids():  # calls never executed (truncated/refused response)
+                if tid not in answered:
+                    self.history.append({"role": "tool", "tool_call_id": tid,
+                                         "content": "ERROR: tool call not executed"})
         if tool_results:
             if native:
                 for r in tool_results:
@@ -71,6 +106,7 @@ class OpenAIConversation:
         if user_text is not None:
             self.history.append({"role": "user", "content": user_text})
 
+    def _complete(self, native: bool) -> Turn:
         resp = self._create()
         choice = resp.choices[0]
         msg = choice.message
@@ -93,6 +129,8 @@ class OpenAIConversation:
                 if stop == "end":
                     stop = "tool_use"
             self.history.append(asst)
+            if stop != "tool_use":
+                calls = []  # truncated/refused: never surface calls to execute
             return Turn(content, calls, stop, u)
 
         self.history.append({"role": "assistant", "content": content})
@@ -126,18 +164,19 @@ class OpenAIConversation:
 
 class OpenAICompatModel:
     def __init__(self, model: str, base_url: str, api_key: str, tool_mode: str = "native",
-                 max_tokens: int = 16000, client=None):
+                 max_tokens: int = 16000, client=None,
+                 max_retries: int = 5):
         if tool_mode not in ("native", "json"):
             raise ValueError(f"tool_mode must be native|json, got {tool_mode!r}")
         self.model, self.base_url, self.tool_mode, self.max_tokens = model, base_url, tool_mode, max_tokens
-        self.api_key = api_key
+        self.api_key, self.max_retries = api_key, max_retries
         self.name = f"openai_compat:{model}"
         self._client = client
 
     @property
     def client(self):
         if self._client is None:
-            self._client = openai.OpenAI(base_url=self.base_url, api_key=self.api_key, max_retries=3)
+            self._client = openai.OpenAI(base_url=self.base_url, api_key=self.api_key, max_retries=self.max_retries)
         return self._client
 
     def start(self, system: str, tools: list[ToolSpec]) -> OpenAIConversation:

@@ -55,7 +55,9 @@ app = typer.Typer(add_completion=False, no_args_is_help=True,
 
 def make_router(config_dir: Path) -> Router:
     """Model router for the run (tests monkeypatch this to inject fake models)."""
-    return Router(Path(config_dir) / "models.yaml")
+    st = load_settings(Path(config_dir) / "settings.yaml")
+    return Router(Path(config_dir) / "models.yaml", max_retries=st.llm_max_retries,
+                  model_defaults=st.llm_model_defaults())
 
 
 def _say(msg: str) -> None:
@@ -770,7 +772,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
 
     try:  # make sure the schema exists even if the pipeline stage failed early
         open_store(the_case.db_path).close()
-        con = open_agent_store(the_case.db_path)
+        con = open_agent_store(the_case.db_path, settings.agent_db_memory_limit,
+                               settings.agent_db_threads)
     except Exception as e:  # noqa: BLE001
         _say(f"error: cannot open case store: {type(e).__name__}: {e}")
         _log_db(the_case, activity, phases)

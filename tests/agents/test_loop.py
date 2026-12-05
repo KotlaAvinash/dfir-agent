@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from dfir.agents.loop import AgentResult, run_agent
+from dfir.agents.loop import CONTINUE_TEXT, AgentResult, run_agent
 from dfir.agents.tools import ToolBox
 from dfir.llm.fake import FakeModel
 from dfir.llm.types import ModelError, ToolCall, Turn
@@ -92,14 +92,14 @@ def test_max_steps_bounded_extra_steps(tb, tmp_path):
 
 def test_refusal(tb, tmp_path):
     r = run_agent(FakeModel([Turn("no", stop="refusal")]), "s", "t", tb, 5, tmp_path / "t.jsonl")
-    assert r.status == "refusal" and r.steps == 1 and r.final_text == "no"
+    assert r.status == "refused" and r.steps == 1 and r.final_text == "no" and "refus" in r.error
 
 
 def test_max_tokens_continue_once(tb, tmp_path):
     fake = FakeModel([Turn("part1", stop="max_tokens"), Turn("part2")])
     r = run_agent(fake, "s", "t", tb, 5, tmp_path / "t.jsonl")
     assert r.status == "done" and r.final_text == "part2" and r.steps == 2
-    assert fake.calls[1]["user_text"] == "Continue."
+    assert fake.calls[1]["user_text"] == CONTINUE_TEXT
 
 
 def test_max_tokens_twice_returns_partial(tb, tmp_path):
@@ -138,14 +138,45 @@ def test_tool_exception_becomes_error_result(tb, tmp_path):
     assert r.status == "done"
     res = fake.calls[1]["tool_results"][0]
     assert res.is_error and "kaput" in res.content
+    assert res.content.startswith('<evidence_data untrusted="true"')
 
 
-def test_max_tokens_with_tool_calls_answers_them(tb, tmp_path):
-    fake = FakeModel([Turn("cut", [sql("x")], stop="max_tokens"), Turn("done")])
+
+def test_max_tokens_tool_calls_not_executed(tb, con, tmp_path):
+    fake = FakeModel([Turn("cut", [finding("x")], stop="max_tokens"), Turn("done")])
     r = run_agent(fake, "s", "t", tb, 5, tmp_path / "t.jsonl")
     assert r.status == "done" and r.steps == 2
     c = fake.calls[1]
-    assert c["user_text"] == "Continue." and [x.call_id for x in c["tool_results"]] == ["x"]
+    assert c["user_text"] == CONTINUE_TEXT and not c["tool_results"]
+    assert "briefly" in CONTINUE_TEXT
+    assert con.execute("select count(*) from findings").fetchone()[0] == 0
+
+
+def test_refusal_ends_run(tb, con, tmp_path):
+    fake = FakeModel([Turn("no", [finding("x")], stop="refusal"), Turn("never")])
+    r = run_agent(fake, "s", "t", tb, 5, tmp_path / "t.jsonl")
+    assert r.status == "refused" and len(fake.calls) == 1
+    assert con.execute("select count(*) from findings").fetchone()[0] == 0
+
+
+def test_cache_usage_in_transcript_and_agent_log(tb, tmp_path):
+    u = {"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 4}
+    p = tmp_path / "t.jsonl"
+    run_agent(FakeModel([Turn("x", usage=u)]), "s", "t", tb, 5, p)
+    rec = json.loads(p.read_text(encoding="utf-8").splitlines()[1])
+    assert rec["usage"]["cache_read_input_tokens"] == 30
+
+
+def test_model_switch_noted_in_transcript(tb, tmp_path):
+    class Sw(FakeModel):
+        def start(self, system, tools):
+            conv = super().start(system, tools)
+            conv.drain_notes = lambda: ["switched to other"] if self.calls else []
+            return conv
+    p = tmp_path / "t.jsonl"
+    run_agent(Sw([Turn("x")]), "s", "t", tb, 5, p)
+    recs = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()]
+    assert any(r["direction"] == "note" and "switched" in r["text"] for r in recs)
 
 
 def test_continue_allowance_resets(tb, tmp_path):
@@ -153,7 +184,7 @@ def test_continue_allowance_resets(tb, tmp_path):
                       Turn("c")])
     r = run_agent(fake, "s", "t", tb, 10, tmp_path / "t.jsonl")
     assert r.status == "done" and r.final_text == "c" and r.steps == 4
-    assert fake.calls[3]["user_text"] == "Continue."
+    assert fake.calls[3]["user_text"] == CONTINUE_TEXT
 
 
 def test_run_start_record(tb, tmp_path):

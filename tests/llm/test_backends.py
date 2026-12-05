@@ -51,7 +51,9 @@ def test_anthropic_request_shape():
     for banned in ("temperature", "top_p", "top_k", "tool_choice"):
         assert banned not in req
     assert t.stop == "tool_use" and t.tool_calls[0].arguments == {"query": "select 1"}
-    assert t.tool_calls[0].id == "tu_1" and t.usage == {"input_tokens": 5, "output_tokens": 7}
+    assert t.tool_calls[0].id == "tu_1"
+    assert t.usage == {"input_tokens": 5, "output_tokens": 7,
+                       "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
 
 
 def test_anthropic_history_keeps_assistant_content_verbatim():
@@ -99,7 +101,7 @@ def test_anthropic_pause_turn_auto_resends():
     assert len(stub.requests) == 2
     assert stub.requests[1]["messages"][-1] == {"role": "assistant", "content": p.content}
     assert t.stop == "end" and t.text == "part1 part2"
-    assert t.usage == {"input_tokens": 4, "output_tokens": 6}
+    assert t.usage["input_tokens"] == 4 and t.usage["output_tokens"] == 6
 
 
 def test_anthropic_string_input_is_parsed():
@@ -220,3 +222,200 @@ def test_anthropic_context_window_exceeded_maps_to_max_tokens():
     stub = StubAnthropic([canned("model_context_window_exceeded", text="partial")])
     t = AnthropicModel("m", client=stub).start("s", []).step(user_text="1")
     assert t.stop == "max_tokens" and t.text == "partial"
+
+
+# ---------------- H1 task 2: caching, context editing, truncation ----------------
+
+def test_request_has_cache_control_and_context_editing_and_betas():
+    stub = StubAnthropic([canned(text="x")])
+    AnthropicModel("m", client=stub).start("s", [SQL_SPEC]).step(user_text="go")
+    req = stub.requests[0]
+    assert req["cache_control"] == {"type": "ephemeral"}
+    assert req["context_management"] == {"edits": [{
+        "type": "clear_tool_uses_20250919",
+        "trigger": {"type": "input_tokens", "value": 600000},
+        "keep": {"type": "tool_uses", "value": 10},
+        "clear_at_least": {"type": "input_tokens", "value": 100000}}]}
+    assert req["betas"] == ["server-side-fallback-2026-07-01", "context-management-2025-06-27"]
+    assert req["fallbacks"] == "default"
+
+
+def test_requests_prefix_stable_across_turns():
+    r1 = canned(stop_reason="tool_use", text="a", tool=("sql", {"query": "q"}))
+    stub = StubAnthropic([r1, canned(text="b")])
+    spec = ToolSpec("sql", "d", {"type": "object", "properties": {"z": {}, "a": {}}})
+    conv = AnthropicModel("m", client=stub).start("sys", [spec])
+    conv.step(user_text="go")
+    conv.step(tool_results=[ToolResult("tu_1", "ok")])
+    a, b = stub.requests
+    for k in a:
+        if k != "messages":
+            assert json.dumps(a[k], sort_keys=False, default=str) == json.dumps(b[k], sort_keys=False, default=str), k
+    assert b["messages"][:len(a["messages"])] == a["messages"]
+    assert len(b["messages"]) == len(a["messages"]) + 2
+    # tool schema serialised with sorted keys
+    assert list(a["tools"][0]["input_schema"]["properties"]) == ["a", "z"]
+
+
+def test_usage_cache_tokens_logged():
+    resp = canned(text="x")
+    resp.usage.cache_read_input_tokens = 40
+    resp.usage.cache_creation_input_tokens = 9
+    t = AnthropicModel("m", client=StubAnthropic([resp])).start("s", []).step(user_text="go")
+    assert t.usage["cache_read_input_tokens"] == 40 and t.usage["cache_creation_input_tokens"] == 9
+
+
+def test_max_tokens_tool_use_gets_not_executed_results_then_note():
+    r1 = canned("max_tokens", text="cut", tool=("sql", {"query": "q"}))
+    stub = StubAnthropic([r1, canned(text="ok")])
+    conv = AnthropicModel("m", client=stub).start("s", [SQL_SPEC])
+    t = conv.step(user_text="go")
+    assert t.stop == "max_tokens" and t.tool_calls == []
+    conv.step(user_text="shorter")
+    last = stub.requests[1]["messages"][-1]
+    assert last["role"] == "user"
+    assert last["content"][0]["type"] == "tool_result" and last["content"][0]["tool_use_id"] == "tu_1"
+    assert last["content"][0]["is_error"] is True
+    assert last["content"][-1] == {"type": "text", "text": "shorter"}
+
+
+def test_client_max_retries_from_constructor(monkeypatch):
+    seen = {}
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: seen.update(kw) or object())
+    AnthropicModel("m", max_retries=5).client
+    assert seen["max_retries"] == 5
+
+
+def test_seed_rebuilds_history_without_thinking():
+    from dfir.llm.types import Exchange, ToolCall
+    stub = StubAnthropic([canned(text="ok")])
+    conv = AnthropicModel("m", client=stub).start("s", [SQL_SPEC])
+    conv.seed([Exchange("go", None, Turn("hi", [ToolCall("tu_1", "sql", {"query": "q"})], "tool_use", {})),
+               Exchange(None, [ToolResult("tu_1", "rows")], Turn("done", [], "end", {}))])
+    conv.step(user_text="more")
+    msgs = stub.requests[0]["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant", "user"]
+    assert msgs[1]["content"] == [{"type": "text", "text": "hi"},
+                                  {"type": "tool_use", "id": "tu_1", "name": "sql", "input": {"query": "q"}}]
+    assert msgs[2]["content"][0]["type"] == "tool_result"
+
+
+def test_openai_seed_and_max_tokens_orphans():
+    from dfir.llm.types import Exchange, ToolCall
+    stub = StubOpenAI([oai_resp("ok")])
+    conv = OpenAICompatModel("m", "u", "k", client=stub).start("s", [SQL_SPEC])
+    conv.seed([Exchange("go", None, Turn("hi", [ToolCall("c1", "sql", {"query": "q"})], "tool_use", {}))])
+    conv.step(user_text="next")
+    msgs = stub.requests[0]["messages"]
+    assert msgs[2]["tool_calls"][0]["id"] == "c1"
+    assert msgs[3]["role"] == "tool" and msgs[3]["tool_call_id"] == "c1"
+    assert msgs[4] == {"role": "user", "content": "next"}
+
+
+def test_seed_never_emits_empty_text_block():
+    from dfir.llm.types import Exchange
+    stub = StubAnthropic([canned(text="ok")])
+    conv = AnthropicModel("m", client=stub).start("s", [])
+    conv.seed([Exchange("go", None, Turn("", [], "end", {}))])
+    conv.step(user_text="more")
+    for m in stub.requests[0]["messages"]:
+        for b in m["content"]:
+            assert not (b["type"] == "text" and not b["text"])
+
+
+def test_seed_keeps_thinking_for_same_model_only():
+    r1 = canned(stop_reason="tool_use", text="a", tool=("sql", {"query": "q"}))
+    src = AnthropicModel("m1", client=StubAnthropic([r1])).start("s", [SQL_SPEC])
+    turn = src.step(user_text="go")
+    from dfir.llm.types import Exchange
+    ex = [Exchange("go", None, turn)]
+    same = StubAnthropic([canned(text="x")])
+    c = AnthropicModel("m1", client=same).start("s", [SQL_SPEC])
+    c.seed(ex)
+    c.step(tool_results=[ToolResult("tu_1", "r")])
+    assert same.requests[0]["messages"][1]["content"] is r1.content
+    other = StubAnthropic([canned(text="x")])
+    c2 = AnthropicModel("m2", client=other).start("s", [SQL_SPEC])
+    c2.seed(ex)
+    c2.step(tool_results=[ToolResult("tu_1", "r")])
+    assert all(b["type"] != "thinking" for b in other.requests[0]["messages"][1]["content"])
+
+
+def test_context_editing_values_are_configurable():
+    stub = StubAnthropic([canned(text="x")])
+    AnthropicModel("m", client=stub, context_trigger_tokens=300000, context_keep_tool_uses=4,
+                   context_clear_at_least_tokens=50000).start("s", []).step(user_text="go")
+    edit = stub.requests[0]["context_management"]["edits"][0]
+    assert edit["trigger"]["value"] == 300000 and edit["keep"]["value"] == 4
+    assert edit["clear_at_least"]["value"] == 50000
+
+
+def test_settings_reach_anthropic_model_through_router(tmp_path):
+    from dfir.llm.router import DEFAULT_FACTORIES, Router
+    from dfir.settings import Settings
+    y = tmp_path / "models.yaml"
+    y.write_text("roles: {lead: [{provider: anthropic, model: m}]}", encoding="utf-8")
+    st = Settings(workers=1, tools={}, llm_context_trigger_tokens=111000, llm_context_keep_tool_uses=3,
+                  llm_context_clear_at_least_tokens=22000)
+    stub = StubAnthropic([canned(text="x")])
+    real = DEFAULT_FACTORIES["anthropic"]
+    facts = {"anthropic": lambda cfg: _with_client(real(cfg), stub)}
+    r = Router(y, factories=facts, max_retries=st.llm_max_retries, model_defaults=st.llm_model_defaults())
+    r.for_role("lead").start("s", []).step(user_text="go")
+    edit = stub.requests[0]["context_management"]["edits"][0]
+    assert (edit["trigger"]["value"], edit["keep"]["value"], edit["clear_at_least"]["value"]) == (111000, 3, 22000)
+
+
+def _with_client(model, client):
+    model._client = client
+    return model
+
+
+def _fallback_run(second_model_id):
+    """Primary anthropic model m1 fails on turn 3; fallback anthropic model takes over via seed()."""
+    from dfir.llm.router import Router
+    import tempfile, pathlib
+    req = httpx.Request("POST", "http://x")
+    r1 = canned(stop_reason="tool_use", text="a", tool=("sql", {"query": "q"}))
+    r2 = canned(text=None)  # thinking only: neutral turn text is empty
+    primary = StubAnthropic([r1, r2, anthropic.APIConnectionError(request=req)])
+    second = StubAnthropic([canned(text="recovered")])
+    y = pathlib.Path(tempfile.mkdtemp()) / "models.yaml"
+    y.write_text("roles: {lead: [{provider: p, model: m1}, {provider: s, model: %s}]}" % second_model_id,
+                 encoding="utf-8")
+    facts = {"p": lambda cfg: AnthropicModel(cfg["model"], client=primary),
+             "s": lambda cfg: AnthropicModel(cfg["model"], client=second)}
+    conv = Router(y, factories=facts).for_role("lead").start("s", [SQL_SPEC])
+    conv.step(user_text="go")
+    conv.step(tool_results=[ToolResult("tu_1", "rows")])
+    t = conv.step(user_text="again")
+    assert t.text == "recovered"
+    return conv, second.requests[0]["messages"], r1, r2
+
+
+def _assert_no_empty_text(msgs):
+    for m in msgs:
+        if isinstance(m["content"], list):
+            for b in m["content"]:
+                d = b if isinstance(b, dict) else vars(b)
+                assert not (d["type"] == "text" and not d["text"])
+
+
+def test_fallback_to_different_model_replays_neutral_without_thinking():
+    conv, msgs, _, _ = _fallback_run("m2")
+    _assert_no_empty_text(msgs)
+    assistants = [m for m in msgs if m["role"] == "assistant"]
+    assert len(assistants) == 2
+    assert all(b["type"] != "thinking" for m in assistants for b in m["content"])
+    assert assistants[1]["content"] == [{"type": "text", "text": "(no output)"}]
+    assert msgs[-1]["role"] == "user" and msgs[-1]["content"][0]["text"] == "again"
+    assert "thinking blocks dropped" in " ".join(conv.drain_notes())
+
+
+def test_fallback_to_same_model_id_keeps_thinking_blocks():
+    conv, msgs, r1, r2 = _fallback_run("m1")
+    _assert_no_empty_text(msgs)
+    assistants = [m for m in msgs if m["role"] == "assistant"]
+    assert assistants[0]["content"] is r1.content and assistants[1]["content"] is r2.content
+    assert "thinking blocks preserved" in " ".join(conv.drain_notes())

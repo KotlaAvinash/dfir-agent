@@ -54,6 +54,13 @@ class Settings:
     tool_output_chars: int = 20000
     agent_max_steps: int = 60
     step_timeout_s: int = 7200
+    llm_max_retries: int = 5
+    # context editing (clear_tool_uses): clear rarely and in bulk so the prompt cache survives
+    llm_context_trigger_tokens: int = 600000
+    llm_context_keep_tool_uses: int = 10
+    llm_context_clear_at_least_tokens: int = 100000
+    agent_db_memory_limit: str = "4GB"
+    agent_db_threads: int = 4
     cases_root: Path | None = None
     probe_timeout_s: int = 120
     triage_targets: list[str] = field(default_factory=lambda: list(DEFAULT_TRIAGE_TARGETS))
@@ -70,6 +77,12 @@ class Settings:
     max_open_questions: int = 10  # open analyst questions shown in full; the rest are rolled up
     log_profiles_dir: Path | None = None  # user log profiles (config/log_profiles); None = built-ins only
     media_hash: str = "auto"  # auto: hash the image content when an acquisition log is attached; off: skip
+
+    def llm_model_defaults(self) -> dict:
+        """Per-model config defaults handed to the model factories (entries in models.yaml win)."""
+        return {"context_trigger_tokens": self.llm_context_trigger_tokens,
+                "context_keep_tool_uses": self.llm_context_keep_tool_uses,
+                "context_clear_at_least_tokens": self.llm_context_clear_at_least_tokens}
 
 
 def load_settings(path: Path) -> Settings:

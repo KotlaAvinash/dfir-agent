@@ -65,7 +65,7 @@ def test_verifier_rejects_missing_ids(con):
     notes = dict(con.execute("SELECT title, verify_note FROM findings").fetchall())
     assert notes["bad"] == "rejected: missing event ids [999999]"
     assert notes["empty"] == "rejected: no event ids"
-    assert notes["good"] == "ok: 2 events"
+    assert notes["good"] == "no checkable claims"  # narrative "n" names nothing checkable
 
 
 def test_verifier_idempotent(con):
@@ -87,7 +87,9 @@ def test_report_excludes_rejected_and_lists_limitations(case, con):
     md = (case.report_dir / "report.md").read_text(encoding="utf-8")
     assert md.startswith("# DFIR Report")
     assert "no EVTX to scan" in md and "model_error: 429" in md
-    assert "Rejected finding title" not in md
+    findings_sec = md.split("## Findings")[1].split("\n## ")[0]
+    assert "Rejected finding title" not in findings_sec
+    assert "Rejected finding title" not in md.split("## Executive summary")[1].split("\n## ")[0]
     assert "missing dep X" in md and "no parser" in md and "bitlocker" in md
     assert "a.evtx" in md and "secret" not in md
     assert "pending" in md  # md5 None
@@ -216,14 +218,14 @@ def test_report_survives_verified_finding_without_events(case, con):
 def test_markdown_links_and_images_neutralised(case, con):
     # M5: LLM-derived text must not embed remote images (beacons) or live links.
     _finding(con, "See ![x](http://evil/t.png)", [1],
-             narrative="Look ![beacon](https://evil.example/p.gif) and [click](http://evil/) [r]: http://e")
+             narrative="Look ![beacon](https://evil/p.gif) and [click](http://evil/) [r]: http://e")
     verify_findings(con)
     write_report(case, MANIFEST, [], AgentResult("done", "![b](http://evil/s.png)", 1), con)
     md = (case.report_dir / "report.md").read_text(encoding="utf-8")
     import re
     assert not re.search(r"(?<!\\)\[[^\]]*(?<!\\)\]\(", md)  # no unescaped [text](url)
     assert "![" not in md and "](http" not in md.replace("\\](http", "")
-    assert "beacon" in md and "evil.example" in md  # content kept, only neutralised
+    assert "beacon" in md and "evil/p.gif" in md  # content kept, only neutralised
 
 
 # --- Task 4: reporting activity logging ---------------------------------------------------
@@ -297,3 +299,49 @@ def test_no_activity_report_unchanged(case, con):
     assert verify_findings(con).verified == 1
     assert len(write_report(case, MANIFEST, [], DONE, con)) == 3
     assert not (case.dir / "logs" / "activity.jsonl").exists()
+
+
+# --- Task 1 (H1): honest executive summary -------------------------------------------------
+
+def test_summary_lists_only_verified_findings_and_narrative_is_unverified(case, con):
+    _finding(con, "Verified one", [1], severity="critical")
+    _finding(con, "Rejected one", [999999], severity="high")
+    verify_findings(con)
+    write_report(case, MANIFEST, [], AgentResult("done", "Lead says the attacker used 198.51.100.9", 1), con)
+    md = (case.report_dir / "report.md").read_text(encoding="utf-8")
+    summary = md.split("## Executive summary")[1].split("\n## ")[0]
+    assert "Verified one" in summary and "critical" in summary
+    assert "Rejected one" not in summary and "198.51.100.9" not in summary
+    assert "## Lead agent narrative (unverified)" in md
+    narrative = md.split("## Lead agent narrative (unverified)")[1].split("\n## ")[0]
+    assert "198.51.100.9" in narrative
+
+
+def test_summary_without_verified_findings(case, con):
+    write_report(case, MANIFEST, [], DONE, con)
+    md = (case.report_dir / "report.md").read_text(encoding="utf-8")
+    summary = md.split("## Executive summary")[1].split("\n## ")[0]
+    assert "No verified findings" in summary and "All good" not in summary
+
+
+def test_rejected_findings_appendix_and_limitation_text(case, con):
+    _finding(con, "Verified one", [1])
+    _finding(con, "Bogus <b>claim</b>", [1], severity="critical", narrative="to 198.51.100.9")
+    _finding(con, "Ghost", [999999], severity="low")
+    verify_findings(con)
+    write_report(case, MANIFEST, [], AgentResult("done", "x", 1), con)
+    md = (case.report_dir / "report.md").read_text(encoding="utf-8")
+    app = md.split("## Rejected by verifier")[1].split("\n## ")[0]
+    assert "Bogus" in app and "critical" in app and "198.51.100.9" in app  # verify_note names the claim
+    assert "Ghost" in app and "missing event ids" in app
+    assert "<b>" not in app  # escaped
+    assert "Verified one" not in app
+    lim = md.split("## Limitations")[1]
+    assert "2 finding(s) rejected" in lim and "claims not found" in lim
+
+
+def test_no_rejected_appendix_when_none_rejected(case, con):
+    _finding(con, "Verified one", [1])
+    verify_findings(con)
+    write_report(case, MANIFEST, [], AgentResult("done", "x", 1), con)
+    assert "Rejected by verifier" not in (case.report_dir / "report.md").read_text(encoding="utf-8")

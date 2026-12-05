@@ -48,7 +48,7 @@ def run_doctor(config_dir: Path | None = None, fix: bool = False) -> int:
         print(f"error: cannot load {settings_path}: {e}", file=sys.stderr)
         return 1
 
-    checks = fix_missing(settings) if fix else check_tools(settings)
+    checks = fix_missing(settings, allow_install=True) if fix else check_tools(settings)
     required = {d.name: d.required for d in deps.REGISTRY}
     failed_required = False
     for c in checks:

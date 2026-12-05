@@ -58,8 +58,17 @@ def test_argv_flags(tmp_path):
     assert "update-rules" not in a
 
 
+def _dummy_exe(tmp_path):
+    """A stand-in hayabusa.exe (subprocess is faked), so tests need no tools/ folder."""
+    exe = tmp_path / "hbtool" / "hayabusa.exe"
+    exe.parent.mkdir(exist_ok=True)
+    if not exe.exists():
+        exe.write_bytes(b"MZ")
+    return exe
+
+
 def _ctx(tmp_path, evtx_dir, timeout=7200, exe=None):
-    st = Settings(workers=1, tools={"hayabusa": exe or REAL_EXE}, step_timeout_s=timeout)
+    st = Settings(workers=1, tools={"hayabusa": exe or _dummy_exe(tmp_path)}, step_timeout_s=timeout)
     deps = {} if evtx_dir is None else {"dissect_evtx_extract": {"evtx_dir": str(evtx_dir), "host": "H"}}
     ctx = StepContext(case_dir=tmp_path, work_dir=tmp_path / "work", settings=st, dep_artifacts=deps)
     return EvidenceItem(evidence_id="E001", path=tmp_path / "x.E01"), ctx
@@ -113,7 +122,7 @@ def _run(tmp_path, evtx, monkeypatch, fake, timeout=7200):
 def test_exit_zero_with_csv_is_done(tmp_path, evtx, monkeypatch):
     fake = _Fake(0, FIXTURE.read_text(encoding="utf-8"))
     out, ctx = _run(tmp_path, evtx, monkeypatch, fake)
-    assert out.status == "done" and out.tool == "hayabusa" and out.tool_version == "9.9.9"
+    assert out.status == "done" and out.tool == "hayabusa" and out.tool_version.startswith("9.9.9 rules:")
     rows = [json.loads(x) for x in out.rows_file.read_text(encoding="utf-8").splitlines()]
     assert len(rows) == 5 and rows[0]["kind"] == "detection"
     assert out.artifacts["csv"] == str(ctx.work_dir / "hayabusa.csv")
@@ -121,7 +130,7 @@ def test_exit_zero_with_csv_is_done(tmp_path, evtx, monkeypatch):
     kw = run_call[1]
     assert isinstance(run_call[0], list) and not kw.get("shell")
     assert kw["timeout"] == 7140 and kw["stdin"] == subprocess.DEVNULL
-    assert Path(kw["cwd"]) == REAL_EXE.parent
+    assert Path(kw["cwd"]) == _dummy_exe(tmp_path).resolve().parent
     assert (ctx.work_dir / "hayabusa.log").exists()
     assert out.command == run_call[0]  # I4: the real argv goes to custody
 
@@ -173,7 +182,7 @@ def test_real_hayabusa_on_exported_evtx(tmp_path):
         r = subprocess.run(["wevtutil", "epl", "Setup", str(dest)], capture_output=True)
         if r.returncode != 0:
             pytest.skip("cannot obtain a sample EVTX")
-    item, ctx = _ctx(tmp_path, d)
+    item, ctx = _ctx(tmp_path, d, exe=REAL_EXE)
     out = Hayabusa().run(item, ctx)
     assert out.status in ("done", "partial"), out.notes
     assert out.tool_version not in ("", "unknown")
@@ -194,7 +203,7 @@ def test_relative_paths_become_absolute_in_argv(tmp_path, monkeypatch):
     (rel_evtx / "Security.evtx").write_bytes(b"x")
     fake = _Fake(0, FIXTURE.read_text(encoding="utf-8"))
     monkeypatch.setattr(hb.subprocess, "run", fake)
-    st = Settings(workers=1, tools={"hayabusa": REAL_EXE}, step_timeout_s=7200)
+    st = Settings(workers=1, tools={"hayabusa": _dummy_exe(tmp_path)}, step_timeout_s=7200)
     ctx = StepContext(case_dir=Path("cases") / "c", work_dir=Path("cases") / "c" / "work" / "E001" / "hb",
                       settings=st, dep_artifacts={"dissect_windows": {"evtx_dir": str(rel_evtx)}})
     out = Hayabusa().run(EvidenceItem(evidence_id="E001", path=Path("x.E01")), ctx)
@@ -266,3 +275,34 @@ def test_csv_read_failure_declares_log_csv_and_partial_rows(tmp_path, evtx, monk
     out, _ = _run(tmp_path, evtx, monkeypatch, _Fake(0, FIXTURE.read_text(encoding="utf-8")))
     assert out.status == "failed" and "broken csv" in out.notes[0]
     assert _files(out) == {"hayabusa.log": "text", "hayabusa.csv": "csv", "rows.jsonl": "jsonl"}
+
+
+# ---- Task 4: reproducible detections
+
+def _rules(tmp_path):
+    r = tmp_path / "hbtool" / "rules"
+    r.mkdir(parents=True, exist_ok=True)
+    (r / "a.yml").write_text("title: a", encoding="utf-8")
+    return r
+
+
+def test_hayabusa_tool_version_includes_rules(tmp_path, evtx, monkeypatch):
+    from dfir.deps import rules_fingerprint
+    _dummy_exe(tmp_path)
+    full = rules_fingerprint(_rules(tmp_path))
+    out, _ = _run(tmp_path, evtx, monkeypatch, _Fake(0, FIXTURE.read_text(encoding="utf-8")))
+    assert out.tool_version == f"9.9.9 rules:{full[:12]}"
+    assert out.artifacts["rules_fingerprint"] == full
+
+
+def test_version_cached(tmp_path, monkeypatch):
+    exe = _dummy_exe(tmp_path)
+    hb._tool_version.cache_clear()
+    fake = _Fake(0)
+    monkeypatch.setattr(hb.subprocess, "run", fake)
+    assert hb._tool_version(exe) == "9.9.9" and hb._tool_version(exe) == "9.9.9"
+    assert len(fake.calls) == 1
+    import os
+    st = exe.stat()
+    os.utime(exe, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))  # exe replaced -> re-probe
+    assert hb._tool_version(exe) == "9.9.9" and len(fake.calls) == 2

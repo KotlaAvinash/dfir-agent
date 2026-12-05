@@ -61,7 +61,8 @@ def open_store(path: Path) -> duckdb.DuckDBPyConnection:
     return con
 
 
-def open_agent_store(path: Path) -> duckdb.DuckDBPyConnection:
+def open_agent_store(path: Path, memory_limit: str = "4GB",
+                     threads: int = 4) -> duckdb.DuckDBPyConnection:
     """Open an existing case DB for the LLM agents with engine-level lockdown.
 
     ``enable_external_access = false`` makes DuckDB itself refuse every
@@ -74,6 +75,10 @@ def open_agent_store(path: Path) -> duckdb.DuckDBPyConnection:
     extension can no longer be autoloaded, and a locked config rejects SET.
     (Passing TimeZone via ``config=`` fails for the same autoload reason, so the
     lock is applied with SET statements after the TimeZone is initialised.)
+
+    ``memory_limit`` and ``threads`` bound what an agent query can consume; they
+    are set after external access is disabled and before the lock, so the agent
+    cannot raise them.
 
     The pipeline/loader connection must be closed first.  The settings are
     applied with SET, so they are database-instance-wide (verified on DuckDB
@@ -89,5 +94,7 @@ def open_agent_store(path: Path) -> duckdb.DuckDBPyConnection:
     con.execute("SET TimeZone = 'UTC'")
     con.execute("SELECT now()::VARCHAR")  # force ICU to load before external access is disabled
     con.execute("SET enable_external_access = false")
+    con.execute("SET memory_limit = ?", [str(memory_limit)])
+    con.execute("SET threads = ?", [int(threads)])
     con.execute("SET lock_configuration = true")
     return con

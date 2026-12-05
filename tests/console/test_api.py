@@ -160,6 +160,11 @@ def test_activity_paging_contract(api, case_root):
     assert page["total"] == total and len(page["records"]) == min(total, 200)
     assert get(api, "/api/cases/case-a/activity", limit="abc").body == page
     assert get(api, "/api/cases/case-a/activity", limit="5000").body["total"] == total
+    huge = "9" * 5000
+    assert get(api, "/api/cases/case-a/activity", limit=huge).status == 200
+    assert get(api, "/api/cases/case-a/activity", after_seq=huge).body["records"] == []
+    assert get(api, "/api/cases/case-a/activity", after_seq="-" + huge).status == 200
+    assert get(api, "/api/cases/case-a/agents/lead/trail", after=huge).status == 200
     assert len(get(api, "/api/cases/case-a/activity", limit="0").body["records"]) == 1
     small = get(api, "/api/cases/case-a/activity", limit="5").body
     assert len(small["records"]) == 5 and small["next_after_seq"] == small["records"][-1]["seq"]
@@ -172,6 +177,37 @@ def test_activity_paging_contract(api, case_root):
     assert failed["total"] >= 2 and all(r["status"] == "failed" for r in failed["records"])
     assert get(api, "/api/cases/case-a/activity", run_id="nope").body["total"] == 0
     assert get(api, "/api/cases/case-a/activity", run_id=RUN_ID).body["total"] == total
+
+
+def test_limit_clamp_reaches_index(api, case_root, monkeypatch):
+    from dfir.console.index import ActivityIndex
+    make_case(case_root)
+    seen = []
+    orig = ActivityIndex.page
+
+    def spy(self, **kw):
+        seen.append(kw["limit"])
+        return orig(self, **kw)
+
+    monkeypatch.setattr(ActivityIndex, "page", spy)
+    get(api, "/api/cases/case-a/activity", limit="5000")
+    get(api, "/api/cases/case-a/activity", limit="9" * 5000)
+    get(api, "/api/cases/case-a/activity", limit="abc")
+    get(api, "/api/cases/case-a/activity", limit="-3")
+    assert seen == [1000, 1000, 200, 1]
+    get(api, "/api/cases/case-a/timeline", page_size="9" * 5000)
+
+
+def test_broken_db_does_not_break_list(api, case_root):
+    import duckdb
+    make_case(case_root, "good")
+    bad = make_case(case_root, "bad", with_db=False)
+    con = duckdb.connect(str(bad / "_system" / "case.duckdb"))
+    con.close()  # a valid database with no tables
+    listing = get(api, "/api/cases").body
+    assert {c["id"] for c in listing} == {"good", "bad"}
+    d = get(api, "/api/cases/bad").body
+    assert d["finding_count"] == 2 and d["event_count"] == 3
 
 
 def test_findings_ids(api, case_root):
@@ -214,7 +250,7 @@ def test_timeline_contract(api, case_root):
 
 def test_timeline_page_out_of_range_is_not_500(api, case_root):
     make_case(case_root)
-    for page in ("9" * 30, str(2**62), str(10**12)):
+    for page in ("9" * 30, str(2**62), str(10**12), "9" * 5000):
         r = get(api, "/api/cases/case-a/timeline", page=page, page_size="500")
         assert r.status == 200 and r.body["rows"] == [], page
         assert r.body["page"] < 2**62
@@ -301,7 +337,7 @@ def test_create_case(case_root, tmp_path):
     missing = str(tmp_path / "missing.E01")
     r = post({**ok, "evidence_paths": [missing]})
     assert r.status == 400 and r.body == {"detail": f"evidence path not found: {missing}"}
-    assert call(api, "POST", "/api/cases", body=b" " * 1_000_001).status in (400, 413)
+    assert call(api, "POST", "/api/cases", body=b" " * 1_000_001).status == 413
     assert not runs.started
 
     r = post(ok)
@@ -379,8 +415,7 @@ def test_phase_logs_route(api, case_root):
     make_case(case_root)
     r = get(api, "/api/cases/case-a/phase-logs/examination")
     assert r.status == 200 and r.body["phase"] == "examination"
-    assert any(f["kind"] == "tool_log" and f["name"].startswith("E001") for f in r.body["files"]) or \
-        any(f["kind"] == "tool_log" for f in r.body["files"])
+    assert any(f["kind"] == "tool_log" and f["name"].startswith("E001") for f in r.body["files"])
     r = get(api, "/api/cases/case-a/phase-logs/bogus")
     assert r.status == 404 and r.body == {"detail": "phase not found"}
     assert get(api, "/api/cases/case-a/phase-logs/analysis", offset="zz").status == 200

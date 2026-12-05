@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import re
+
+import duckdb
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, unquote
@@ -24,7 +26,7 @@ TIMELINE_MAX_PAGE_SIZE = 500
 TRAIL_PAGE = 50
 MAX_BODY = 1_000_000
 
-_MAX_INT = 2**53
+_MAX_INT = 2**62
 _MAX_FINDING_ID_LEN = 30
 _PAGE_OFFSET_CAP = 10**9  # (page - 1) * page_size stays far below DuckDB's 2**62 limit
 _BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
@@ -60,7 +62,10 @@ def _int_param(value, default: int, lo: int, hi: int) -> int:
     m = _INT_PREFIX.match(value)
     if not m:
         return default
-    return min(hi, max(lo, int(m.group(1))))
+    digits = m.group(1)
+    if len(digits.lstrip("+-")) > 18:  # saturate; int() refuses very long digit runs
+        return lo if digits.startswith("-") else hi
+    return min(hi, max(lo, int(digits)))
 
 
 def _disposition(name: str) -> str:
@@ -177,7 +182,10 @@ class Api:
     def _list(self) -> Response:
         out = []
         for case_dir in caseread.list_case_dirs(self.root):
-            d = self.detail(case_dir, case_dir.name)
+            try:
+                d = self.detail(case_dir, case_dir.name)
+            except Exception:  # one unreadable case must not fail the whole list
+                continue
             out.append({k: d[k] for k in ("id", "status", "phase", "started", "evidence_count",
                                           "finding_count", "event_count")})
         return Response(200, out)
@@ -234,7 +242,7 @@ class Api:
     def _counts(self, case_dir: Path, records: list[dict], run_recs: list[dict]) -> tuple[int, int]:
         try:
             got = db.counts(case_dir)
-        except db.DbBusy:
+        except (db.DbBusy, duckdb.Error):
             got = None
         if got is not None:
             events, findings = got
@@ -283,10 +291,11 @@ class Api:
         return Response(200, self._agent_list(case_dir))
 
     def _trail(self, case_dir: Path, name: str, q: dict) -> Response:
-        records = self._cache.get(case_dir).records()
+        _idx, records, latest, live = self._latest_run_records(case_dir)
         run_id = q.get("run_id") or None
         if run_id is None:
-            agent = next((a for a in self._agent_list(case_dir) if a["name"] == name), None)
+            agent = next((a for a in derive.agents(records, case_dir, latest if live else None)
+                          if a["name"] == name), None)
             if agent is None or agent.get("run_id") is None:
                 return _err(404, "agent not found")
             run_id = agent["run_id"]

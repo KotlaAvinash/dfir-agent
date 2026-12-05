@@ -21,6 +21,8 @@ class Budget:
         in_tok = sum(int(usage.get(k) or 0) for k in _INPUT_KEYS)
         out_tok = int(usage.get("output_tokens") or 0)
         price = self._prices.get(model_name)
+        if price is None and ":" in model_name:  # backend names look like "anthropic:<model>"
+            price = self._prices.get(model_name.split(":", 1)[1])
         usd = (in_tok * price[0] + out_tok * price[1]) / 1_000_000 if price else 0.0
         with self._lock:
             rec = self._inst.setdefault(instance, {"tokens": 0, "usd": 0.0, "priced": False})

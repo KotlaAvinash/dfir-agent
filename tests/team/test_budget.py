@@ -61,9 +61,37 @@ def test_metered_model_records_usage():
     assert conv.step(user_text="hi").text == "a"
     assert conv.step(user_text="again").text == "b"
     assert b.per_instance()["lead-1"]["tokens"] == 36
-    assert conv.model_name is None or isinstance(conv.model_name, str)
+    assert conv.model_name is None  # FakeModel conversations carry no model_name
+    assert b.per_instance()["lead-1"]["usd"] == 0.0 and b.totals()["priced"] is False
     conv.seed([])
     assert conv.drain_notes() == []
+
+
+def test_budget_price_lookup_strips_provider_prefix():
+    b = Budget(10**9, 25.0, {"claude-x": (3.0, 15.0)})
+    b.add("x-1", "anthropic:claude-x", {"input_tokens": 1_000_000, "output_tokens": 100_000})
+    assert b.totals()["priced"] is True and b.totals()["usd"] == pytest.approx(4.5)
+
+
+def test_metered_model_prices_provider_prefixed_name():
+    class Conv:
+        model_name = "anthropic:claude-x"
+
+        def step(self, user_text=None, tool_results=None):
+            return Turn("x", usage={"input_tokens": 1_000_000, "output_tokens": 0})
+
+        def seed(self, ex):
+            pass
+
+    class M:
+        name = "fallback:lead"
+
+        def start(self, system, tools):
+            return Conv()
+
+    b = Budget(10**9, 25.0, {"claude-x": (3.0, 15.0)})
+    MeteredModel(M(), b, "i").start("s", []).step()
+    assert b.totals()["priced"] is True and b.totals()["usd"] == pytest.approx(3.0)
 
 
 def test_metered_model_uses_conversation_model_name_for_price():

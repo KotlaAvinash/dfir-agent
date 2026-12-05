@@ -133,7 +133,8 @@ def _limitations(manifest, step_records, lead, rejected, extra) -> list[str]:
             notes = "; ".join(it.notes) if it.notes else "no details"
             out.append(f"Evidence {it.evidence_id} ({it.path.name}) {it.status}: {notes}")
     if rejected:
-        out.append(f"{rejected} finding(s) rejected by the deterministic verifier (cited events missing or absent).")
+        out.append(f"{rejected} finding(s) rejected by the deterministic verifier (no or missing cited events, "
+                   "or claims not found in the cited events); see \"Rejected by verifier\".")
     if lead.status != "done":
         out.append(f"Lead agent status: {lead.status}" + (f": {lead.error}" if lead.error else ""))
     out.extend(extra)
@@ -145,7 +146,9 @@ def write_report(case, manifest, step_records, lead, con, extra_limitations: lis
     """Write the report files. With ``activity`` each written file gets its own artifact_written
     event; ``seqs`` (if given) is filled with {written path: activity seq}."""
     findings = _load_findings(con)
-    rejected = con.execute("SELECT count(*) FROM findings WHERE status = 'rejected'").fetchone()[0]
+    rejected_rows = con.execute("SELECT id, title, severity, verify_note FROM findings "
+                                "WHERE status = 'rejected' ORDER BY id").fetchall()
+    rejected = len(rejected_rows)
     detections = con.execute(
         "SELECT rule_name, severity, count(*) AS n FROM detections "
         "GROUP BY rule_id, rule_name, severity ORDER BY n DESC, rule_name LIMIT 20").fetchall()
@@ -174,6 +177,14 @@ def write_report(case, manifest, step_records, lead, con, extra_limitations: lis
                "| Event ID | ts_utc | Artifact | Message | Raw ref |", "|---|---|---|---|---|"]
         md += [f"| {e['id']} | {_cell(e['ts_utc'])} | {_cell(e['artifact'])} | {_cell(e['message'])} | "
                f"{_cell(e['raw_ref'])} |" for e in f["events"]]
+        md.append("")
+    if rejected_rows:
+        md += ["## Rejected by verifier", "",
+               "_Findings the lead recorded that the deterministic verifier did not accept (not part of "
+               "the verified findings above); listed so nothing is silently dropped._", "",
+               "| ID | Title | Severity | Verifier note |", "|---|---|---|---|"]
+        md += [f"| F{fid} | {_cell(title)} | {_cell(sev)} | {_cell(note)} |"
+               for fid, title, sev, note in rejected_rows]
         md.append("")
     md += ["## Detection summary", ""]
     if detections:

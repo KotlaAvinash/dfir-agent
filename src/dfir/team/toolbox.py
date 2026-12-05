@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import timedelta
 
 from dfir.agents.tools import ToolBox, _ArgError, _like_escape, _obj, _parse_ts, _table
 from dfir.llm.types import ToolCall, ToolResult, ToolSpec
@@ -98,7 +99,7 @@ class TeamToolBox(ToolBox):
         res = super().call(call)
         if call.name == "load_skill" and not res.is_error and self._skill_body is not None:
             name = call.arguments["name"]
-            return ToolResult(call.id, f"Skill {name}:\n{self._skill_body}")
+            return ToolResult(call.id, self._truncate(f"Skill {name}:\n{self._skill_body}"))
         return res
 
     # ------------------------------------------------------------- team tools
@@ -108,12 +109,12 @@ class TeamToolBox(ToolBox):
 
     def _findings(self, status=None):
         self._str("status", status, optional=True)
-        sql = ("SELECT id, title, severity, confidence, status, agent, event_ids FROM findings")
+        sql = "SELECT id, title, severity, confidence, status, agent, event_ids FROM findings"
         params: list = []
         if status is not None:
             sql += " WHERE status = ?"
             params.append(status)
-        cols, rows = self._run(sql + " ORDER BY id", params)
+        cols, rows = self._run(sql + " ORDER BY id LIMIT ?", params + [self.settings.sql_row_cap])
         latest: dict[str, str] = {}
         for d in self.ctx.records.decisions():
             dec = d.get("decision")
@@ -193,6 +194,9 @@ class TeamToolBox(ToolBox):
         return self.ctx.research.lookup(query, self.instance)
 
     # ----------------------------------------------------------- family scope
+    # The two overrides below mirror ToolBox._search / ToolBox._timeline
+    # (src/dfir/agents/tools.py) and only add `AND family = ?`; the parity test in
+    # tests/team/test_toolbox.py keeps them in step with the parent.
     def _search(self, text, artifact=None, limit=50):
         if not self.role.family:
             return super()._search(text, artifact, limit)
@@ -213,7 +217,6 @@ class TeamToolBox(ToolBox):
     def _timeline(self, around, minutes=30, host=None, limit=100):
         if not self.role.family:
             return super()._timeline(around, minutes, host, limit)
-        from datetime import timedelta
         self._str("around", around)
         self._str("host", host, optional=True)
         minutes = self._int("minutes", minutes, 0, 60 * 24 * 365)

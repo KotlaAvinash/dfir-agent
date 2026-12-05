@@ -3,6 +3,7 @@ import json
 import pytest
 
 from dfir.case import Case
+from dfir.agents.tools import ToolBox, _ArgError
 from dfir.llm.types import ToolCall
 from dfir.settings import Settings
 from dfir.store.loader import load_rows
@@ -132,7 +133,7 @@ def test_specialist_cannot_create_task(con, ctx):
     assert "create_task" not in _names(box)
     assert _call(box, "create_task", title="t", detail="d", assigned_role="reviewer").is_error
     # even with the handler present, the board refuses a non-Lead
-    with pytest.raises(Exception, match="Lead"):
+    with pytest.raises(_ArgError, match="only the Lead may create tasks"):
         box._create_task("t", "d", "reviewer")
 
 
@@ -153,3 +154,60 @@ def test_lead_decide_task(con, ctx):
 def test_web_lookup_unavailable(con, ctx):
     box = _box(con, ctx, ROLES["researcher"], "researcher-1")
     assert "research is not available" in _call(box, "web_lookup", query="x").content
+
+
+def test_family_scoped_search_timeline_match_parent(case):
+    c = open_store(case.db_path)
+    f = case.dir / "p.jsonl"
+    msgs = ["100% sure a_b", "100x sure aXb", "plain", "snake_case path", "50%"]
+    f.write_text("\n".join(json.dumps({"kind": "event", "ts_utc": f"2024-03-01T10:0{i}:00Z",
+                                       "artifact": "evtx", "host": "WS01", "user": "alice",
+                                       "message": m}) for i, m in enumerate(msgs)))
+    load_rows(c, f, "E001", "test")
+    c.execute("UPDATE events SET family = 'eventlogs'")
+    c.close()
+    con = open_agent_store(case.db_path)
+    rec = TeamRecords(case.dir / "team")
+    ctx = TeamContext(TaskBoard(rec), rec, SkillLibrary.load(), ROSTER)
+    settings = Settings(workers=1, tools={}, sql_row_cap=3)
+    plain = ToolBox(con, settings, "x")
+    team = TeamToolBox(con, settings, specialist("eventlogs"), "specialist-eventlogs-1", ctx)
+
+    def body(box, tool, **a):
+        r = box.call(ToolCall("c", tool, a))
+        return r.content.replace(f'tool="{tool}"', "")
+    cases = [("search", {"text": "%"}), ("search", {"text": "_"}), ("search", {"text": "a_b"}),
+             ("search", {"text": "s", "limit": 1000}), ("search", {"text": "e", "artifact": "evtx"}),
+             ("search", {"text": "e", "artifact": "nope"}),
+             ("timeline", {"around": "2024-03-01T10:02:00Z", "minutes": 5}),
+             ("timeline", {"around": "2024-03-01T10:02:00Z", "minutes": 60, "limit": 1000}),
+             ("timeline", {"around": "2024-03-01T10:02:00Z", "host": "WS01"}),
+             ("timeline", {"around": "2024-03-01T10:02:00Z", "host": "other"})]
+    for tool, args in cases:
+        assert body(team, tool, **args) == body(plain, tool, **args), (tool, args)
+    assert "(3 rows)" in body(plain, "search", text="s", limit=1000)  # capped at sql_row_cap
+    con.close()
+
+
+def test_findings_tool_shows_team_decision(con, ctx):
+    box = _box(con, ctx, specialist("eventlogs"), "specialist-eventlogs-1")
+    _call(box, "propose_finding", title="Odd event", severity="low", confidence="low",
+          narrative="Something happened.", event_ids=[1])
+    fid = box.proposed_findings[0]
+    ctx.records.add_decision(f"F{fid}", {"outcome": "supported", "votes": 3})
+    out = _call(_box(con, ctx, ROLES["lead"], "lead-1"), "findings").content
+    assert "supported" in out
+
+
+def test_load_skill_outside_catalog_is_error(con, ctx):
+    box = _box(con, ctx, specialist("eventlogs"), "specialist-eventlogs-1")
+    assert ctx.skills.get("reviewing-findings") is not None
+    r = _call(box, "load_skill", name="reviewing-findings")
+    assert r.is_error and "writing-findings" in r.content and box.skills_used == []
+
+
+def test_specs_match_role_tools(con, ctx):
+    for role in [*ROLES.values(), specialist("eventlogs")]:
+        box = _box(con, ctx, role, f"{role.name}-1")
+        assert {s.name for s in box.specs()} == set(role.tools), role.name
+        assert set(box._handlers) == set(role.tools), role.name

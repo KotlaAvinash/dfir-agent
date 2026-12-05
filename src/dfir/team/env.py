@@ -5,6 +5,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from dfir.activity import OutputFile, describe_file
 from dfir.agents.lead import _schema
 from dfir.agents.loop import AgentResult, run_agent
 from dfir.case import Case
@@ -42,6 +43,7 @@ class TeamEnv:
     activity: Any = None
     round: int = 1
     notes: list[str] = field(default_factory=list)
+    _transcripts: set = field(default_factory=set, init=False, repr=False)
 
     def role(self, name: str) -> Role | None:
         return next((r for r in self.roster if r.name == name), None)
@@ -57,7 +59,15 @@ class TeamEnv:
     def _transcript(self, instance: str):
         d = self.case.agents_dir / "team"
         d.mkdir(parents=True, exist_ok=True)
-        return d / f"{instance}.jsonl"
+        p = d / f"{instance}.jsonl"
+        self._transcripts.add(p)
+        return p
+
+    def declare_transcripts(self) -> list[OutputFile]:
+        outs = [describe_file(p, "jsonl") for p in sorted(self._transcripts) if p.is_file()]
+        if self.activity is not None and outs:
+            self.activity.event("analysis", "artifact_written", "system:team", "transcripts", outputs=outs)
+        return outs
 
     def run_role(self, role: Role, task_text: str, *, max_steps: int | None = None) -> RoleRun:
         instance = self.records.next_instance(role.name)
@@ -77,7 +87,8 @@ class TeamEnv:
             result = AgentResult("model_error", "", 0, f"{type(e).__name__}: {e}")
         self.records.note("role_run", instance=instance, role=role.name, status=result.status,
                           steps=result.steps, error=result.error, skills_used=list(toolbox.skills_used),
-                          proposed_findings=list(toolbox.proposed_findings), transcript=str(transcript))
+                          proposed_findings=list(toolbox.proposed_findings),
+                          transcript=str(transcript) if transcript.is_file() else None)
         return RoleRun(instance, role, result, toolbox)
 
     def ask(self, role: Role, prompt: str, *, system: str | None = None) -> tuple[str, str]:

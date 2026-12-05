@@ -94,3 +94,21 @@ def test_budget_ok_notes_once(case, con):
     env.budget.add("x-1", "m", {"input_tokens": 50})
     assert not env.budget_ok() and not env.budget_ok()
     assert env.notes == ["cost limit reached: no new work started"]
+
+
+def test_declare_transcripts_describes_and_declares(case, con):
+    from dfir.activity import ActivityLog
+    ok = FakeModel([Turn("answer", [], "end", {}), Turn("done", [], "end", {})])
+    env = _env(case, con, StaticModels(default=ok))
+    act = ActivityLog(case.dir, "r1")
+    env.activity = act
+    env.ask(env.role("reviewer"), "q")
+    env.run_role(env.role("lead"), "go")
+    missing = _env(case, con, StaticModels())
+    missing.roster.append(ROLES["report_writer"])
+    missing.run_role(missing.role("report_writer"), "go")  # model_error: writes no transcript
+    assert not [n for n in missing.records.notes("role_run") if n["transcript"]]
+    outs = env.declare_transcripts()
+    assert sorted(o.file for o in outs) == ["lead-1.jsonl", "reviewer-1.jsonl"]
+    assert all(o.sha256 and o.md5 and o.format == "jsonl" for o in outs)
+    assert missing.declare_transcripts() == [] and not missing.records.notes("role_run")[0]["transcript"]

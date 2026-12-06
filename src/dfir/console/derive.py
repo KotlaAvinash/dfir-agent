@@ -265,14 +265,18 @@ def tools_running(run_recs: list[dict], live: bool) -> int:
 
 # -- agents ---------------------------------------------------------------------
 def agents(records: list[dict], case_dir: Path, live_run: str | None) -> list[dict]:
-    starts: dict[str, dict] = {}
-    for r in records:  # ascending seq: the latest start per name wins
+    """One entry per (agent name, run) that has an ``agent_started``: newest run first, then by name."""
+    starts: dict[tuple[str, str | None], dict] = {}
+    run_first: dict[str | None, int] = {}
+    for r in records:  # ascending seq: the latest start per (name, run) wins
+        run_first.setdefault(r.get("run_id"), r.get("seq") or 0)
         if r.get("kind") == "agent_started" and r.get("action_id") == r.get("seq") \
                 and (r.get("actor") or "").startswith("agent:"):
-            starts[_strip(r["actor"], "agent:")] = r
+            starts[(_strip(r["actor"], "agent:"), r.get("run_id"))] = r
+    order = sorted(starts, key=lambda k: (-run_first.get(k[1], 0), k[0]))
     out = []
-    for name, start in starts.items():
-        run_id = start.get("run_id")
+    for name, run_id in order:
+        start = starts[(name, run_id)]
         actor = start["actor"]
         mine = [r for r in records if r.get("actor") == actor and r.get("run_id") == run_id]
         finish = next((r for r in mine if r.get("kind") == "agent_started" and r.get("action_id") == start["seq"]

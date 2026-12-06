@@ -25,6 +25,8 @@ def app(argv):
     if mode == "busy":
         print("error: case is being processed by PID 1", file=sys.stderr)
         sys.exit(2)
+    if mode == "quick":
+        return 0
     if argv and argv[0] == "run":
         try:
             while True:
@@ -204,6 +206,73 @@ def test_holder_busy_409(env):
         m.start(_case(tmp_path), "C", [], "")
     assert ei.value.status == 409
     assert m._procs == {}
+
+
+def test_quick_success_is_not_an_error(env, monkeypatch):
+    """M1: a child that finishes with code 0 inside the wait window is a successful start."""
+    tmp_path, make = env
+    m = make(wait_s=8.0)
+    monkeypatch.setenv("FAKE_MODE", "quick")
+    assert m.start(_case(tmp_path), "C", [], "a brief") is None
+    assert m.live(_case(tmp_path)) is None
+    assert not list((tmp_path / "rt").glob("brief-*"))  # reaped: the brief file is gone
+
+
+def _age(p: Path, days: float) -> None:
+    t = time.time() - days * 86400
+    os.utime(p, (t, t))
+
+
+def test_runtime_files_are_pruned(env):
+    """M4: brief-* and run-* files older than 7 days go at startup and at each start()."""
+    tmp_path, make = env
+    rt = tmp_path / "rt"
+    rt.mkdir(exist_ok=True)
+    old = [rt / "brief-abc-1.md", rt / "run-abc-1.log"]
+    fresh = [rt / "brief-abc-2.md", rt / "run-abc-2.log"]
+    other = rt / "other-file.txt"
+    ctl = rt / "0123456789abcdef-4242"
+    ctl.mkdir()
+    (ctl / "armed").write_text("{}", encoding="utf-8")
+    for p in old + fresh + [other]:
+        p.write_text("x", encoding="utf-8")
+    for p in old + [other, ctl, ctl / "armed"]:
+        _age(p, 8)
+    m = make(wait_s=0.5)
+    assert [p.exists() for p in old] == [False, False]
+    assert all(p.exists() for p in fresh) and other.exists() and (ctl / "armed").exists()
+
+    later = rt / "run-abc-3.log"
+    later.write_text("x", encoding="utf-8")
+    _age(later, 8)
+    assert m.start(_case(tmp_path), "C", [], "") is None
+    assert not later.exists()
+    assert (ctl / "armed").exists()
+
+
+def test_brief_file_removed_after_child_exits(env):
+    """M4: a run's brief file is deleted once its child has exited and been reaped."""
+    tmp_path, make = env
+    m = make(wait_s=0.5)
+    case = _case(tmp_path)
+    assert m.start(case, "C", [], "the brief") is None
+    assert len(list((tmp_path / "rt").glob("brief-*"))) == 1
+    proc = m._procs[m._reg_key(case)]
+    assert _wait(lambda: len(m._launcher_pids(case, proc.pid)) == 1)
+    m.stop(case)
+    assert proc.wait(timeout=10) == 130
+    assert m.live(case) is None
+    assert not list((tmp_path / "rt").glob("brief-*"))
+    assert list((tmp_path / "rt").glob("run-*"))  # the run log stays for diagnosis
+
+
+def test_quick_failure_removes_brief(env, monkeypatch):
+    tmp_path, make = env
+    m = make(wait_s=8.0)
+    monkeypatch.setenv("FAKE_MODE", "fail")
+    with pytest.raises(StartError):
+        m.start(_case(tmp_path), "C", [], "the brief")
+    assert not list((tmp_path / "rt").glob("brief-*"))
 
 
 def test_lock_holder_without_caselock(tmp_path, monkeypatch):

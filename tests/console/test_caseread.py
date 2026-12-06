@@ -165,6 +165,59 @@ def test_phase_log_big_file_truncates_at_line_boundary(case_root):
     assert first["next_offset"] <= PHASE_LOG_CHUNK and first["text"].startswith("line 000000")
 
 
+def test_case_rel_does_not_resolve_paths_already_under_the_case(case_root, monkeypatch):
+    """M2: outputs under the case dir match by string prefix; only the case dir itself is resolved."""
+    import pathlib
+    case = make_case(case_root)
+    caseread._BASE_CACHE.clear()
+    calls = []
+    orig = pathlib.Path.resolve
+
+    def counting(self, *a, **k):
+        calls.append(str(self))
+        return orig(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "resolve", counting)
+    for i in range(20):
+        assert caseread.case_rel(case, str(case / "logs" / f"x{i}.log")) == f"logs/x{i}.log"
+    assert len(calls) <= 1
+    # anything the prefix check cannot settle still goes through resolve()
+    assert caseread.case_rel(case, str(case / "logs" / ".." / ".." / "x")) is None
+    assert caseread.case_rel(case, case / "logs" / ".." / "00_brief" / "brief.md") == "00_brief/brief.md"
+    assert caseread.case_rel(case, str(case_root / "case-ab" / "x.log")) is None
+    assert caseread.case_rel(case, str(case)) is None
+
+
+def _link_dir(link: Path, target: Path) -> None:
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return
+    except (OSError, NotImplementedError):
+        pass
+    if os.name != "nt":
+        pytest.skip("cannot create a directory link")
+    import _winapi
+    _winapi.CreateJunction(str(target), str(link))
+
+
+def test_phase_log_outside_the_case_is_missing(case_root, tmp_path):
+    """M6: a phase.log that resolves outside the case folder is never read."""
+    import shutil
+    case = make_case(case_root)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "phase.log").write_text("secret outside line\n", encoding="utf-8")
+    pdir = case / "logs" / "5-reporting"
+    shutil.rmtree(pdir)
+    _link_dir(pdir, outside)
+    try:
+        log = caseread.phase_log(case, "reporting", None)["log"]
+        assert log["text"] == "" and log["size"] == 0 and log["next_offset"] == 0
+        assert caseread.phase_log(case, "reporting", 0)["log"]["text"] == ""
+    finally:
+        os.rmdir(pdir) if os.name == "nt" else os.unlink(pdir)
+
+
 def test_case_rel_resolves_relative_case_dir(case_root, monkeypatch):
     case = make_case(case_root)
     target = case / "logs" / "x.log"

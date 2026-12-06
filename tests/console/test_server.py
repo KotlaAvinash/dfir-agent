@@ -372,3 +372,26 @@ def test_cli_console_registered():
     assert result.exit_code == 0
     for opt in ("--cases-dir", "--port", "--no-browser"):
         assert opt in result.output
+
+
+@pytest.mark.parametrize("content", [None, "cases_root: [unclosed\n  - : :\n", "media_hash: sometimes\n"])
+def test_cli_console_bad_settings_exit_2(tmp_path, monkeypatch, content):
+    """M8: a missing or corrupt settings.yaml is a one-line error and exit 2, not a traceback."""
+    from typer.testing import CliRunner
+
+    from dfir.cli import app
+    from dfir.console import server as server_mod
+
+    def no_serve(*a, **k):
+        raise AssertionError("serve must not be reached")
+
+    monkeypatch.setattr(server_mod, "serve", no_serve)
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    if content is not None:
+        (cfg / "settings.yaml").write_text(content, encoding="utf-8")
+    result = CliRunner().invoke(app, ["console", "--config", str(cfg), "--no-browser"])
+    assert result.exit_code == 2, result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert result.output.startswith("error: ") and "Traceback" not in result.output
+    assert len(result.output.strip().splitlines()) == 1

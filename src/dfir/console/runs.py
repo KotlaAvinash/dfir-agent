@@ -23,6 +23,8 @@ except ImportError:  # pragma: no cover - depends on branch
 
 RUNTIME_DIR = Path(tempfile.gettempdir()) / "dfir-console"
 MAX_RUNS = 2
+PRUNE_AGE_S = 7 * 86400
+_PRUNE_GLOBS = ("brief-*", "run-*")
 
 
 def case_key(case_dir) -> str:
@@ -89,8 +91,10 @@ class RunManager:
         self.wait_s = wait_s
         self.holder = holder
         self._procs: dict[str, subprocess.Popen] = {}
+        self._briefs: dict[str, Path] = {}
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
+        self.prune()
 
     # -- helpers -----------------------------------------------------------
     @staticmethod
@@ -101,17 +105,53 @@ class RunManager:
         with self._guard:
             return self._locks.setdefault(key, threading.Lock())
 
+    def prune(self, max_age_s: float = PRUNE_AGE_S) -> None:
+        """Delete brief-* and run-* files older than ``max_age_s`` from the runtime dir.
+
+        Only plain files with those prefixes; launcher control dirs (``<case key>-<pid>``) are
+        never touched here.
+        """
+        cutoff = time.time() - max_age_s
+        for pattern in _PRUNE_GLOBS:
+            try:
+                found = list(self.runtime_dir.glob(pattern))
+            except OSError:
+                continue
+            for p in found:
+                try:
+                    if p.is_file() and not p.is_symlink() and p.stat().st_mtime < cutoff:
+                        p.unlink()
+                except OSError:
+                    pass
+
+    def _reap(self) -> None:
+        """Forget children that have exited and delete their brief files. Call with the guard held."""
+        for key, p in list(self._procs.items()):
+            if p.poll() is not None:
+                del self._procs[key]
+                self._drop_brief(key)
+
+    def _drop_brief(self, key: str) -> None:
+        brief = self._briefs.pop(key, None)
+        if brief is not None:
+            try:
+                brief.unlink()
+            except OSError:
+                pass
+
     def running_count(self) -> int:
         with self._guard:
-            return sum(1 for p in self._procs.values() if p.poll() is None)
+            self._reap()
+            return len(self._procs)
 
     def live(self, case_dir) -> dict | None:
         rec = self.holder(Path(case_dir))
         if rec:
             return rec
         with self._guard:
+            self._reap()
             p = self._procs.get(self._reg_key(case_dir))
-        if p is not None and p.poll() is None:
+        if p is not None:
             return {"pid": p.pid, "run_id": None}
         return None
 
@@ -128,6 +168,7 @@ class RunManager:
                 raise StartError(
                     409, f"{self.max_runs} runs are already in progress (limit {self.max_runs})")
             self.runtime_dir.mkdir(parents=True, exist_ok=True)
+            self.prune()
             ck = case_key(case_dir)
             stamp = time.time_ns()
             brief_file = None
@@ -158,14 +199,22 @@ class RunManager:
                                             stderr=subprocess.STDOUT,
                                             cwd=str(self.runtime_dir), **kwargs)
                 except OSError as exc:
+                    if brief_file is not None:
+                        brief_file.unlink(missing_ok=True)
                     raise StartError(500, f"could not start run: {exc}") from exc
             with self._guard:
                 self._procs[key] = proc
+                if brief_file is not None:
+                    self._briefs[key] = brief_file
 
             deadline = time.monotonic() + self.wait_s
             while True:
                 rc = proc.poll()
                 if rc is not None:
+                    with self._guard:
+                        self._reap()
+                    if rc == 0:  # finished within the wait: a success, not a start failure
+                        return None
                     raise self._failure(log_path, rc)
                 rec = self.holder(case_dir)
                 if rec and rec.get("pid") in ({proc.pid} | self._launcher_pids(case_dir, proc.pid)):

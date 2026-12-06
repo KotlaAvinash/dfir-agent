@@ -32,6 +32,7 @@ _PAGE_OFFSET_CAP = 10**9  # (page - 1) * page_size stays far below DuckDB's 2**6
 _BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _INT_PREFIX = re.compile(r"^\s*([+-]?\d+)")
 BUSY_DETAIL = "the case database is in use by the running case; try again when the run finishes"
+UNREADABLE_DETAIL = "the case database could not be read: "
 
 
 @dataclass
@@ -87,20 +88,19 @@ class Api:
         return case_dir, self._cache.get(case_dir)
 
     def detail(self, case_dir: Path, case_id: str) -> dict:
-        idx = self._cache.get(case_dir)
-        records = idx.records()
-        run_ids = idx.runs()
-        run_id = run_ids[0] if run_ids else None
+        idx, records, run_id, run_ids, live = self._current(case_dir)
         run_recs = derive.run_records(records, run_id)
-        live = self.runs.live(case_dir) is not None
         phases = derive.phase_states(run_recs, live)
         agent_list = derive.agents(records, case_dir, run_id if live else None)
         manifest = caseread.read_manifest_items(case_dir)
         questions = caseread.read_questions(case_dir)
-        findings_n, events_n = self._counts(case_dir, records, run_recs)
+        findings_n, events_n = self._counts(case_dir, records, run_recs, live)
+        status = derive.run_status(run_recs, live, runs_mod.lock_supported())
+        if live and not run_recs:  # a run that has not written its first record yet
+            status = "running"
         return {
             "id": case_id,
-            "status": derive.run_status(run_recs, live, runs_mod.lock_supported()),
+            "status": status,
             "phase": derive.current_phase(phases),
             "started": derive.run_started_ts(run_recs),
             "evidence_count": len(manifest),
@@ -239,11 +239,41 @@ class Api:
         return Response(200, {"ok": True})
 
     # -- helpers ---------------------------------------------------------------
-    def _counts(self, case_dir: Path, records: list[dict], run_recs: list[dict]) -> tuple[int, int]:
-        try:
-            got = db.counts(case_dir)
-        except (db.DbBusy, duckdb.Error):
-            got = None
+    def _current(self, case_dir: Path) -> tuple[ActivityIndex, list[dict], str | None, list[str], bool]:
+        """The run the views describe: the latest in the log, or the live run that has not written yet.
+
+        A live holder whose run_id is not in the log yet (a console-started run before its first
+        record) gets an empty record list, so the previous run is never shown as live. A holder
+        without a run_id (a registry child) keeps the latest run from the log.
+        """
+        idx = self._cache.get(case_dir)
+        records = idx.records()
+        run_ids = idx.runs()
+        holder = self.runs.live(case_dir)
+        live = holder is not None
+        held = holder.get("run_id") if live else None
+        if isinstance(held, str) and held and held not in run_ids:
+            return idx, records, held, [held] + run_ids, live
+        return idx, records, (run_ids[0] if run_ids else None), run_ids, live
+
+    def _db_usable(self, case_dir: Path, live: bool | None = None) -> bool:
+        """The one gate before any DuckDB access: never open the DB while a run holds the case.
+
+        ``dfir run`` closes and reopens case.duckdb between stages; a read-only console connection
+        open at that moment makes the run's read-write open fail.
+        """
+        if live is None:
+            live = self.runs.live(case_dir) is not None
+        return not live
+
+    def _counts(self, case_dir: Path, records: list[dict], run_recs: list[dict],
+                live: bool | None = None) -> tuple[int, int]:
+        got = None
+        if self._db_usable(case_dir, live):
+            try:
+                got = db.counts(case_dir)
+            except (db.DbBusy, duckdb.Error):
+                got = None
         if got is not None:
             events, findings = got
             return findings, events
@@ -273,10 +303,7 @@ class Api:
         return Response(200, caseread.read_manifest_items(case_dir))
 
     def _latest_run_records(self, case_dir: Path) -> tuple[ActivityIndex, list[dict], str | None, bool]:
-        idx = self._cache.get(case_dir)
-        records = idx.records()
-        run_id = idx.latest_run()
-        live = self.runs.live(case_dir) is not None
+        idx, records, run_id, _run_ids, live = self._current(case_dir)
         return idx, records, run_id, live
 
     def _steps(self, case_dir: Path, q: dict) -> Response:
@@ -306,10 +333,10 @@ class Api:
 
     def _findings(self, case_dir: Path, q: dict) -> Response:
         records = self._cache.get(case_dir).records()
-        if self._has_db(case_dir):
+        if self._has_db(case_dir) and self._db_usable(case_dir):
             try:
                 return Response(200, db.findings(case_dir, records))
-            except db.DbBusy:
+            except (db.DbBusy, duckdb.Error):
                 pass
         return Response(200, derive.activity_findings(records))
 
@@ -319,10 +346,14 @@ class Api:
             return not_found
         records = self._cache.get(case_dir).records()
         if self._has_db(case_dir):
+            if not self._db_usable(case_dir):
+                return _err(503, BUSY_DETAIL)
             try:
                 found = db.finding_detail(case_dir, records, fid)
             except db.DbBusy:
                 return _err(503, BUSY_DETAIL)
+            except duckdb.Error as exc:
+                return _err(503, f"{UNREADABLE_DETAIL}{db.short_reason(exc)}")
             return Response(200, found) if found is not None else not_found
         n = db.parse_finding_id(fid)
         if n is None:
@@ -335,6 +366,8 @@ class Api:
     def _timeline(self, case_dir: Path, q: dict) -> Response:
         page_size = _int_param(q.get("page_size"), TIMELINE_DEFAULT_PAGE_SIZE, 1, TIMELINE_MAX_PAGE_SIZE)
         page = _int_param(q.get("page"), 1, 1, _PAGE_OFFSET_CAP // page_size + 1)
+        if self._has_db(case_dir) and not self._db_usable(case_dir):
+            return _err(503, BUSY_DETAIL)
         try:
             out = db.timeline(case_dir, from_=q.get("from"), to=q.get("to"), host=q.get("host"),
                               user=q.get("user"), artifact=q.get("artifact"), q=q.get("q"),
@@ -343,6 +376,8 @@ class Api:
             return _err(400, str(exc))
         except db.DbBusy:
             return _err(503, BUSY_DETAIL)
+        except duckdb.Error as exc:
+            return _err(503, f"{UNREADABLE_DETAIL}{db.short_reason(exc)}")
         return Response(200, out)
 
     def _custody(self, case_dir: Path, q: dict) -> Response:

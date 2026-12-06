@@ -6,7 +6,7 @@ from pathlib import Path
 from dfir.console import derive
 from dfir.console.caseread import case_rel
 from dfir.console.index import ActivityIndex
-from .conftest import RUN_ID, VERIFY_NOTE_2, make_case
+from .conftest import RUN_ID, VERIFY_NOTE_2, add_agent_run, make_case
 
 
 def _records(case_dir: Path) -> list[dict]:
@@ -166,6 +166,33 @@ def test_agent_status_running_and_stopped(case_root):
     assert stopped["status"] == "stopped"
     # the unfinished fixture has no finish record, so the log path falls back to the existing file
     assert stopped["log_path"] == f"logs/4-analysis/agents/lead-{RUN_ID}.log"
+
+
+def test_agents_one_entry_per_name_and_run(case_root):
+    case = make_case(case_root)
+    run2 = "20261205T100000Z"
+    add_agent_run(case, run2, finished=False)
+    recs = _records(case)
+    ags = derive.agents(recs, case, live_run=run2)
+    assert [(a["name"], a["run_id"], a["status"]) for a in ags] == [("lead", run2, "running"),
+                                                                    ("lead", RUN_ID, "done")]
+    assert ags[0]["steps_used"] == 1 and ags[1]["steps_used"] == 2
+    assert ags[0]["current_action"] == "second look"
+    assert ags[1]["log_path"] == f"logs/4-analysis/agents/lead-{RUN_ID}.log"
+    assert derive.agents_active(ags) == 1
+    # without a live run the open start of the second run is stopped
+    assert [a["status"] for a in derive.agents(recs, case, live_run=None)] == ["stopped", "done"]
+    assert len(derive.trail(recs, "lead", RUN_ID)["entries"]) == 8
+    assert [e["text"] for e in derive.trail(recs, "lead", run2)["entries"]] == ["Second run thought."]
+
+
+def test_agents_order_newest_run_then_name():
+    def start(seq, run, name):
+        return {"seq": seq, "action_id": seq, "run_id": run, "kind": "agent_started", "actor": f"agent:{name}",
+                "action": "run"}
+    recs = [start(1, "R1", "zeta"), start(2, "R1", "alpha"), start(3, "R2", "mid"), start(4, "R2", "lead")]
+    got = [(a["run_id"], a["name"]) for a in derive.agents(recs, Path("."), live_run=None)]
+    assert got == [("R2", "lead"), ("R2", "mid"), ("R1", "alpha"), ("R1", "zeta")]
 
 
 def test_activity_findings(case_root):

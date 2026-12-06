@@ -7,18 +7,19 @@ import pytest
 from dfir.console import db
 from dfir.console.api import Api, Request, Response
 from dfir.console.runs import RunManager, StartError
-from .conftest import RUN_ID, make_case
+from .conftest import RUN_ID, add_agent_run, make_case
 
 BUSY = "the case database is in use by the running case; try again when the run finishes"
 
 
 class FakeRuns(RunManager):
-    def __init__(self, tmp_path, *, start_error=None, is_live=False):
+    def __init__(self, tmp_path, *, start_error=None, is_live=False, holder_rec=None):
         super().__init__(holder=lambda d: None, runtime_dir=tmp_path / "rt")
         self.started = []
         self.stopped = []
         self.start_error = start_error
-        self.is_live = is_live
+        self.is_live = is_live or holder_rec is not None
+        self.holder_rec = holder_rec or {"pid": 1, "run_id": None}
 
     def start(self, case_dir, case_id, evidence, brief):
         if self.start_error:
@@ -27,7 +28,7 @@ class FakeRuns(RunManager):
         return "R1"
 
     def live(self, case_dir):
-        return {"pid": 1, "run_id": None} if self.is_live else None
+        return dict(self.holder_rec) if self.is_live else None
 
     def stop(self, case_dir):
         if not self.is_live:
@@ -195,7 +196,8 @@ def test_limit_clamp_reaches_index(api, case_root, monkeypatch):
     get(api, "/api/cases/case-a/activity", limit="abc")
     get(api, "/api/cases/case-a/activity", limit="-3")
     assert seen == [1000, 1000, 200, 1]
-    get(api, "/api/cases/case-a/timeline", page_size="9" * 5000)
+    r = get(api, "/api/cases/case-a/timeline", page_size="9" * 5000)
+    assert r.status == 200 and r.body["page_size"] == 500
 
 
 def test_broken_db_does_not_break_list(api, case_root):
@@ -441,3 +443,142 @@ def test_stream_case(api, case_root):
     assert got[1].last_seq() > 0
     assert api.stream_case("..") is None
     assert api.stream_case("nope") is None
+
+
+# -- final review fix wave ---------------------------------------------------------
+
+@pytest.mark.parametrize("holder", [{"pid": 1, "run_id": None}, {"pid": 1, "run_id": RUN_ID}])
+def test_live_run_never_opens_the_db(case_root, tmp_path, monkeypatch, holder):
+    """I1: while a run holds the case, the console must not open case.duckdb at all."""
+    make_case(case_root)
+    opened = []
+
+    def no_connect(*a, **k):
+        opened.append(a)
+        raise AssertionError("db.connect called while a run is live")
+
+    monkeypatch.setattr(db, "connect", no_connect)
+    api = Api(case_root, FakeRuns(tmp_path, holder_rec=holder))
+    listing = get(api, "/api/cases").body
+    assert [(c["id"], c["finding_count"], c["event_count"]) for c in listing] == [("case-a", 2, 3)]
+    d = get(api, "/api/cases/case-a")
+    assert d.status == 200 and d.body["finding_count"] == 2 and d.body["event_count"] == 3
+    fl = get(api, "/api/cases/case-a/findings")
+    assert fl.status == 200 and [f["id"] for f in fl.body] == ["F1", "F2"]
+    for path in ("/api/cases/case-a/findings/F1", "/api/cases/case-a/timeline"):
+        r = get(api, path)
+        assert r.status == 503 and r.body == {"detail": BUSY}, path
+    assert opened == []
+
+
+def test_live_run_without_db_still_answers(case_root, tmp_path):
+    make_case(case_root, with_db=False)
+    api = Api(case_root, FakeRuns(tmp_path, is_live=True))
+    assert get(api, "/api/cases/case-a/timeline").body["rows"] == []
+    assert get(api, "/api/cases/case-a/findings/F1").status == 200
+
+
+def _drop_column(case_dir, table, column):
+    import duckdb
+    con = duckdb.connect(str(case_dir / "_system" / "case.duckdb"))
+    try:
+        con.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+    finally:
+        con.close()
+
+
+def test_legacy_db_without_source_file(api, case_root):
+    """I2: an events table from before source_file existed still serves timeline and finding detail."""
+    case_dir = make_case(case_root)
+    _drop_column(case_dir, "events", "source_file")
+    tl = get(api, "/api/cases/case-a/timeline")
+    assert tl.status == 200 and tl.body["total"] == 3
+    assert all(r["source_file"] is None for r in tl.body["rows"])
+    fd = get(api, "/api/cases/case-a/findings/F1")
+    assert fd.status == 200 and [c["event_id"] for c in fd.body["cited_events"]] == [1, 2]
+    assert all(c["source_file"] is None and c["exists"] for c in fd.body["cited_events"])
+
+
+def test_unreadable_db_is_mapped(api, case_root):
+    """I2: any other DuckDB error falls back (findings list) or is a JSON 503, never a 500."""
+    import duckdb
+    case_dir = make_case(case_root)
+    con = duckdb.connect(str(case_dir / "_system" / "case.duckdb"))
+    con.execute("DROP TABLE findings")
+    con.close()
+    fl = get(api, "/api/cases/case-a/findings")
+    assert fl.status == 200 and [f["id"] for f in fl.body] == ["F1", "F2"]
+    for path in ("/api/cases/case-a/findings/F1", "/api/cases/case-a/timeline"):
+        r = get(api, path)
+        assert r.status == 503, path
+        assert r.body["detail"].startswith("the case database could not be read: "), r.body
+        assert "\n" not in r.body["detail"] and len(r.body["detail"]) < 300
+    d = get(api, "/api/cases/case-a")
+    assert d.status == 200 and d.body["finding_count"] == 2
+
+
+RUN_2 = "20261205T100000Z"
+
+
+def test_agents_one_entry_per_run(api, case_root):
+    """I3: the lead in two runs is two entries; each run's trail is reachable by run_id."""
+    case_dir = make_case(case_root)
+    add_agent_run(case_dir, RUN_2)
+    ags = get(api, "/api/cases/case-a/agents").body
+    assert [(a["name"], a["run_id"]) for a in ags] == [("lead", RUN_2), ("lead", RUN_ID)]
+    assert [a["model"] for a in ags] == ["fake-model-2", "fake-model"]
+    assert all(a["status"] == "done" for a in ags)
+    old = get(api, "/api/cases/case-a/agents/lead/trail", run_id=RUN_ID).body
+    new = get(api, "/api/cases/case-a/agents/lead/trail", run_id=RUN_2).body
+    assert len(old["entries"]) == 8 and old["entries"][0]["text"] == "Looking for lsass."
+    assert [e["text"] for e in new["entries"]] == ["Second run thought."]
+    assert get(api, "/api/cases/case-a/agents/lead/trail").body == new
+
+
+def test_new_live_run_without_records_shows_no_stale_state(case_root, tmp_path):
+    """M5: a console-started run that has not written yet must not show the previous run as live."""
+    make_case(case_root, finished=False)
+    fresh = "20261209T000000Z"
+    api = Api(case_root, FakeRuns(tmp_path, holder_rec={"pid": 1, "run_id": fresh}))
+    d = get(api, "/api/cases/case-a").body
+    assert d["status"] == "running" and d["run_id"] == fresh and d["runs"] == [fresh, RUN_ID]
+    assert all(p["status"] == "not_started" for p in d["phases"]) and d["phase"] is None
+    assert d["agents_active"] == 0 and d["tools_running"] == 0
+    assert d["started"] is None and d["elapsed_s"] is None
+    assert get(api, "/api/cases/case-a/steps").body == []
+    assert [a["status"] for a in get(api, "/api/cases/case-a/agents").body] == ["stopped"]
+
+    # a registry child (no run_id yet) keeps the old behaviour: the latest run is shown live
+    api = Api(case_root, FakeRuns(tmp_path, is_live=True))
+    d = get(api, "/api/cases/case-a").body
+    assert d["run_id"] == RUN_ID and d["runs"] == [RUN_ID] and d["agents_active"] == 1
+
+
+def _snapshot(root: Path) -> dict:
+    out = {}
+    for p in sorted(root.rglob("*")):
+        st = p.stat()
+        out[str(p.relative_to(root))] = (p.is_dir(), st.st_size if p.is_file() else 0, st.st_mtime_ns)
+    st = root.stat()
+    out["."] = (True, 0, st.st_mtime_ns)
+    return out
+
+
+def test_get_endpoints_never_write(api, case_root):
+    """M7: no GET endpoint creates, changes or touches anything under a case folder."""
+    make_case(case_root, "done-case")
+    make_case(case_root, "open-case", finished=False)
+    before = _snapshot(case_root)
+    assert get(api, "/api/cases").status == 200
+    for cid in ("done-case", "open-case"):
+        base = f"/api/cases/{cid}"
+        paths = [base] + [f"{base}/{s}" for s in ("activity", "evidence", "steps", "agents", "findings",
+                                                     "timeline", "custody", "questions")]
+        paths += [f"{base}/agents/lead/trail", f"{base}/findings/F1"]
+        paths += [f"{base}/phase-logs/{p}" for p in ("identification", "preservation", "examination",
+                                                     "analysis", "reporting")]
+        for path in paths:
+            assert get(api, path).status == 200, path
+        r = get(api, f"{base}/files", path="00_brief/brief.md")
+        assert r.status == 200 and r.file is not None
+    assert _snapshot(case_root) == before

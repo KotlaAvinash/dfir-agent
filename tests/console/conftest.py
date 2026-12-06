@@ -128,6 +128,21 @@ def _write_db(case_dir: Path) -> None:
         con.close()
 
 
+def add_agent_run(case_dir: Path, run_id: str, *, finished: bool = True) -> None:
+    """Append a second run in which the lead agent runs again (one thought, one finding)."""
+    log = ActivityLog(case_dir, run_id)
+    log.event("system", "run_started", "system:cli", "run", message=f"run {run_id}",
+              details={"case": case_dir.name, "evidence": []})
+    ana = log.start("analysis", "phase_started", "system:cli", "analysis")
+    agent = log.start("analysis", "agent_started", LEAD, "run", details={"model": "fake-model-2", "max_steps": 30})
+    log.event("analysis", "agent_step", LEAD, "turn", message="second look",
+              details={"step": 1, "stop": "end_turn", "text": "Second run thought."})
+    if finished:
+        agent.finish("done", details={"model": "fake-model-2", "max_steps": 30})
+        ana.finish("done")
+        log.event("system", "run_finished", "system:cli", "run", status="done", details={"exit_code": 0})
+
+
 def make_case(root: Path, name: str = "case-a", *, finished: bool = True, with_db: bool = True) -> Path:
     case_dir = (Path(root) / name)
     case_dir.mkdir(parents=True, exist_ok=True)

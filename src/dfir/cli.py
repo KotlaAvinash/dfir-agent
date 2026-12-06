@@ -1043,7 +1043,14 @@ def console(
     from dfir.console.server import serve
 
     config = Path(config) if config is not None else _doctor.default_config_dir()
-    root = cases_dir if cases_dir is not None else default_cases_root(load_settings(config / "settings.yaml"))
+    if cases_dir is not None:
+        root = cases_dir
+    else:
+        settings_path = config / "settings.yaml"
+        try:
+            root = default_cases_root(load_settings(settings_path))
+        except Exception as e:  # noqa: BLE001 - missing or corrupt settings: one line, not a traceback
+            raise _fail(f"cannot load {settings_path}: {' '.join(str(e).split()) or type(e).__name__}")
     serve(root.resolve(), port=port, open_browser=not no_browser, config=config)
 
 

@@ -99,6 +99,19 @@ def _finding_row(row, rec_ts: dict[int, str]) -> dict:
 _FINDING_COLS = "id, agent, title, severity, confidence, mitre, narrative, event_ids, status, verify_note"
 
 
+def _source_file_sql(con) -> str:
+    """``source_file`` came later (ALTER ... ADD COLUMN); a case DB from before it has none."""
+    n = con.execute("SELECT count(*) FROM duckdb_columns() WHERE table_name = ? AND column_name = ?",
+                    ["events", "source_file"]).fetchone()[0]
+    return "source_file" if n else "NULL AS source_file"
+
+
+def short_reason(exc: BaseException, limit: int = 200) -> str:
+    """One line of a DuckDB error, for an API detail."""
+    text = " ".join(str(exc).split()) or type(exc).__name__
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
 def findings(case_dir, records: list[dict]) -> list[dict]:
     with connect(case_dir) as con:
         if con is None:
@@ -134,7 +147,7 @@ def finding_detail(case_dir, records: list[dict], fid: str) -> dict | None:
         found: dict[int, dict] = {}
         if ids:
             ev = con.execute(
-                f"SELECT id, {_TS_SQL}, host, user, artifact, event_type, message, raw_ref, source_file "
+                f"SELECT id, {_TS_SQL}, host, user, artifact, event_type, message, raw_ref, {_source_file_sql(con)} "
                 "FROM events WHERE id IN (SELECT unnest(?::BIGINT[]))", [ids]).fetchall()
             for e in ev:
                 found[int(e[0])] = {"event_id": int(e[0]), "ts_utc": e[1], "host": e[2], "user": e[3],
@@ -190,7 +203,7 @@ def timeline(case_dir, *, from_=None, to=None, host=None, user=None, artifact=No
             return {"rows": [], "page": page, "page_size": page_size, "total": 0}
         total = con.execute(f"SELECT count(*) FROM events {clause}", params).fetchone()[0]
         rows = con.execute(
-            f"SELECT id, {_TS_SQL}, host, \"user\", artifact, event_type, message, raw_ref, source_file "
+            f"SELECT id, {_TS_SQL}, host, \"user\", artifact, event_type, message, raw_ref, {_source_file_sql(con)} "
             f"FROM events {clause} ORDER BY ts_utc NULLS LAST, id LIMIT ? OFFSET ?",
             params + [page_size, (page - 1) * page_size]).fetchall()
         cited: dict[int, list[str]] = {}

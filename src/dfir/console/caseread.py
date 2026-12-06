@@ -120,13 +120,48 @@ def open_question_count(questions: list[dict]) -> int:
 
 
 # -- safe downloads -------------------------------------------------------------
+_BASE_CACHE: dict[str, str] = {}
+_BASE_CACHE_MAX = 256
+
+
+def _resolved_base(case_dir: Path) -> str | None:
+    """``case_dir`` resolved, cached by its absolute spelling (resolve opens a handle on Windows)."""
+    key = os.path.abspath(str(case_dir))
+    hit = _BASE_CACHE.get(key)
+    if hit is None:
+        try:
+            hit = str(Path(key).resolve())
+        except (OSError, RuntimeError):
+            return None
+        if len(_BASE_CACHE) >= _BASE_CACHE_MAX:
+            _BASE_CACHE.clear()
+        _BASE_CACHE[key] = hit
+    return hit
+
+
+def _under(base: str, target: str) -> str | None:
+    nb = os.path.normcase(base).rstrip(os.sep)
+    nt = os.path.normcase(target)
+    if not nt.startswith(nb + os.sep):
+        return None
+    rel = target[len(nb) + 1:]
+    return rel.replace(os.sep, "/") if rel else None
+
+
 def case_rel(case_dir: Path, abs_path: str | Path) -> str | None:
     """POSIX path of ``abs_path`` relative to ``case_dir``, or None when it is not under it.
 
-    Both sides are resolved so relative, symlinked and 8.3-short-name case dirs still match.
+    An absolute path without ``..`` that already starts with the case dir (as given, or resolved)
+    matches by string prefix, without touching the file. Anything else has both sides resolved, so
+    relative, symlinked and 8.3-short-name case dirs still match.
     """
     if not str(abs_path):
         return None
+    p = Path(abs_path)
+    if p.is_absolute() and ".." not in p.parts:
+        for base in (os.path.abspath(str(case_dir)), _resolved_base(case_dir)):
+            if base and (rel := _under(base, str(p))):
+                return rel
     try:
         base = Path(case_dir).resolve()
         target = Path(abs_path).resolve()
@@ -198,7 +233,13 @@ def phase_log(case_dir: Path, phase: str, offset: int | None) -> dict | None:
     rel = f"logs/{PHASE_DIRS[phase]}/phase.log"
     empty = {"path": rel, "size": 0, "offset": 0, "next_offset": 0, "text": "", "truncated": False}
     try:
-        fh = log_path.open("rb")
+        real = log_path.resolve()
+    except (OSError, RuntimeError):
+        return {"phase": phase, "files": files, "log": empty}
+    if case_rel(case_dir, real) is None:  # a link out of the case folder: treat it as missing
+        return {"phase": phase, "files": files, "log": empty}
+    try:
+        fh = real.open("rb")
     except OSError:
         return {"phase": phase, "files": files, "log": empty}
     with fh:

@@ -108,7 +108,8 @@ def test_item_without_playbook_has_no_steps(env):
 
 
 _GROUP_STEPS = ["dissect_evtx", "dissect_execution", "dissect_persistence", "dissect_accounts",
-                "dissect_filesystem", "dissect_browser"]
+                "dissect_filesystem", "dissect_browser", "dissect_mft", "dissect_usnjrnl",
+                "dissect_registry_activity", "dissect_defender", "dissect_sru"]
 
 
 def test_default_playbook_loads():

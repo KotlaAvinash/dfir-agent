@@ -77,6 +77,70 @@ def test_message_truncated_to_8_fields():
     assert len(r["extra"]) == 12 + 1
 
 
+def test_new_windows_records_map():
+    dt1, dt2 = datetime(2024, 3, 1, 10), datetime(2024, 3, 2, 11)
+    sb = record_to_row({"ts_mtime": None, "ts_atime": dt1, "regf_mtime": dt2, "path": "C:\\x",
+                        "username": "bob", "regf_hive_path": "sysvol/users/bob/ntuser.dat"},
+                       "shellbags", "E1", "H")
+    assert sb["ts_utc"] == "2024-03-01T10:00:00+00:00" and sb["user"] == "bob"
+    assert sb["source_file"] == "sysvol/users/bob/ntuser.dat"
+    us = record_to_row({"ts": dt1, "usn": 0, "path": "c:/a.txt", "reason": "FILE_CREATE",
+                        "source": "DATA_MANAGEMENT"}, "usnjrnl", "E1", "H")
+    assert us["raw_ref"].endswith("#0") and us["source_file"] == "c:/a.txt"
+    mp = record_to_row({"ts": dt1, "source_log": "sysvol/programdata/x/MPLog-1.log", "threat": "x"},
+                       "defender.mplog", "E1", "H")
+    assert mp["source_file"] == "sysvol/programdata/x/MPLog-1.log"
+
+
+def test_message_field_record_message():
+    r = record_to_row({"ts": datetime(2024, 3, 1), "service": "sshd", "pid": 42,
+                       "message": "Accepted password for bob from 192.0.2.7",
+                       "source": "/var/log/auth.log"}, "authlog", "E1", "H")
+    assert r["message"] == "authlog: sshd[42]: Accepted password for bob from 192.0.2.7"
+    assert r["pid"] == 42 and r["source_file"] == "/var/log/auth.log"
+    r = record_to_row({"ts": datetime(2024, 3, 1), "service": "cron", "message": "job ran"},
+                      "syslog", "E1", "H")
+    assert r["message"] == "syslog: cron: job ran"
+
+
+def test_src_ip_from_utmp():
+    dt = datetime(2024, 3, 1)
+    r = record_to_row({"ts": dt, "ut_user": "bob", "ut_addr": "192.0.2.9", "ut_host": "x"},
+                      "wtmp", "E1", "H")
+    assert r["user"] == "bob" and r["src_ip"] == "192.0.2.9"
+    r = record_to_row({"ts": dt, "ut_user": "bob", "ut_addr": "not-an-ip", "ut_host": "198.51.100.1"},
+                      "wtmp", "E1", "H")
+    assert r["src_ip"] == "198.51.100.1"
+
+
+def test_default_plugin_names_exist_in_installed_dissect():
+    from dissect.target import plugin
+    known = set()
+    for d in plugin.plugins():
+        for e in d.exports:
+            known.add(f"{d.namespace}.{e}" if d.namespace else e)
+    from dissect.target.plugins.os.windows._os import WindowsPlugin
+    known.update(WindowsPlugin.__exports__)  # OS-plugin exports such as users
+    groups = Settings(workers=1, tools={}).dissect_plugin_groups
+    missing = [p for ps in groups.values() for p in ps if p not in known]
+    assert not missing, missing
+    assert {"mft", "usnjrnl", "registry_activity", "defender", "sru"} <= set(groups)
+
+
+def test_mft_runs_with_macb_aggregation(tmp_path, monkeypatch):
+    calls = []
+
+    def mft(**kw):
+        calls.append(kw)
+        yield _Rec({"ts": datetime(2024, 1, 1), "path": "c:/a.txt", "macb": "M.C."})
+
+    item, ctx = _setup(tmp_path, {"mft.records": mft}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert calls == [{"macb": True}]
+    assert out.status == "done"
+    assert len(out.rows_file.read_text(encoding="utf-8").splitlines()) == 1
+
+
 # ---- run() control flow with a fake target ----
 
 class _P:
@@ -140,7 +204,7 @@ class _FakeTarget:
         spec = self.plugins[name]
         if spec == "unsupported":
             raise UnsupportedPluginError("nope")
-        return object(), lambda: spec()
+        return object(), lambda **kw: spec(**kw)
 
 
 def _gen_ok():

@@ -3,6 +3,7 @@ EVTX extraction for Hayabusa (dissect_evtx_extract, a separate early step)."""
 from __future__ import annotations
 
 import importlib.metadata
+import ipaddress
 import json
 import math
 import time
@@ -17,7 +18,12 @@ from dfir.intake.manifest import EvidenceItem
 from dfir.pipeline.base import StepContext, StepOutput, register
 from dfir.store.artifacts import copy_hashed, stat_times, write_index_part
 
-_USER_KEYS = ("username", "user", "user_id")
+_USER_KEYS = ("username", "user", "user_id", "ut_user", "requested_by_user")
+_REF_KEYS = ("record_id", "offset", "usn", "segment", "order", "index")
+_IP_KEYS = ("remote_ip", "ut_addr", "ut_host")
+# Dissect's MACB aggregation: one row per distinct (path, timestamp) with a macb flag string over
+# $SI/$FN, instead of up to 8 rows per file name.
+PLUGIN_KWARGS: dict[str, dict] = {"mft.records": {"macb": True}}
 _PATH_KEYS = ("path", "target_path", "filename", "source")
 _MSG_SKIP = {"hostname", "domain"}
 _MAX_MSG_FIELDS = 8
@@ -79,14 +85,41 @@ def record_to_row(rec: dict, plugin: str, evidence_id: str, host: str) -> dict:
 
     user = _first(rec, _USER_KEYS)
     obj = _first(rec, _PATH_KEYS)
-    shown = [(k, v) for k, v in rec.items()
-             if not k.startswith("_") and v is not None and k not in _MSG_SKIP]
-    message = f"{plugin}: " + " ".join(
-        f"{k}={_json_safe(v)}" for k, v in shown[:_MAX_MSG_FIELDS])
+    msg_field = rec.get("message")
+    if isinstance(msg_field, str) and msg_field:
+        svc, spid = _first(rec, ("service", "syslog_identifier")), _first(rec, ("pid", "syslog_pid"))
+        prefix = ""
+        if svc is not None:
+            prefix = f"{svc}[{spid}]: " if spid is not None else f"{svc}: "
+        message = f"{plugin}: {prefix}{msg_field}"
+    else:
+        shown = [(k, v) for k, v in rec.items()
+                 if not k.startswith("_") and v is not None and k not in _MSG_SKIP]
+        message = f"{plugin}: " + " ".join(
+            f"{k}={_json_safe(v)}" for k, v in shown[:_MAX_MSG_FIELDS])
     extra = {k: _json_safe(v) for k, v in rec.items()
              if not k.startswith("_") or k == "_source"}
-    src = rec.get("_source") or rec.get("path") or ""
-    ref = rec.get("record_id") or rec.get("offset") or ""
+    src = _first(rec, ("_source", "source_log", "regf_hive_path")) or ""
+    if not src:
+        s = rec.get("source")
+        src = s if isinstance(s, str) and ("/" in s or "\\" in s) else (rec.get("path") or "")
+    ref = ""
+    for k in _REF_KEYS:
+        v = rec.get(k)
+        if v is not None and v != "":
+            ref = v
+            break
+    src_ip = None
+    for k in _IP_KEYS:
+        v = rec.get(k)
+        if v in (None, ""):
+            continue
+        try:
+            ipaddress.ip_address(str(v))
+        except ValueError:
+            continue
+        src_ip = str(v)
+        break
     return {
         "kind": "event",
         "ts_utc": ts_utc,
@@ -98,7 +131,7 @@ def record_to_row(rec: dict, plugin: str, evidence_id: str, host: str) -> dict:
         "process": rec.get("name") if plugin == "prefetch" and rec.get("name") else None,
         "pid": _int_or_none(rec.get("pid")),
         "parent_process": None,
-        "src_ip": None,
+        "src_ip": src_ip,
         "dst_ip": None,
         "object_path": None if obj is None else str(obj),
         "action": None,
@@ -113,7 +146,7 @@ def _call_plugin(target, name: str):
     p, func = target.get_function(name)
     if isinstance(func, property):
         return func.__get__(p)
-    return func()
+    return func(**PLUGIN_KWARGS.get(name, {}))
 
 
 def _safe_name(raw: str, dest: Path, used: set[str]) -> str | None:

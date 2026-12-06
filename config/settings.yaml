@@ -13,6 +13,11 @@ tools:
 #   accounts: [users]
 #   filesystem: [lnk]
 #   browser: [browser.history]
+#   mft: [mft.records]
+#   usnjrnl: [usnjrnl]
+#   registry_activity: [shellbags, userassist, bam, recentfilecache, mru.opensave, mru.lastvisited, mru.recentdocs, mru.run, mru.acmru, mru.mstsc, mru.networkdrive, mru.msoffice]
+#   defender: [defender.evtx, defender.quarantine, defender.exclusions, defender.mplog, defender.mpcmdrun]
+#   sru: [sru.application, sru.network_data, sru.network_connectivity]
 # sql_row_cap: 200
 # tool_output_chars: 20000
 # agent_max_steps: 60
@@ -72,6 +77,14 @@ tools:
 #   recyclebin: filesystem
 #   browser: browser
 #   registry: registry
+#   shellbags: filesystem
+#   userassist: execution
+#   recentfilecache: execution
+#   mru: registry
+#   defender: edr
+#   sru: execution
+#   sru.network_data: network
+#   sru.network_connectivity: network
 # Category -> family (the group an examiner picks a specialist for)
 # category_families:
 #   eventlogs: eventlogs

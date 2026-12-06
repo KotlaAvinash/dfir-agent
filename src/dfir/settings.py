@@ -34,6 +34,14 @@ DEFAULT_DISSECT_PLUGIN_GROUPS = {
     "accounts": ["users"],
     "filesystem": ["lnk"],
     "browser": ["browser.history"],
+    "mft": ["mft.records"],
+    "usnjrnl": ["usnjrnl"],
+    "registry_activity": ["shellbags", "userassist", "bam", "recentfilecache",
+                          "mru.opensave", "mru.lastvisited", "mru.recentdocs", "mru.run",
+                          "mru.acmru", "mru.mstsc", "mru.networkdrive", "mru.msoffice"],
+    "defender": ["defender.evtx", "defender.quarantine", "defender.exclusions",
+                 "defender.mplog", "defender.mpcmdrun"],
+    "sru": ["sru.application", "sru.network_data", "sru.network_connectivity"],
 }
 
 
@@ -99,6 +107,9 @@ DEFAULT_ARTIFACT_CATEGORIES = {
     "mft": "filesystem", "usnjrnl": "filesystem", "lnk": "filesystem", "jumplist": "filesystem",
     "recyclebin": "filesystem",
     "browser": "browser", "registry": "registry",
+    "shellbags": "filesystem", "userassist": "execution", "recentfilecache": "execution",
+    "mru": "registry", "defender": "edr", "sru": "execution",
+    "sru.network_data": "network", "sru.network_connectivity": "network",
 }
 DEFAULT_CATEGORY_FAMILIES = {
     "eventlogs": "eventlogs",

@@ -165,7 +165,37 @@ export interface Hypothesis {
 }
 
 /** As written by the manifest; progress through the phases is derived from the activity log. */
-export type EvidenceStatus = "pending" | "unsupported" | "encrypted";
+export type EvidenceStatus =
+  | "pending"
+  | "unsupported"
+  | "encrypted"
+  | "attached"
+  | "merged"
+  | "listed"
+  | "unpacked"
+  | "missing";
+
+export interface PhaseLogFile {
+  path: string;
+  name: string;
+  size_bytes: number;
+  kind: "phase_log" | "phase_jsonl" | "tool_log" | "agent_log";
+}
+
+export interface PhaseLogChunk {
+  path: string;
+  size: number;
+  offset: number;
+  next_offset: number;
+  text: string;
+  truncated: boolean;
+}
+
+export interface PhaseLogResponse {
+  phase: PhaseName;
+  files: PhaseLogFile[];
+  log: PhaseLogChunk;
+}
 
 export type LogStatus = "identified" | "tentative" | "unknown";
 

@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildFixtureCases, FIXTURE_CASE_ID, LEGACY_CASE_ID } from "../../../mock/fixture-case";
-import type { ActivityRecord, CaseDetail, CaseSummary, ConnectionState, TrailEntry } from "../../api/types";
+import type { ActivityRecord, CaseDetail, CaseSummary, ConnectionState, PhaseName, TrailEntry } from "../../api/types";
 
 const cases = buildFixtureCases();
 const fx = cases[FIXTURE_CASE_ID];
@@ -22,6 +22,7 @@ vi.mock("../../api/client", async (importOriginal) => {
     getCustody: vi.fn(),
     getTrail: vi.fn(),
     getFileText: vi.fn(),
+    getPhaseLog: vi.fn(),
   };
 });
 vi.mock("../../api/sse", () => ({ subscribeActivity: vi.fn() }));
@@ -33,7 +34,9 @@ import {
   getCustody,
   getEvidence,
   getFileText,
+  fileUrl,
   getFindings,
+  getPhaseLog,
   getQuestions,
   getSteps,
   getTrail,
@@ -41,7 +44,7 @@ import {
 } from "../../api/client";
 import { subscribeActivity } from "../../api/sse";
 import { App } from "../../App";
-import { commandLine, shellWord, toCaseRelative } from "./common";
+import { commandLine, shellWord, StatusPill, toCaseRelative } from "./common";
 
 let push: (r: ActivityRecord) => void = () => {};
 let setConn: (s: ConnectionState) => void = () => {};
@@ -94,6 +97,11 @@ beforeEach(() => {
     const entries = rest.slice(0, 20);
     return { entries, next_after: rest.length > entries.length ? entries[entries.length - 1].index : null };
   });
+  vi.mocked(getPhaseLog).mockImplementation(async (_id: string, phase: string) => ({
+    phase: phase as PhaseName,
+    files: [],
+    log: { path: `logs/${phase}/phase.log`, size: 0, offset: 0, next_offset: 0, text: "", truncated: false },
+  }));
   vi.mocked(getFileText).mockResolvedValue("# Incident report\n\nThe intruder persisted via a Run key.\n");
   vi.mocked(subscribeActivity).mockImplementation((_id, _seq, onRecord, onState) => {
     push = onRecord;
@@ -706,5 +714,66 @@ describe("empty strings from the real log", () => {
     await userEvent.click(within(bar).getByRole("button", { name: /activity log/i }));
     const table = await screen.findByRole("table", { name: "Activity log" });
     expect(within(table).getByText("hayabusa exited 2")).toBeInTheDocument();
+  });
+});
+
+describe("log links and evidence status values", () => {
+  it("listed and unpacked are neutral, missing warns", () => {
+    const cls = (s: string) => {
+      const { container, unmount } = render(<StatusPill status={s} />);
+      const c = container.querySelector(".pill")!.className;
+      unmount();
+      return c;
+    };
+    expect(cls("listed")).toBe("pill q");
+    expect(cls("unpacked")).toBe("pill q");
+    expect(cls("attached")).toBe("pill q");
+    expect(cls("merged")).toBe("pill q");
+    expect(cls("missing")).toBe("pill warn");
+  });
+
+  it("says why a missing item is missing, like encrypted and unsupported", async () => {
+    vi.mocked(getEvidence).mockResolvedValue([
+      { ...structuredClone(fx.evidence[0]), evidence_id: "E010", label: "gone.E01", status: "missing", notes: [] },
+    ]);
+    await openPhase(/identification/i);
+    const table = await screen.findByRole("table", { name: /evidence/i });
+    expect(within(table).getByText("E010").closest("tr")).toHaveTextContent(/no reason recorded/i);
+  });
+
+  it("tool log link in step drawer", async () => {
+    await openPhase(/examination/i);
+    const table = await screen.findByRole("table", { name: /tool runs/i });
+    const step = fx.steps.find((s) => s.log_path)!;
+    const row = within(table).getAllByRole("row").find((r) => r.textContent?.includes(step.error ?? step.action))!;
+    await userEvent.click(row);
+    const drawer = await screen.findByRole("complementary", { name: /details/i });
+    const a = within(drawer).getByRole("link", { name: /tool log/i });
+    expect(a).toHaveAttribute("href", fileUrl(FIXTURE_CASE_ID, step.log_path!));
+    expect(a).toHaveAttribute("download");
+  });
+
+  it("agent log link", async () => {
+    const agents = structuredClone(fx.agents);
+    agents[0].log_path = "logs/4-analysis/agents/lead.log";
+    vi.mocked(getAgents).mockResolvedValue(agents);
+    await openPhase(/analysis/i);
+    const list = await screen.findByLabelText("Agents");
+    const card = within(list).getByText(agents[0].name).closest("li")!;
+    const href = fileUrl(FIXTURE_CASE_ID, "logs/4-analysis/agents/lead.log");
+    expect(within(card).getByRole("link", { name: /agent log/i })).toHaveAttribute("href", href);
+    await userEvent.click(within(card).getByRole("button", { name: agents[0].name }));
+    const drawer = await screen.findByRole("complementary", { name: /details/i });
+    expect(within(drawer).getByRole("link", { name: /agent log/i })).toHaveAttribute("href", href);
+  });
+
+  it("mounts the phase log panel on every phase screen", async () => {
+    await openPhase(/identification/i);
+    expect(await screen.findByRole("heading", { name: "Phase log" })).toBeInTheDocument();
+    await openPhase(/examination/i, false);
+    expect(await screen.findByRole("heading", { name: "Phase log" })).toBeInTheDocument();
+    expect(vi.mocked(getPhaseLog).mock.calls.map((c) => c[1])).toEqual(
+      expect.arrayContaining(["identification", "examination"]),
+    );
   });
 });

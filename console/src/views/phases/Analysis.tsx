@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { getActivity, getAgents, getTrail } from "../../api/client";
+import { fileUrl, getActivity, getAgents, getTrail } from "../../api/client";
 import type { ActivityRecord, Agent, TrailEntry } from "../../api/types";
 import { highestSeq, mergeRecords, recordText } from "../../live/records";
 import { useCase } from "../../shell/CaseContext";
 import { LiveFeed } from "../Feed";
+import { PhaseLog } from "./PhaseLog";
 import { NoLog, PhaseHeader, Section, StatusPill, useResource } from "./common";
 
 /** Most agent records kept in the feed list (newest first, the list scrolls). */
@@ -20,6 +21,15 @@ function TrailItem({ e }: { e: TrailEntry }) {
       <div className="wrap">{e.text}</div>
       {e.args && <pre>{JSON.stringify(e.args, null, 2)}</pre>}
     </li>
+  );
+}
+
+function AgentLogLink({ caseId, agent }: { caseId: string; agent: Agent }) {
+  if (!agent.log_path) return null;
+  return (
+    <a href={fileUrl(caseId, agent.log_path)} download aria-label="Download agent log" onClick={(e) => e.stopPropagation()}>
+      Agent log
+    </a>
   );
 }
 
@@ -81,6 +91,14 @@ export function TrailBody({ caseId, agent }: { caseId: string; agent: Agent }) {
               {agent.step_budget !== null ? `/${agent.step_budget}` : ""}
             </td>
           </tr>
+          {agent.log_path && (
+            <tr>
+              <th scope="row">Agent log</th>
+              <td>
+                <AgentLogLink caseId={caseId} agent={agent} />
+              </td>
+            </tr>
+          )}
         </tbody>
       </table>
       <h3 className="hint">Reasoning trail and tool calls</h3>
@@ -172,6 +190,11 @@ export function Analysis() {
                       </div>
                       <div className="hint">{a.role}</div>
                       <div className="hint">{a.model ?? "model unknown"}</div>
+                      {a.log_path && (
+                        <div className="hint">
+                          <AgentLogLink caseId={caseId} agent={a} />
+                        </div>
+                      )}
                       <div>{action ?? "no activity yet"}</div>
                       <div className="hint">
                         {a.steps_used}
@@ -214,6 +237,7 @@ export function Analysis() {
           </div>
         </>
       )}
+      <PhaseLog phase="analysis" />
     </div>
   );
 }

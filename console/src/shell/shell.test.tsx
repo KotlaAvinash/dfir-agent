@@ -14,10 +14,11 @@ vi.mock("../api/client", () => ({
   getAgents: vi.fn(),
   getFindings: vi.fn(),
   getTimeline: vi.fn(),
+  getPhaseLog: vi.fn(),
 }));
 vi.mock("../api/sse", () => ({ subscribeActivity: vi.fn() }));
 
-import { getActivity, getAgents, getCase, getFindings, getSteps, getTimeline, listCases } from "../api/client";
+import { getActivity, getAgents, getCase, getFindings, getPhaseLog, getSteps, getTimeline, listCases } from "../api/client";
 import { subscribeActivity } from "../api/sse";
 import { App } from "../App";
 
@@ -56,6 +57,11 @@ beforeEach(() => {
   vi.mocked(getAgents).mockResolvedValue([]);
   vi.mocked(getFindings).mockResolvedValue([]);
   vi.mocked(getTimeline).mockResolvedValue({ rows: [], page: 1, page_size: 100, total: 0 });
+  vi.mocked(getPhaseLog).mockImplementation(async (_id, phase) => ({
+    phase,
+    files: [],
+    log: { path: "logs/phase.log", size: 0, offset: 0, next_offset: 0, text: "", truncated: false },
+  }));
   vi.mocked(subscribeActivity).mockImplementation((_id, _seq, onRecord, onState) => {
     push = onRecord;
     setConn = onState;

@@ -2,6 +2,7 @@ import { getCustody, getEvidence } from "../../api/client";
 import type { CustodyRecord, EvidenceItem } from "../../api/types";
 import { useCase } from "../../shell/CaseContext";
 import { baseName, PhaseHeader, Section, useResource } from "./common";
+import { PhaseLog } from "./PhaseLog";
 
 export type AcquisitionState = { label: string; cls: "ok" | "bad" | "q"; detail: string | null };
 
@@ -104,6 +105,7 @@ export function Preservation() {
           )}
         </Section>
       </div>
+      <PhaseLog phase="preservation" />
     </div>
   );
 }

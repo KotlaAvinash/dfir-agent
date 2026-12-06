@@ -9,6 +9,7 @@ import type {
   FindingDetail,
   Finding,
   Agent,
+  PhaseLogResponse,
   Question,
   Step,
   TimelinePage,
@@ -282,6 +283,28 @@ describe("malformed percent-encoding", () => {
   it("answers 400 instead of throwing", () => {
     expect(handleApi(cases, "GET", "/api/cases/%E0%A4%A")?.status).toBe(400);
     expect(handleApi(cases, "GET", `${base}/files/%E0%A4%A`)?.status).toBe(400);
+  });
+});
+
+describe("phase-logs route", () => {
+  it("serves a phase.log built from the fixture records of that phase", () => {
+    const r = get<PhaseLogResponse>(`${base}/phase-logs/examination`);
+    expect(r.status).toBe(200);
+    expect(r.body.phase).toBe("examination");
+    expect(r.body.files.map((f) => f.kind)).toContain("phase_log");
+    const log = r.body.log;
+    expect(log.next_offset).toBe(log.text.length);
+    expect(log.text).toMatch(/^\[\S+ → \S+ \| [^\]]+\] examination · /m);
+    expect(log.text).toMatch(/^ {4}command: /m);
+  });
+  it("answers an offset past the start with only the rest", () => {
+    const all = get<PhaseLogResponse>(`${base}/phase-logs/examination`).body.log;
+    const rest = get<PhaseLogResponse>(`${base}/phase-logs/examination?offset=10`).body.log;
+    expect(rest.offset).toBe(10);
+    expect(rest.text).toBe(all.text.slice(10));
+  });
+  it("404s an unknown phase", () => {
+    expect(handleApi(cases, "GET", `${base}/phase-logs/nonsense`)?.status).toBe(404);
   });
 });
 

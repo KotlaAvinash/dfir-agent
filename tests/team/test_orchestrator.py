@@ -1,0 +1,369 @@
+import hashlib
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from dfir.activity import ActivityLog
+from dfir.case import Case
+from dfir.intake.manifest import EvidenceItem, Manifest
+from dfir.llm.fake import FunctionModel
+from dfir.llm.types import ModelError, ToolCall, Turn
+from dfir.pipeline.runner import StepRecord
+from dfir.settings import Settings
+from dfir.store.loader import load_rows
+from dfir.store.schema import open_agent_store, open_store
+from dfir.team.models import StaticModels
+from dfir.team.orchestrator import run_team
+
+USAGE = {"input_tokens": 10, "output_tokens": 5}
+ROWS = [
+    ("2024-03-01T10:00:00Z", "logon by alice from 203.0.113.5", "203.0.113.5"),
+    ("2024-03-01T10:05:00Z", "service installed on WS01", None),
+]
+GOOD = {"title": "Logon from external address", "severity": "high", "confidence": "medium",
+        "narrative": "alice logged on to WS01 from 203.0.113.5", "event_ids": [1]}
+BAD = {"title": "Service installed by attacker", "severity": "medium", "confidence": "low",
+       "narrative": "a service was installed on WS01", "event_ids": [2]}
+PLAN = {"plan": "Check the logons", "hypotheses": ["H1: external logon"],
+        "tasks": [{"title": "Analyse eventlogs for H1", "detail": "logons", "assigned_role": "specialist-eventlogs"}],
+        "objections_not_adopted": []}
+
+
+@pytest.fixture
+def case(tmp_path):
+    c = Case.open(tmp_path, "c1")
+    c.brief_path.parent.mkdir(parents=True, exist_ok=True)
+    c.brief_path.write_text("Find the intrusion on WS01.", encoding="utf-8")
+    return c
+
+
+@pytest.fixture
+def con(case):
+    c = open_store(case.db_path)
+    f = case.dir / "rows.jsonl"
+    f.write_text("\n".join(json.dumps({"kind": "event", "ts_utc": ts, "artifact": "evtx", "host": "WS01",
+                                       "user": "alice", "message": msg, "src_ip": ip})
+                           for ts, msg, ip in ROWS))
+    load_rows(c, f, "E001", "test")
+    c.execute("UPDATE events SET family = 'eventlogs'")
+    c.close()
+    con = open_agent_store(case.db_path)
+    yield con
+    con.close()
+
+
+def _manifest():
+    return Manifest([EvidenceItem("E001", Path("E001.evtx"), kind="evtx", sha256="ab" * 32, status="listed")])
+
+
+STEPS = [StepRecord("E001", "s1", "done")]
+
+
+def _settings(**team):
+    return Settings(workers=1, tools={}, agent_mode="team", team=team)
+
+
+def _t(text, calls=(), usage=USAGE):
+    return Turn(text, list(calls), "tool_use" if calls else "end", usage)
+
+
+def _first(state) -> str:
+    return state.system.split("\n", 1)[0]
+
+
+def _lead(state, decisions=None, done=True):
+    u = state.user_text or ""
+    if u.startswith("Planning meeting"):
+        return _t("Plan.\n" + json.dumps(PLAN))
+    if u.startswith("Case conference"):
+        return _t(json.dumps({"story": "alice logged on from outside", "reconsider": []}))
+    if u.startswith("The Quality Auditor proposes"):
+        ids = re.findall(r"- (T\d+) \(for ", u)
+        return _t(json.dumps({"decisions": [{"task_id": i, "accept": True, "reason": "ok"} for i in ids],
+                              "done": True}))
+    if u.startswith("Analysis round"):
+        return _t(json.dumps({"decisions": decisions or [], "done": done}))
+    if u.startswith("Executive summary"):
+        return _t("alice logged on to WS01 from an external address.")
+    return _t("ok")
+
+
+def _specialist(state, findings=(GOOD, BAD), usage=USAGE):
+    u = state.user_text or ""
+    if state.step == 1 and u.startswith("Task "):
+        return _t("", [ToolCall(f"p{i}", "propose_finding", dict(f)) for i, f in enumerate(findings)], usage)
+    return _t("Done: proposed findings.")
+
+
+def _voter(state):
+    supported = GOOD["title"] in (state.user_text or "")
+    d = "supported" if supported else "refuted"
+    return _t("Reasoning.\n" + json.dumps({"decision": d, "reason": f"rows say {d}"}))
+
+
+def _auditor(state, propose=None):
+    if state.step == 1 and propose and propose[0] in (state.user_text or ""):
+        return _t("", [ToolCall("a1", "propose_task", propose[1])])
+    return _t(json.dumps({"assessment": "process looks complete", "lessons": []}))
+
+
+def _model(lead=_lead, specialist=_specialist, voter=_voter, auditor=_auditor):
+    def fn(state):
+        first = _first(state)
+        if first.startswith("Role: Lead Analyst"):
+            return lead(state)
+        if first.startswith("Role: Specialist Analyst"):
+            return specialist(state)
+        if first.startswith("Role: Voter"):
+            return voter(state)
+        if first.startswith("Role: Reviewer"):
+            return _t(json.dumps({"position": "uncertain", "argument": "check the rows"}))
+        if first.startswith("Role: Quality Auditor"):
+            return auditor(state)
+        return _t("nothing to add")
+    return FunctionModel(fn)
+
+
+def _models(model):
+    return StaticModels(default=model, voters=[model])
+
+
+def _status(con, fid):
+    return con.execute("SELECT status, confidence, verify_note FROM findings WHERE id = ?", [fid]).fetchone()
+
+
+def _lines(p: Path) -> list[dict]:
+    return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
+
+
+REC = ("06_analysis", "agents", "team", "records")
+
+
+def _rec(case, name):
+    return _lines(case.dir.joinpath(*REC, f"{name}.jsonl"))
+
+
+def _summary_path(case):
+    return case.agents_dir / "team" / "summary.md"
+
+
+# ------------------------------------------------------------------ lifecycle
+
+def test_run_team_full_lifecycle_scripted(case, con, tmp_path):
+    act = ActivityLog(case.dir, "run1")
+    model = _model()
+    res = run_team(case, _manifest(), STEPS, con, _models(model), _settings(), activity=act,
+                   lessons_dir=tmp_path / "lessons")
+    assert res.status == "done", res
+    assert res.error == ""
+    assert _status(con, 1)[:2] == ("draft", "high")
+    assert _status(con, 2)[0] == "rejected"
+    decisions = _rec(case, "decisions")
+    # one plan decision (planning meeting) and one decision per debated finding
+    assert [d["subject"] for d in decisions] == ["plan", "F1", "F2"]
+    assert [d["decision"]["outcome"] for d in decisions[1:]] == ["supported", "refuted"]
+    assert len(_rec(case, "votes")) == 6
+    for phase in ("identification", "preservation", "examination", "analysis"):
+        assert (case.analysis_dir / "qa" / f"{phase}.md").is_file()
+    summary = _summary_path(case)
+    assert summary.is_file() and summary.read_text(encoding="utf-8") == res.final_text
+    text = res.final_text
+    for h in ("## Executive summary", "## Team", "## Decisions", "## Unreviewed findings",
+              "## Contested findings", "## Quality gates", "## Spend", "## Limitations"):
+        assert h in text
+    assert "alice logged on to WS01 from an external address." in text
+    assert "| F1 | Logon from external address | supported | high | 3/3 supported |" in text
+    assert "06_analysis/qa/analysis.md" in text
+    tasks = {t["id"]: t for t in _rec(case, "tasks")}
+    assert tasks["T1"]["status"] == "done" and tasks["T1"]["assigned_role"] == "specialist-eventlogs"
+    role_runs = [n for n in _rec(case, "events") if n["kind"] == "role_run"]
+    assert res.steps == sum(n["steps"] for n in role_runs) and res.steps > 0
+    recs = [json.loads(x) for x in act.master_path.read_text(encoding="utf-8").splitlines()]
+    written = [r for r in recs if r["kind"] == "artifact_written"]
+    actions = {r["action"] for r in written}
+    assert {"summary", "records", "transcripts", "qa_notes"} <= actions
+    assert sum(1 for r in written if r["action"] == "transcripts") == 1
+    for r in written:
+        for o in r["outputs"]:
+            data = Path(o["path"]).read_bytes()
+            assert o["sha256"] == hashlib.sha256(data).hexdigest()
+            assert o["md5"] == hashlib.md5(data).hexdigest()
+    summ = next(r for r in written if r["action"] == "summary")
+    assert Path(summ["outputs"][0]["path"]) == summary.resolve()
+
+
+def test_summary_model_text_cannot_add_headings(case, con, tmp_path):
+    def lead(state):
+        if (state.user_text or "").startswith("Executive summary"):
+            return _t("ok\n# Forged heading\n```\n## Forged too")
+        return _lead(state)
+    bad = dict(GOOD, title="Logon | from\n# external address")
+    res = run_team(case, _manifest(), STEPS, con,
+                   _models(_model(lead=lead, specialist=lambda s: _specialist(s, (bad,)))), _settings())
+    text = res.final_text
+    # the Lead's text stays inside one fence it cannot close
+    assert "## Executive summary\n\n```\nok\n# Forged heading\n'''\n## Forged too\n```\n" in text
+    # titles are collapsed into one escaped table cell
+    assert "| F1 | Logon \\| from # external address | refuted |" in text
+    headings = [ln for ln in text.splitlines() if ln.startswith("#")]
+    assert not any("external address" in h for h in headings)
+
+
+def test_run_team_stops_new_work_when_budget_exhausted(case, con, tmp_path):
+    model = _model()
+    res = run_team(case, _manifest(), STEPS, con, _models(model), _settings(token_limit=1))
+    assert res.status == "max_steps"
+    assert "cost limit reached" in res.final_text and "cost limit reached" in res.error
+    # the Evidence Officer's run exhausted the budget: nothing else was started
+    assert len(model.conversations) == 1
+    assert _first(model.conversations[0]) == "Role: Evidence Officer"
+    assert _summary_path(case).read_text(encoding="utf-8") == res.final_text
+
+
+def test_undebated_proposals_become_unreviewed(case, con, tmp_path):
+    huge = {"input_tokens": 10, "output_tokens": 10_000_000}
+    model = _model(specialist=lambda s: _specialist(s, usage=huge))
+    res = run_team(case, _manifest(), STEPS, con, _models(model), _settings())
+    assert res.status == "max_steps"
+    for fid in (1, 2):
+        status, _, note = _status(con, fid)
+        assert status == "unreviewed" and note == "not debated: cost limit reached"
+    assert _rec(case, "votes") == []
+    assert [d["subject"] for d in _rec(case, "decisions")] == ["plan"]
+    section = res.final_text.split("## Unreviewed findings", 1)[1].split("\n## ", 1)[0]
+    assert "F1" in section and "F2" in section and "cost limit reached" in section
+
+
+def test_debate_failure_leaves_finding_unreviewed_and_run_continues(case, con, monkeypatch):
+    from dfir.team import orchestrator
+
+    def boom(env, p):
+        raise RuntimeError("debate broke")
+    monkeypatch.setattr(orchestrator, "run_debate", boom)
+    res = run_team(case, _manifest(), STEPS, con, _models(_model()), _settings())
+    assert res.status == "max_steps"
+    assert _status(con, 1)[0] == "unreviewed" and _status(con, 1)[2].startswith("not debated: debate failed")
+    assert "debate of F1 failed: RuntimeError: debate broke" in res.final_text
+    assert _summary_path(case).is_file()
+
+
+def test_task_for_missing_role_blocked_and_run_continues(case, con):
+    plan = dict(PLAN, tasks=PLAN["tasks"] + [{"title": "Browser history", "detail": "",
+                                              "assigned_role": "specialist-browser"}])
+
+    def lead(state):
+        if (state.user_text or "").startswith("Planning meeting"):
+            return _t(json.dumps(plan))
+        return _lead(state)
+    res = run_team(case, _manifest(), STEPS, con, _models(_model(lead=lead)), _settings())
+    assert res.status == "done"
+    tasks = {t["id"]: t for t in _rec(case, "tasks")}
+    assert tasks["T2"]["assigned_role"] == "specialist-browser" and tasks["T2"]["status"] == "blocked"
+    assert tasks["T1"]["status"] == "done"
+    assert _status(con, 1)[0] == "draft"
+
+
+def test_lead_model_error_returns_model_error_without_raising(case, con):
+    ok = _model()
+    boom = FunctionModel(lambda s: ModelError("lead provider down"))
+    models = StaticModels({"lead": boom, **{r: ok for r in (
+        "evidence_officer", "examiner", "specialist", "researcher", "reviewer", "quality_auditor",
+        "report_writer", "correlation_analyst", "malware_analyst")}}, voters=[ok])
+    res = run_team(case, _manifest(), STEPS, con, models, _settings())
+    assert res.status == "model_error"
+    assert "lead provider down" in res.error
+    assert boom.conversations  # the Lead was asked
+    assert _summary_path(case).read_text(encoding="utf-8") == res.final_text
+    # the default plan ran the specialist; its findings were debated by the other roles
+    assert _status(con, 1)[:2] == ("draft", "high")
+
+
+def test_examiner_task_blocked_with_reason(case, con):
+    propose = ("identification phase", {"title": "Run EZ tools on the hives", "detail": "registry",
+                                        "assigned_role": "examiner"})
+    model = _model(auditor=lambda s: _auditor(s, propose))
+    res = run_team(case, _manifest(), STEPS, con, _models(model), _settings())
+    tasks = {t["id"]: t for t in _rec(case, "tasks")}
+    ex = [t for t in tasks.values() if t["assigned_role"] == "examiner"]
+    assert len(ex) == 1
+    assert ex[0]["status"] == "blocked" and ex[0]["reason"] == "not available in this version"
+    assert not [c for c in model.conversations if _first(c) == "Role: Examiner"]
+    assert res.status == "done"
+
+
+def test_lead_round_decisions_and_follow_up_round(case, con):
+    """The Lead accepts a specialist's proposed task in round 1; it runs in round 2."""
+    def specialist(state):
+        u = state.user_text or ""
+        if state.step == 1 and u.startswith("Task T1"):
+            return _t("", [ToolCall("p0", "propose_finding", dict(GOOD)),
+                           ToolCall("p1", "propose_task", {"title": "Check service creation",
+                                                           "detail": "event 2",
+                                                           "assigned_role": "specialist-eventlogs"})])
+        return _t("Done.")
+
+    def lead(state):
+        u = state.user_text or ""
+        if u.startswith("Analysis round 1"):
+            return _t("Review.\n" + json.dumps({"decisions": [{"task_id": "T2", "accept": True,
+                                                                "reason": "worth it"}], "done": False}))
+        return _lead(state)
+    model = _model(lead=lead, specialist=specialist)
+    res = run_team(case, _manifest(), STEPS, con, _models(model), _settings())
+    assert res.status == "done"
+    tasks = {t["id"]: t for t in _rec(case, "tasks")}
+    assert tasks["T2"]["status"] == "done" and tasks["T2"]["created_by"].startswith("specialist-eventlogs-")
+    lead_runs = [c for c in model.conversations if _first(c) == "Role: Lead Analyst"
+                 and (c.calls[0]["user_text"] or "").startswith("Analysis round")]
+    assert [c.calls[0]["user_text"].split(" review", 1)[0] for c in lead_runs] == \
+        ["Analysis round 1", "Analysis round 2"]
+
+
+def test_undecided_proposed_task_stays_proposed(case, con):
+    def specialist(state):
+        u = state.user_text or ""
+        if state.step == 1 and u.startswith("Task T1"):
+            return _t("", [ToolCall("p1", "propose_task", {"title": "More", "detail": "",
+                                                           "assigned_role": "specialist-eventlogs"})])
+        return _t("Done.")
+    res = run_team(case, _manifest(), STEPS, con, _models(_model(specialist=specialist)), _settings())
+    tasks = {t["id"]: t for t in _rec(case, "tasks")}
+    assert tasks["T2"]["status"] == "proposed"
+    assert res.status == "done"
+
+
+def test_lead_decisions_json_is_type_checked(case, con):
+    def lead(state):
+        if (state.user_text or "").startswith("Analysis round"):
+            return _t(json.dumps({"decisions": "all", "done": "yes"}))
+        return _lead(state)
+    res = run_team(case, _manifest(), STEPS, con, _models(_model(lead=lead)), _settings(max_rounds=2))
+    assert res.status == "done"  # no open tasks after round 1: the loop ends without a decision
+
+
+def test_correlation_runs_with_supported_findings_in_two_families(case, con):
+    con.execute("UPDATE events SET family = 'edr' WHERE id = 2")
+    good_edr = {"title": "Service by alice", "severity": "medium", "confidence": "medium",
+                "narrative": "service installed on WS01", "event_ids": [2]}
+    plan = dict(PLAN, tasks=PLAN["tasks"] + [{"title": "Analyse edr", "detail": "",
+                                              "assigned_role": "specialist-edr"}])
+
+    def lead(state):
+        if (state.user_text or "").startswith("Planning meeting"):
+            return _t(json.dumps(plan))
+        return _lead(state)
+
+    def specialist(state):
+        if state.step == 1 and (state.user_text or "").startswith("Task "):
+            f = GOOD if "(eventlogs)" in _first(state) else good_edr
+            return _t("", [ToolCall("p", "propose_finding", dict(f))])
+        return _t("Done.")
+
+    def voter(state):
+        return _t(json.dumps({"decision": "supported", "reason": "rows"}))
+    model = _model(lead=lead, specialist=specialist, voter=voter)
+    res = run_team(case, _manifest(), STEPS, con, _models(model), _settings())
+    assert res.status == "done"
+    assert [c for c in model.conversations if _first(c) == "Role: Correlation Analyst"]

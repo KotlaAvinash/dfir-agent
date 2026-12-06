@@ -784,15 +784,24 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             if not n:
                 return AgentResult("skipped", "", 0, "no data loaded")
             fp = _data_fingerprint(con, records, the_case.brief())
-            prev = the_case.load_state("lead")
+            team_mode = settings.agent_mode == "team"
+            state_name = "team" if team_mode else "lead"
+            prev = the_case.load_state(state_name)
             if prev.get("status") == "done" and prev.get("fingerprint") == fp:
                 return AgentResult("skipped", prev.get("final_text", ""), 0,
                                    "lead skipped: no new data since last run")
             rnd = 1 + (con.execute("SELECT coalesce(max(round), 0) FROM findings").fetchone()[0] or 0)
-            res = run_lead(the_case, manifest, records, con, make_router(config), settings, round=rnd,
-                           activity=activity)
-            the_case.save_state("lead", {"status": res.status, "fingerprint": fp, "round": rnd,
-                                         "final_text": res.final_text})
+            if team_mode:
+                from dfir.team import orchestrator
+                from dfir.team.models import RouterModels
+                res = orchestrator.run_team(the_case, manifest, records, con, RouterModels(make_router(config)),
+                                            settings, round=rnd, activity=activity,
+                                            lessons_dir=Path(config) / "lessons")
+            else:
+                res = run_lead(the_case, manifest, records, con, make_router(config), settings, round=rnd,
+                               activity=activity)
+            the_case.save_state(state_name, {"status": res.status, "fingerprint": fp, "round": rnd,
+                                             "final_text": res.final_text})
             return res
 
         begin("analysis")

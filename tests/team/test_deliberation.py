@@ -187,7 +187,7 @@ def test_refuted_finding_rejected_with_basis(case, con):
     env = _env(case, con, StaticModels(default=m))
     fid = _finding(con)
     out = run_debate(env, _proposal(env, fid))
-    assert out.outcome == "refuted" and out.confirmed_by == []
+    assert out.outcome == "refuted" and out.confirmed_by == [] and out.confidence is None
     status, _, note = _status(con, fid)
     assert status == "rejected" and note == "refuted by team vote (3/3 refuted): benign admin logon"
     assert {"instance": "reviewer-1", "role": "reviewer", "position": "disagree",
@@ -264,6 +264,47 @@ def test_budget_exhausted_mid_debate_contested(case, con):
     assert "cost limit reached: no new work started" in env.notes
 
 
+def test_position_json_malformed_falls_back_to_reply_text(case, con):
+    rev = '{"position": "agree", "argument": null}'
+    wit = '{"position": ["for"], "argument": "x"}'
+    m = _router(Reviewer=lambda s: rev, Specialist=lambda s: wit, Voter=lambda s: _vote("supported"))
+    env = _env(case, con, StaticModels(default=m), max_witnesses=1)
+    out = run_debate(env, _proposal(env, _finding(con)))
+    assert out.positions[0]["position"] == "agree" and out.positions[0]["argument"] == rev
+    assert out.positions[1]["position"] == "neutral" and out.positions[1]["argument"] == wit
+    m2 = _router(Reviewer=lambda s: '{"position": "disagree", "argument": 42}', Voter=lambda s: _vote("supported"))
+    env2 = _env(case, con, StaticModels(default=m2), max_witnesses=1)
+    out2 = run_debate(env2, _proposal(env2, _finding(con)))
+    assert out2.positions[0] == {"instance": "reviewer-1", "role": "reviewer", "position": "disagree",
+                                 "argument": '{"position": "disagree", "argument": 42}'}
+
+
+def test_budget_exhausted_by_challenger_stops_before_witnesses_and_vote(case, con):
+    m = _router(Reviewer=lambda s: Turn(json.dumps({"position": "uncertain", "argument": "a"}), [], "end",
+                                        {"input_tokens": 10_000}),
+                Specialist=_witness(), Voter=lambda s: _vote("supported"))
+    env = _env(case, con, StaticModels(default=m), token_limit=5000)
+    fid = _finding(con)
+    out = run_debate(env, _proposal(env, fid))
+    assert (out.outcome, out.reason, out.basis) == ("contested", "cost limit reached", "no vote")
+    assert _status(con, fid)[0] == "contested" and _status(con, fid)[2] == "contested (no vote): cost limit reached"
+    assert _convs(m, "Specialist") == [] and _convs(m, "Voter") == [] and _votes_file(case) == []
+
+
+def test_failed_proposer_answer_blocks_task(case, con):
+    from dfir.llm.types import ModelError
+    votes = iter(["needs_more_work"] * 3 + ["supported", "refuted", "needs_more_work"])
+    m = _router(Reviewer=_reviewer("uncertain"), Specialist=_witness(), Voter=lambda s: _vote(next(votes)))
+    broken = FunctionModel(lambda s: ModelError("proposer down"))
+    env = _env(case, con, StaticModels(by_role={"specialist-eventlogs": broken}, default=m))
+    fid = _finding(con)
+    out = run_debate(env, _proposal(env, fid))
+    assert out.outcome == "contested"
+    [t] = env.board.list()
+    assert t.status == "blocked" and "model_error" in t.reason
+    assert "(no reply: model_error)" in _convs(m, "Reviewer")[1].calls[0]["user_text"]
+
+
 # ------------------------------------------------------------ planning meeting
 
 DRAFT = {"plan": "Look at logons", "hypotheses": ["Initial access via RDP"],
@@ -327,6 +368,25 @@ def test_planning_uses_draft_when_final_unparseable(case, con):
     assert [t.created_by for t in res.tasks] == ["lead-1"]
 
 
+@pytest.mark.parametrize("plan,tasks,hypotheses,objections", [
+    ({"plan": "x", "tasks": 3}, [], [], []),
+    ({"plan": "x", "tasks": True, "hypotheses": "h", "objections_not_adopted": 5}, [], [], []),
+    ({"plan": "x", "tasks": [1, None, {"title": 5, "assigned_role": "specialist-edr"},
+                             {"title": "ok", "assigned_role": None}, {"title": "ok", "assigned_role": ["a"]},
+                             {"title": "Keep", "assigned_role": "specialist-edr", "detail": 7}],
+      "hypotheses": [None, 3, True, "H2: ", " h7 - ", "Real one"],
+      "objections_not_adopted": [{"a": 1}, False, "Kept objection"]},
+     [("Keep", "specialist-edr", "")], ["H1: Real one"], ["Kept objection"]),
+])
+def test_planning_malformed_json_types(case, con, plan, tasks, hypotheses, objections):
+    m = _router(Lead=_lead(final=plan, draft=plan))
+    env = _env(case, con, StaticModels(default=m))
+    res = planning_meeting(env, "brief", "overview")
+    assert res.fallback is False and res.plan == "x"
+    assert [(t.title, t.assigned_role, t.detail) for t in res.tasks] == tasks
+    assert res.hypotheses == hypotheses and res.objections_not_adopted == objections
+
+
 def test_planning_task_for_absent_role_blocked(case, con):
     final = dict(FINAL, tasks=[{"title": "Reverse the binary", "detail": "", "assigned_role": "malware_analyst"}])
     m = _router(Lead=_lead(final=final))
@@ -357,6 +417,9 @@ def test_conference_recheck_and_reconsider(case, con):
     assert outcomes[0].outcome == "rejected" and "failed citation re-check at conference" in outcomes[0].reason
     assert _status(con, a)[0] == "rejected" and "failed citation re-check at conference" in _status(con, a)[2]
     assert outcomes[1].outcome == "contested" and _status(con, b)[0] == "contested"
+    # confidence rule: rejected / contested outcomes carry none; the DB column is left as it was
+    assert outcomes[0].confidence is None and outcomes[1].confidence is None
+    assert _status(con, a)[1] == "medium" and _status(con, b)[1] == "medium"
     assert len(_convs(m, "Voter")) == 3
     table = _convs(m, "Lead")[0].calls[0]["user_text"]
     assert f"| F{b} |" in table and "<evidence_data" in table
@@ -364,6 +427,44 @@ def test_conference_recheck_and_reconsider(case, con):
     assert subjects == [f"F{a}", f"F{b}"]
     msgs = env.records.messages(res.discussion_id)
     assert msgs and msgs[0].role == "lead"
+
+
+def test_reconsider_voters_never_see_earlier_votes(case, con):
+    fid = _finding(con)
+    o = DebateOutcome(fid, "Logon from external address", "supported", "medium", "2/3 supported", None,
+                      "specialist-eventlogs-1", "eventlogs", ["voter-1", "voter-2"],
+                      [{"instance": "voter-3", "model": "m", "decision": "refuted", "reason": "EARLIER-BALLOT-REASON"}],
+                      [{"instance": "reviewer-1", "role": "reviewer", "position": "agree", "argument": "POSITION-ARG"}],
+                      "")
+    m = _router(Lead=lambda s: json.dumps({"story": "s", "reconsider": [fid]}),
+                Voter=lambda s: _vote("supported"))
+    env = _env(case, con, StaticModels(default=m))
+    case_conference(env, [o])
+    voters = _convs(m, "Voter")
+    assert len(voters) == 3
+    for v in voters:
+        text = v.calls[0]["user_text"]
+        assert "POSITION-ARG" in text
+        for leak in ("2/3 supported", "EARLIER-BALLOT-REASON", "voter-1", "voter-3", "Earlier team vote"):
+            assert leak not in text
+
+
+@pytest.mark.parametrize("reply,story", [
+    ({"story": 5, "reconsider": "1"}, ""),
+    ({"story": ["x"], "reconsider": 3}, ""),
+    ({"story": "s", "reconsider": [True, 1.5, None, {"a": 1}, [2], "F{b}"]}, "s"),
+])
+def test_conference_malformed_json_types(case, con, reply, story):
+    b = _finding(con)
+    reply = {k: ([x.format(b=b) if isinstance(x, str) else x for x in v] if isinstance(v, list) else v)
+             for k, v in reply.items()}
+    m = _router(Lead=lambda s: json.dumps(reply), Voter=lambda s: _vote("supported"))
+    env = _env(case, con, StaticModels(default=m))
+    outcomes = [_supported(b, "Logon from external address")]
+    res = case_conference(env, outcomes)
+    assert res.story == story
+    expected = [outcomes[0]] if isinstance(reply["reconsider"], list) else []
+    assert res.reconsidered == expected and outcomes[0].outcome == "supported"
 
 
 def test_conference_unparseable_story_empty(case, con):

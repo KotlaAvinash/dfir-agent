@@ -117,9 +117,12 @@ def _reply_json(text: str, required: tuple[str, ...]) -> dict | None:
 
 def _position(text: str, allowed: tuple[str, ...], default: str) -> tuple[str, str]:
     obj = _reply_json(text, ("position", "argument"))
-    if obj is None or obj.get("position") not in allowed:
-        return default, (text or "").strip()
-    return obj["position"], str(obj["argument"])
+    raw = (text or "").strip()
+    pos = obj.get("position") if obj else None
+    if not isinstance(pos, str) or pos not in allowed:
+        return default, raw
+    arg = obj["argument"]
+    return pos, arg.strip() if isinstance(arg, str) and arg.strip() else raw
 
 
 def _summary(positions: list[dict]) -> str:
@@ -163,8 +166,9 @@ def _claim_block(claim: str, rows: str) -> str:
 # ------------------------------------------------------------------ debate
 
 def _challenge(env: TeamEnv, d: Discussion, claim: str, rows: str, prev: dict | None, reply: str) -> dict:
-    task = ("Debate: you are the challenger of a proposed finding. You see the claim and the rows it cites, "
-            "not the proposer's reasoning.\n\n" + _claim_block(claim, rows))
+    task = ("Debate: you are the challenger of a proposed finding. You see the claim and the rows it cites; "
+            "you never see the proposer's working notes (from round 2 you also see its public reply to the "
+            "previous challenge).\n\n" + _claim_block(claim, rows))
     if prev is not None:
         task += ("\n\nThe previous challenge:\n" + _wrap("challenge", prev["argument"])
                  + "\n\nThe proposer's reply to it:\n" + _wrap("proposer_reply", reply))
@@ -199,9 +203,13 @@ def _answer(env: TeamEnv, d: Discussion, p: Proposal, claim: str, rows: str, sum
             "support, citing event ids.\n\n" + _claim_block(claim, rows)
             + "\n\nThe challenge and the witnesses:\n" + _wrap("debate_summary", summary))
     run = env.run_role(p.role, task)
-    reply = run.result.final_text or f"(no reply: {run.result.status})"
+    if run.result.status == "done" and run.result.final_text.strip():
+        reply = run.result.final_text
+        env.board.complete(t.id, reply[:2000])
+    else:
+        reply = f"(no reply: {run.result.status})"
+        env.board.block(t.id, f"no reply from the proposer ({run.result.status})")
     env.records.add_message(Message(d.id, p.role.name, run.instance, reply, []))
-    env.board.complete(t.id, reply[:2000])
     return reply
 
 
@@ -237,8 +245,17 @@ def run_debate(env: TeamEnv, p: Proposal) -> DebateOutcome:
             stopped = True
             break
         challenge = _challenge(env, d, claim, rows, challenge, reply)
-        wit = [_witness(env, d, w, claim, rows, challenge) for w in witnesses]
-        out.positions += [challenge, *wit]
+        out.positions.append(challenge)
+        wit: list[dict] = []
+        for w in witnesses:
+            if not env.budget_ok():
+                stopped = True
+                break
+            wit.append(_witness(env, d, w, claim, rows, challenge))
+        out.positions += wit
+        if stopped or not env.budget_ok():  # never let an all-abstain vote stand in for the cost stop
+            stopped = True
+            break
         summary = _summary([challenge, *wit])
         tally = cast_votes(env, d.id, VoteQuestion(subject, claim, rows, summary))
         if tally.outcome in ("supported", "refuted") or rnd == env.team.max_debate_rounds:
@@ -261,7 +278,7 @@ def run_debate(env: TeamEnv, p: Proposal) -> DebateOutcome:
             out.confirmed_by.append(challenge["instance"])
         env.con.execute("UPDATE findings SET confidence = ? WHERE id = ?", [tally.confidence, fid])
     elif not stopped and tally is not None and tally.outcome == "refuted":
-        out.outcome, out.confidence = "refuted", tally.confidence
+        out.outcome = "refuted"  # confidence stays None: only supported findings carry a team confidence
         out.reason = next((b.reason for b in tally.ballots if b.decision == "refuted"), "")[:_REASON_MAX]
         note = f"refuted by team vote ({out.basis})" + (f": {out.reason}" if out.reason else "")
         _set_status(env.con, fid, "rejected", note)
@@ -296,13 +313,16 @@ def _parse_plan(text: str) -> dict | None:
         return None
 
     def strs(v) -> list[str]:
-        return [str(x).strip() for x in v if isinstance(x, (str, int, float)) and str(x).strip()] \
-            if isinstance(v, list) else []
+        return [x.strip() for x in v if isinstance(x, str) and x.strip()] if isinstance(v, list) else []
 
-    tasks = [t for t in obj.get("tasks") or [] if isinstance(t, dict)
-             and isinstance(t.get("title"), str) and t["title"].strip() and isinstance(t.get("assigned_role"), str)]
-    return {"plan": obj["plan"].strip(),
-            "hypotheses": [_H_PREFIX.sub("", h) for h in strs(obj.get("hypotheses"))],
+    raw_tasks = obj.get("tasks")
+    tasks = [{"title": t["title"].strip(), "assigned_role": t["assigned_role"].strip(),
+              "detail": t["detail"] if isinstance(t.get("detail"), str) else ""}
+             for t in (raw_tasks if isinstance(raw_tasks, list) else [])
+             if isinstance(t, dict) and isinstance(t.get("title"), str) and t["title"].strip()
+             and isinstance(t.get("assigned_role"), str) and t["assigned_role"].strip()]
+    hypotheses = [h for h in (_H_PREFIX.sub("", x).strip() for x in strs(obj.get("hypotheses"))) if h]
+    return {"plan": obj["plan"].strip(), "hypotheses": hypotheses,
             "tasks": tasks, "objections_not_adopted": strs(obj.get("objections_not_adopted"))}
 
 
@@ -407,6 +427,9 @@ def _reconsider_ids(obj: dict | None) -> list[int]:
 
 
 def case_conference(env: TeamEnv, outcomes: list[DebateOutcome]) -> ConferenceResult:
+    """Re-check, story and reconsideration. Confidence rule (same as in debates): a finding that ends
+    rejected or contested gets ``outcome.confidence = None``; the DB ``confidence`` column is left as
+    it was and only carries meaning for ``status='draft'`` (supported) findings."""
     d = env.records.open_discussion("conference", "case conference")
     for o in outcomes:
         if o.outcome not in ("supported", "contested"):
@@ -441,8 +464,9 @@ def case_conference(env: TeamEnv, outcomes: list[DebateOutcome]) -> ConferenceRe
         row = env.con.execute("SELECT title, narrative, event_ids FROM findings WHERE id = ?",
                               [o.finding_id]).fetchone()
         claim = f"{row[0] or ''}\n\n{row[1] or ''}"
-        summary = (f"Earlier team vote: {o.basis}. The Lead asked to reconsider this finding at the case "
-                   "conference.\n\n" + _summary(o.positions))
+        # voters never see other votes: no earlier tally, ballots or reasons in the summary
+        summary = ("The Lead asked to reconsider this finding at the case conference.\n\n"
+                   + _summary(o.positions))
         tally = cast_votes(env, d.id, VoteQuestion(f"F{o.finding_id}", claim,
                                                    cited_rows(env.con, list(row[2] or [])), summary))
         if tally.outcome != "supported":

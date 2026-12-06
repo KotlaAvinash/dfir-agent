@@ -234,8 +234,10 @@ def _close_all(holder: list) -> None:
             pass
 
 
-def _open_windows(item: EvidenceItem, holder: list, command: list[str]):
-    """Open the image as a dissect Target; return (target, host, None) or (None, None, failure)."""
+def _open_target(item: EvidenceItem, holder: list, command: list[str],
+                 accept: frozenset[str], what: str):
+    """Open the image as a dissect Target whose OS is in ``accept``; return (target, host, None)
+    or (None, None, failure)."""
     tool, version = "dissect.target", _version()
     try:
         target = Target.open(item.path)
@@ -244,15 +246,19 @@ def _open_windows(item: EvidenceItem, holder: list, command: list[str]):
                                       tool=tool, tool_version=version, command=command)
     holder.append(target)
     os_name = str(getattr(target, "os", "") or "")
-    if os_name != "windows":
+    if os_name not in accept:
         return None, None, StepOutput(
-            "failed", notes=[f"OS detected: {os_name}; M1 supports windows only"],
+            "failed", notes=[f"OS detected: {os_name}; this step supports {what} only"],
             tool=tool, tool_version=version, command=command)
     try:
         host = str(target.hostname or "") or item.evidence_id
     except Exception:
         host = item.evidence_id
     return target, host, None
+
+
+def _open_windows(item: EvidenceItem, holder: list, command: list[str]):
+    return _open_target(item, holder, command, frozenset({"windows"}), "windows")
 
 
 @register
@@ -293,12 +299,13 @@ class DissectEvtxExtract:
             _close_all(holder)
 
 
-def _plugins(ctx: StepContext) -> list[str]:
-    """The step's plugin group (playbook params); without one, every configured plugin in order."""
+def _plugins(ctx: StepContext, setting: str = "dissect_plugin_groups") -> list[str]:
+    """The step's plugin group (playbook params); without one, every plugin configured in the
+    ``setting`` mapping, in order."""
     plugins = (ctx.params or {}).get("plugins")
     if plugins:
         return list(plugins)
-    return list(dict.fromkeys(p for group in ctx.settings.dissect_plugin_groups.values() for p in group))
+    return list(dict.fromkeys(p for group in getattr(ctx.settings, setting).values() for p in group))
 
 
 class _UnsplitCommands:
@@ -405,13 +412,16 @@ class DissectWindows:
     expansion) -> event rows. Each group step opens the image itself (steps are processes)."""
 
     name = "dissect_windows"
+    groups_setting = "dissect_plugin_groups"
+    os_accept: frozenset[str] = frozenset({"windows"})
+    os_what = "windows"
 
     def describe(self, item: EvidenceItem, ctx: StepContext) -> dict:
         """Tool, version and command of this step, known before it runs (the runner records them
         for a step it has to kill on timeout)."""
         return {"tool": "dissect.target", "tool_version": _version(),
                 "command": ["dissect.target", "Target.open", str(item.path),
-                            "plugins=" + ",".join(_plugins(ctx))]}
+                            "plugins=" + ",".join(_plugins(ctx, self.groups_setting))]}
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         holder: list = []
@@ -423,8 +433,8 @@ class DissectWindows:
     def _run(self, item: EvidenceItem, ctx: StepContext, holder: list) -> StepOutput:
         info = self.describe(item, ctx)
         version, tool, command = info["tool_version"], info["tool"], info["command"]
-        plugins = _plugins(ctx)
-        target, host, failure = _open_windows(item, holder, command)
+        plugins = _plugins(ctx, self.groups_setting)
+        target, host, failure = _open_target(item, holder, command, self.os_accept, self.os_what)
         if failure is not None:
             return failure
 

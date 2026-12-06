@@ -113,14 +113,9 @@ def test_src_ip_from_utmp():
     assert r["src_ip"] == "198.51.100.1"
 
 
-def test_default_plugin_names_exist_in_installed_dissect():
-    from dissect.target import plugin
-    known = set()
-    for d in plugin.plugins():
-        for e in d.exports:
-            known.add(f"{d.namespace}.{e}" if d.namespace else e)
+def test_default_plugin_names_exist_in_installed_dissect(known_dissect_names):
     from dissect.target.plugins.os.windows._os import WindowsPlugin
-    known.update(WindowsPlugin.__exports__)  # OS-plugin exports such as users
+    known = known_dissect_names(WindowsPlugin)  # OS-plugin exports such as users
     groups = Settings(workers=1, tools={}).dissect_plugin_groups
     missing = [p for ps in groups.values() for p in ps if p not in known]
     assert not missing, missing
@@ -392,8 +387,9 @@ def test_run_non_windows_and_no_logs_dir(tmp_path, monkeypatch):
     item, ctx = _setup(tmp_path, {"prefetch": _gen_ok}, monkeypatch, osname="linux")
     out = DissectWindows().run(item, ctx)
     assert out.status == "failed"
-    assert out.notes == ["OS detected: linux; M1 supports windows only"]
-    assert DissectEvtxExtract().run(item, ctx).notes == ["OS detected: linux; M1 supports windows only"]
+    assert out.notes == ["OS detected: linux; this step supports windows only"]
+    assert DissectEvtxExtract().run(item, ctx).notes == [
+        "OS detected: linux; this step supports windows only"]
     item, ctx = _setup(tmp_path / "c", {"prefetch": _gen_ok}, monkeypatch, logs=False)
     out = DissectEvtxExtract().run(item, ctx)
     assert out.status == "failed"

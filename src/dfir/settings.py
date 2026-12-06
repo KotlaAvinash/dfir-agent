@@ -45,6 +45,21 @@ DEFAULT_DISSECT_PLUGIN_GROUPS = {
 }
 
 
+# Dissect record plugins of Linux/unix images, one `dissect_<group>` step per group (linux_disk playbook).
+DEFAULT_LINUX_PLUGIN_GROUPS = {
+    "auth": ["authlog"],
+    "syslog": ["messages"],
+    "journal": ["journal"],
+    "audit": ["audit"],
+    "logins": ["wtmp", "btmp", "lastlog"],
+    "shell_history": ["commandhistory"],
+    "accounts": ["users"],
+    "persistence": ["cronjobs", "services"],
+    "ssh": ["ssh.authorized_keys", "ssh.known_hosts"],
+    "packages": ["packagemanager.logs", "dpkg.log", "dpkg.status"],
+}
+
+
 def check_plugin_groups(groups, name: str = "dissect_plugin_groups") -> dict[str, list[str]]:
     """Validate a group name -> plugin list mapping (order kept); return a copy. Group names
     become step ids, so they must be identifiers; every group needs at least one plugin."""
@@ -110,6 +125,9 @@ DEFAULT_ARTIFACT_CATEGORIES = {
     "shellbags": "filesystem", "userassist": "execution", "recentfilecache": "execution",
     "mru": "registry", "defender": "edr", "sru": "execution",
     "sru.network_data": "network", "sru.network_connectivity": "network",
+    "authlog": "auth", "messages": "syslog", "journal": "syslog", "audit": "auth",
+    "wtmp": "auth", "btmp": "auth", "lastlog": "auth", "commandhistory": "execution",
+    "cronjobs": "persistence", "ssh": "persistence", "dpkg": "other", "packagemanager": "other",
 }
 DEFAULT_CATEGORY_FAMILIES = {
     "eventlogs": "eventlogs",
@@ -127,6 +145,8 @@ class Settings:
     tools: dict[str, Path]
     dissect_plugin_groups: dict[str, list[str]] = field(
         default_factory=lambda: {g: list(p) for g, p in DEFAULT_DISSECT_PLUGIN_GROUPS.items()})
+    linux_plugin_groups: dict[str, list[str]] = field(
+        default_factory=lambda: {g: list(p) for g, p in DEFAULT_LINUX_PLUGIN_GROUPS.items()})
     sql_row_cap: int = 200
     tool_output_chars: int = 20000
     agent_max_steps: int = 60
@@ -159,6 +179,7 @@ class Settings:
 
     def __post_init__(self) -> None:
         self.dissect_plugin_groups = check_plugin_groups(self.dissect_plugin_groups)
+        self.linux_plugin_groups = check_plugin_groups(self.linux_plugin_groups, "linux_plugin_groups")
         self.agent_db_memory_limit = check_memory_limit(self.agent_db_memory_limit, "agent_db_memory_limit")
         self.loader_memory_limit = check_memory_limit(self.loader_memory_limit, "loader_memory_limit")
 

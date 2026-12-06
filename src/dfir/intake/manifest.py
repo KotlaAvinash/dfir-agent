@@ -12,6 +12,9 @@ from dfir.intake.hashing import hash_files
 from dfir.intake.identify import Identification, identify
 
 DISK_KINDS = {"ewf", "raw_disk", "vmdk", "vhd", "vhdx"}
+# Dissect OperatingSystem values whose layout the unix/linux plugins read (android, bsd, esxi,
+# fortios, citrix-netscaler, macos/osx, ios stay unsupported).
+LINUX_OSES: frozenset[str] = frozenset({"linux", "unix", "proxmox", "vyos"})
 _SEG_EXT = re.compile(r"^\.(e|ex)([0-9a-z]{2})$", re.IGNORECASE)
 
 

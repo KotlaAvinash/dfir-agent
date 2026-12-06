@@ -18,6 +18,18 @@ tools:
 #   registry_activity: [shellbags, userassist, bam, recentfilecache, mru.opensave, mru.lastvisited, mru.recentdocs, mru.run, mru.acmru, mru.mstsc, mru.networkdrive, mru.msoffice]
 #   defender: [defender.evtx, defender.quarantine, defender.exclusions, defender.mplog, defender.mpcmdrun]
 #   sru: [sru.application, sru.network_data, sru.network_connectivity]
+# The same for Linux/unix images (step `dissect_<group>` of the linux_disk playbook).
+# linux_plugin_groups:
+#   auth: [authlog]
+#   syslog: [messages]
+#   journal: [journal]
+#   audit: [audit]
+#   logins: [wtmp, btmp, lastlog]
+#   shell_history: [commandhistory]
+#   accounts: [users]
+#   persistence: [cronjobs, services]
+#   ssh: [ssh.authorized_keys, ssh.known_hosts]
+#   packages: [packagemanager.logs, dpkg.log, dpkg.status]
 # sql_row_cap: 200
 # tool_output_chars: 20000
 # agent_max_steps: 60
@@ -85,6 +97,18 @@ tools:
 #   sru: execution
 #   sru.network_data: network
 #   sru.network_connectivity: network
+#   authlog: auth
+#   messages: syslog
+#   journal: syslog
+#   audit: auth
+#   wtmp: auth
+#   btmp: auth
+#   lastlog: auth
+#   commandhistory: execution
+#   cronjobs: persistence
+#   ssh: persistence
+#   dpkg: other
+#   packagemanager: other
 # Category -> family (the group an examiner picks a specialist for)
 # category_families:
 #   eventlogs: eventlogs

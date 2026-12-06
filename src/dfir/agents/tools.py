@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 import duckdb
 
+from dfir.hostnorm import normalise_host
 from dfir.llm.types import ToolCall, ToolResult, ToolSpec
 from dfir.settings import Settings
 from dfir.verify.claims import check_finding
@@ -163,7 +164,7 @@ class ToolBox:
                      "artifact, host, user, message. Use the `id` column values as event_ids in findings.",
                      _obj({"around": {"type": "string", "description": "ISO-8601 timestamp (UTC assumed if no zone)."},
                            "minutes": {"type": "integer", "description": "Half-window in minutes (default 30)."},
-                           "host": {"type": "string", "description": "Optional exact host filter."},
+                           "host": {"type": "string", "description": "Optional host filter; hosts are stored as the upper-case first DNS label, so ws01 and WS01.corp.local both match WS01."},
                            "limit": {"type": "integer", "description": "Max rows (default 100)."}},
                           ["around"])),
             ToolSpec("detections",
@@ -326,8 +327,9 @@ class ToolBox:
                "WHERE ts_utc BETWEEN ? AND ?")
         params: list = [lo, hi]
         if host is not None:
+            # stored hosts are normalised (first label, upper case): compare on that form
             sql += " AND host = ?"
-            params.append(host)
+            params.append(normalise_host(host))
         sql += " ORDER BY ts_utc, id LIMIT ?"
         params.append(limit)
         return _table(*self._run(sql, params))

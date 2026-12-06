@@ -98,7 +98,8 @@ def _expand(name: str, raw: list[dict], settings) -> tuple[list[PlaybookStep], d
     aliases: dict[str, list[str]] = {}
     for s in raw:
         base = dict(id=s["id"], parser=s["parser"], needs=list(s.get("needs") or []),
-                    after=list(s.get("after") or []),                    timeout_s=_timeout(name, s), when=_when(name, s))
+                    after=list(s.get("after") or []),
+                    timeout_s=_timeout(name, s), when=_when(name, s))
         if "expand" not in s:
             steps.append(PlaybookStep(**base))
             continue

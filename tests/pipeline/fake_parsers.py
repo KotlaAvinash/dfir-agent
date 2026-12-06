@@ -140,14 +140,16 @@ class SlowRowsParser:
 
 @register
 class WaitNoRowsParser:
-    """A long step that never writes rows (like ``hash``): it waits up to 20 s until step ``b`` of
-    its item is recorded as done in the step state, and reports whether that happened."""
+    """A long step that never writes rows (like ``hash``): it blocks until step ``b`` of its item is
+    recorded as done in the step state (a condition, not a delay), and reports whether that
+    happened. The deadline is only a backstop against a hang when ``b`` is held back (the failure
+    this test exists to catch); it is far beyond any load a busy machine produces."""
     name = "wait_norows_parser"
     emits_rows = False
 
     def run(self, item, ctx):
         state = ctx.case_dir / "_system" / "state" / "steps.json"
-        end = time.monotonic() + 20
+        end = time.monotonic() + 120
         seen = False
         while time.monotonic() < end and not seen:
             try:
@@ -155,7 +157,7 @@ class WaitNoRowsParser:
             except (OSError, ValueError, KeyError):
                 pass
             if not seen:
-                time.sleep(0.1)
+                time.sleep(0.05)
         return StepOutput("done", None, {"b_done_while_running": seen}, [])
 
 

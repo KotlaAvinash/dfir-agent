@@ -236,6 +236,21 @@ def test_timeline(toolbox):
     assert "(1 rows)" in r.content
     r = toolbox.call(tc("timeline", around="2024-03-01T10:03:00Z", host="x' OR '1'='1"))
     assert "(0 rows)" in r.content
+    # stored hosts are the upper-case first label: other spellings of the same machine match
+    for spelling in ("ws02", "Ws02.corp.local", "WS02"):
+        r = toolbox.call(tc("timeline", around="2024-03-01T10:03:00Z", minutes=30, host=spelling))
+        assert "(1 rows)" in r.content, spelling
+
+
+def test_normalise_host_mirrors_the_loader_sql():
+    import duckdb
+    from dfir.hostnorm import host_norm_sql, normalise_host
+    cases = ["WS01", "ws01", "ws01.corp.local", "10.1.2.3", "fe80::1", ".weird", " ws01 .x", "",
+             "a.b", "hé.example.com", "999.1.1.1", "1.2.3", None]
+    con = duckdb.connect()
+    for h in cases:
+        got = con.execute(f"SELECT {host_norm_sql('$h')}", {"h": h}).fetchone()[0]
+        assert normalise_host(h) == got, h
 
 
 def test_timeline_bad_ts(toolbox):

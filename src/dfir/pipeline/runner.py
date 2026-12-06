@@ -35,6 +35,7 @@ from dfir.case import Case
 from dfir.custody import Custody
 from dfir.intake import acquisition
 from dfir.logs.profiles import load_profiles
+from dfir.pathsafe import long_path
 from dfir.intake.log_sources import parse_context
 from dfir.intake.manifest import EvidenceItem, Manifest
 from dfir.pipeline.base import StepContext, StepOutput, get_parser
@@ -281,7 +282,7 @@ def _rmtree_force(path: Path) -> None:
         os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
         func(p)
 
-    shutil.rmtree(path, onexc=onerr)
+    shutil.rmtree(long_path(path), onexc=onerr)  # \\?\ form: files past 260 characters go too
 
 
 def forget_evidence(case: Case, evidence_id: str, label: str | None = None) -> list[str]:

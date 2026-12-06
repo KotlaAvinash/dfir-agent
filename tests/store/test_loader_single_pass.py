@@ -39,7 +39,8 @@ def _tricky_rows():
         {"kind": "event", "message": "uni \u00e9\u65e5\U0001f600\u2028", "host": "H\u00c9",
          "extra": {"u": "\u00e9 \u65e5 \U0001f600 \u2028 \x7f", "k\u00e9y": "v"}},
         {"kind": "event", "message": "ctrl", "extra": {"s": ctrl}},
-        {"kind": "event", "message": {"nested": {"x": 1.5, "y": "\u00e9"}}, "pid": 1.0, "host": {"a": 1},  # a host that is already its own normal form
+        {"kind": "event", "message": {"nested": {"x": 1.5, "y": "\u00e9"}}, "pid": 1.0,
+         "host": {"a": 1},  # already its own normal form
          "user": 1e20, "process": [1, "a"], "action": False, "src_ip": 12345678901234567890123,
          "dst_ip": -7, "extra": "just a string"},
         {"kind": "event", "message": "nan", "extra": {"n": float("nan"), "i": float("inf"),

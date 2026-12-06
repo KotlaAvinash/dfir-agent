@@ -20,7 +20,7 @@ EWF_MAGICS = (b"EVF\x09\x0d\x0a\xff\x00", b"EVF2\r\n\x81\x00")
 # libpcap (microsecond / nanosecond, both byte orders) and the pcapng section header byte-order magic
 PCAP_MAGICS = (b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4", b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d")
 PCAPNG_BYTE_ORDER = (b"\x4d\x3c\x2b\x1a", b"\x1a\x2b\x3c\x4d")
-MEMORY_EXTS ={".mem", ".vmem", ".lime", ".dmp"}
+MEMORY_EXTS = {".mem", ".vmem", ".lime", ".dmp"}
 _EWF_SEG = re.compile(r"^\.(e|ex)([0-9a-z]{2})$")
 _CT_HEAD = re.compile(rb'^\s*\{\s*"Records"\s*:\s*\[\s*\{')
 

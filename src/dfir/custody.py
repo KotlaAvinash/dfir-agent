@@ -123,8 +123,8 @@ def verify_custody(path: Path) -> CustodyCheck:
     legacy (unchained) log, which is ``ok`` but proves nothing.
 
     The scan does NOT stop at the first problem: ``first_bad_line``/``reason`` describe
-    the first one and ``problems`` lists them all (capped at MAX_PROBLEMS), but every later link is still checked against the stored bytes of
-    its predecessor (so a crash-truncated line, which stands alone after the next
+    the first one and ``problems`` lists them all (capped at MAX_PROBLEMS), but every later
+    link is still checked against the stored bytes of its predecessor (so a crash-truncated line, which stands alone after the next
     record, costs one bad line and the rest of the chain still verifies).
 
     Known limitation: modifying, deleting or truncating only the final line (or the

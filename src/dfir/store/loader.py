@@ -82,6 +82,7 @@ from pathlib import Path
 import duckdb
 
 from dfir.export.parsed import categorise
+from dfir.hostnorm import host_norm_sql
 from dfir.settings import memory_limit_bytes
 
 _EVENT_FIELDS = (
@@ -271,15 +272,7 @@ def _val(c: str, fix: bool) -> str:
     return f"coalesce(x.{c}, {_fast(f't.{c}')})" if fix else _fast(f"t.{c}")
 
 
-def _host_norm(h: str) -> str:
-    """SQL: the host name used for grouping and timelines (Plan H2 M1). ``HOST.domain.local`` and
-    ``host`` both become ``HOST`` (first DNS label, upper case). IP addresses (IPv4, or anything
-    with a colon) and names whose first label is empty are left as they are."""
-    return (f"CASE WHEN {h} IS NULL THEN NULL "
-            f"WHEN regexp_matches(trim({h}), '^[0-9]{{1,3}}([.][0-9]{{1,3}}){{3}}$') "
-            f"OR contains({h}, ':') THEN {h} "
-            f"WHEN length(split_part(trim({h}), '.', 1)) = 0 THEN {h} "
-            f"ELSE upper(split_part(trim({h}), '.', 1)) END")
+_host_norm = host_norm_sql  # the rule lives in dfir.hostnorm (with its Python mirror)
 
 
 def _insert_events(con, params: dict, fix: bool) -> int:

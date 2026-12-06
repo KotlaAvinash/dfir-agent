@@ -111,6 +111,28 @@ def test_shipped_yaml_equals_dataclass_defaults():
     assert dataclasses.replace(expected) == s
 
 
+def test_documented_values_in_the_yaml_equal_the_defaults(tmp_path):
+    """Uncomment the shipped yaml's commented keys: the documented values must still be the defaults."""
+    import re
+    from dfir.settings import Settings
+    cfg = Path(__file__).parents[1] / "config"
+    text = (cfg / "settings.yaml").read_text(encoding="utf-8")
+    import dataclasses
+    keys = "|".join(f.name for f in dataclasses.fields(Settings))
+    out = []
+    for line in text.splitlines():
+        # a commented setting (`# key: value`) or the nested lines under it
+        m = re.match(rf"^# ((?:(?:{keys}):(?:\s|$)|  |- ).*)$", line)
+        out.append(m.group(1) if m else line)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "settings.yaml").write_text("\n".join(out) + "\n", encoding="utf-8")
+    s = load_settings(tmp_path / "config" / "settings.yaml")
+    d = Settings(workers=s.workers, tools=s.tools, log_profiles_dir=tmp_path / "config" / "log_profiles")
+    d.cases_root = s.cases_root  # the one documented example path (no default to compare with)
+    assert s.cases_root is not None
+    assert s == d
+
+
 def test_memory_limit_overflow_rejected_naming_field():
     from dfir.settings import Settings
     for bad in ("1e400GB", "infGB", "nanGB"):

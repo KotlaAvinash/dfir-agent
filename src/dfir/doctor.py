@@ -48,12 +48,15 @@ def query_defender() -> tuple[bool | None, list[str] | None]:
     exclusions: list[str] | None = None
     try:
         out = _powershell("(Get-MpComputerStatus).RealTimeProtectionEnabled")
-        if out:
+        if out and out[0].lower() in ("true", "false"):
             realtime = out[0].lower() == "true"
     except Exception:  # noqa: BLE001
         pass
     try:
         exclusions = _powershell("(Get-MpPreference).ExclusionPath")
+        # a non-admin user gets exit 0 and "N/A: Must be an administrator to view exclusions"
+        if any(ln.upper().startswith("N/A") for ln in exclusions):
+            exclusions = None
     except Exception:  # noqa: BLE001
         pass
     return realtime, exclusions
@@ -100,7 +103,7 @@ def defender_lines(settings: Settings, query=None) -> list[str]:
     missing = [str(p) for p in (cases_root, tools_dir) if p is not None and not _covered(p, exclusions)]
     if not missing:
         return ["[OK] defender: cases root and tools folder are excluded from scanning"]
-    quoted = ", ".join(f'"{m}"' for m in missing)
+    quoted = ", ".join("'" + m.replace("'", "''") + "'" for m in missing)  # single quotes: no $ expansion
     return [f"[WARN] defender: real-time protection is on and not excluded: {', '.join(missing)}. "
             "Antivirus may quarantine tool output mid-run. In an administrator PowerShell run: "
             f"Add-MpPreference -ExclusionPath {quoted}"]

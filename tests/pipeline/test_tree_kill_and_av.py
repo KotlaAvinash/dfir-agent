@@ -1,7 +1,7 @@
 """Task 6: process-tree kill on stop/timeout, and antivirus-quarantine detection."""
-import os
 import subprocess
 import sys
+import time
 
 import psutil
 import pytest
@@ -16,11 +16,11 @@ from test_runner import _write_pb, env, load_activity  # noqa: F401  (env is a f
 def _wait_gone(pid: int, secs: float = 5.0) -> bool:
     try:
         psutil.Process(pid).wait(secs)
+        return not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
     except psutil.NoSuchProcess:
-        pass
+        return True
     except psutil.TimeoutExpired:
         return False
-    return not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
 
 
 def test_timeout_kills_tool_grandchild(env):
@@ -43,7 +43,6 @@ def test_stop_kills_whole_tree_directly(tmp_path):
     for _ in range(100):
         if pidfile.exists() and pidfile.read_text():
             break
-        import time
         time.sleep(0.1)
     gc = int(pidfile.read_text())
 
@@ -125,6 +124,37 @@ def test_recheck_detects_size_change_and_never_raises(tmp_path):
     f.write_text("abcd", encoding="utf-8")
     assert recheck_outputs([rec]) == [QUARANTINE_NOTE.format(file="x.csv")]
     assert recheck_outputs(None) == []
+
+
+def test_resumed_pending_load_has_no_false_output_removed(env):
+    from dfir.pipeline.base import StepOutput
+    from dfir.activity import describe_file
+
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("l", "logging_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    work = case.work_dir / "E001" / "l"
+    out = StepOutput("done", work / "rows.jsonl", {"n": 3}, ["logged"], tool="fake-log",
+                     outputs=[describe_file(work / "rows.jsonl", "jsonl", 3),
+                              describe_file(work / "tool.log", "text")], log_file=work / "tool.log")
+    state = case.load_state("steps")
+    state["E001"]["l"]["status"] = "pending_load"
+    state["E001"]["l"]["pending"] = runner._pending_payload(out, work / "rows.jsonl", "", None, "done", ["logged"])
+    case.save_state("steps", state)
+    act = ActivityLog(case.dir, "r2")
+    recs = run_pipeline(case, manifest, settings, con, activity=act)
+    assert recs[0].status == "done" and recs[0].watch  # resumed, loaded, outputs intact
+    assert not [r for r in load_activity(case.dir) if r["kind"] == "output_removed"]
+    assert recheck_outputs(recs, act) == []
+
+
+def test_pipeline_owned_index_files_are_not_watched():
+    from dfir.activity import OutputFile
+    from dfir.pipeline.base import StepOutput
+
+    mk = lambda n: OutputFile(f"/x/{n}", "/x", n, "csv", 5, "a", md5="b")  # noqa: E731
+    out = StepOutput("done", outputs=[mk("index_part.csv"), mk("tool.csv")])
+    assert [w[1] for w in runner._watched(out)] == ["tool.csv"]
 
 
 def test_step_context_carries_effective_timeout(env):

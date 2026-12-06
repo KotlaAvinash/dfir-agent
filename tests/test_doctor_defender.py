@@ -13,7 +13,25 @@ def _settings(tmp_path):
 def test_warns_when_realtime_on_and_not_excluded(tmp_path):
     lines = defender_lines(_settings(tmp_path), lambda: (True, [str(tmp_path / "other")]))
     assert len(lines) == 1 and lines[0].startswith("[WARN] defender")
-    assert f'Add-MpPreference -ExclusionPath "{tmp_path / "cases"}", "{tmp_path / "tools" / "hayabusa"}"' in lines[0]
+    assert f"Add-MpPreference -ExclusionPath '{tmp_path / 'cases'}', '{tmp_path / 'tools' / 'hayabusa'}'" in lines[0]
+
+
+def test_command_single_quotes_paths_with_dollar_and_quote(tmp_path):
+    s = Settings(workers=1, tools={}, cases_root=tmp_path / "ca$es it's")
+    line = defender_lines(s, lambda: (True, []))[0]
+    assert "'" + str(tmp_path / "ca$es it's").replace("'", "''") + "'" in line
+    assert "it''s'" in line
+
+
+def test_non_admin_na_line_is_unreadable(tmp_path, monkeypatch):
+    monkeypatch.setattr(doctor.sys, "platform", "win32")
+
+    def fake_ps(cmd):
+        return (["True"] if "RealTime" in cmd
+                else ["N/A: Must be an administrator to view exclusions"])
+    monkeypatch.setattr(doctor, "_powershell", fake_ps)
+    assert doctor.query_defender() == (True, None)
+    assert defender_lines(_settings(tmp_path)) == ["[WARN] defender: could not read Defender exclusions"]
 
 
 def test_parent_exclusion_counts_case_insensitively(tmp_path):
@@ -25,7 +43,7 @@ def test_parent_exclusion_counts_case_insensitively(tmp_path):
 def test_only_the_uncovered_folder_is_named(tmp_path):
     lines = defender_lines(_settings(tmp_path), lambda: (True, [str(tmp_path / "cases")]))
     assert "WARN" in lines[0]
-    assert f'-ExclusionPath "{tmp_path / "tools" / "hayabusa"}"' in lines[0]
+    assert f"-ExclusionPath '{tmp_path / 'tools' / 'hayabusa'}'" in lines[0]
     assert str(tmp_path / "cases") not in lines[0]
 
 

@@ -227,11 +227,17 @@ QUARANTINE_NOTE = ("{file} was removed or blocked after it was written — antiv
                    "add Defender exclusions for the case folder and tools (see README)")
 
 
+# files the pipeline itself merges, rewrites or removes (never evidence of antivirus activity)
+_PIPELINE_OWNED = frozenset({"index_part.csv", "_index.csv"})
+
+
 def _watched(out: StepOutput) -> list[tuple[str, str, int]]:
     """(path, file name, size) of every declared output with a known size that must stay as written."""
     watch = []
     for o in getattr(out, "outputs", None) or []:
-        if isinstance(o, OutputFile) and o.size_bytes is not None and not o.point_in_time:
+        if not isinstance(o, OutputFile) or o.file in _PIPELINE_OWNED:
+            continue  # (index files are merged / rewritten by the pipeline itself)
+        if o.size_bytes is not None and not o.point_in_time:
             watch.append((o.path, o.file, int(o.size_bytes)))
     return watch
 
@@ -702,6 +708,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         finish(key, status, notes, out.artifacts)
 
     def fail_unrun(key, item, st, note: str, started: str = "") -> None:
+        watched.pop(key, None)
         act = act_start(key, item, st)  # a step that never signalled 'started' still gets a record
         seq = None if act is None else act.finish(
             "failed", error=note, details={"rows_loaded": 0, "notes": [note], "timeout_s": step_timeout(st)})
@@ -712,6 +719,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         finish(key, "failed", [note])
 
     def skip(key, st, note: str) -> None:
+        watched.pop(key, None)
         if activity is not None:
             activity.event(phase_of(st), "step_finished", f"tool:{st.parser}", st.id, status="skipped",
                            evidence_id=key[0], message=note)
@@ -772,6 +780,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 except Exception:  # noqa: BLE001
                     pass
             records.pop(key, None)
+            watched.pop(key, None)  # its files are rewritten by the rerun; the new run re-registers them
             settled.pop(key, None)
             awaiting.pop(key, None)  # a load still in flight is applied, then replaced by the rerun's
             arts.pop(key, None)

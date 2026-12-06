@@ -332,6 +332,8 @@ def test_live_answer_picked_up_mid_run(tmp_path, monkeypatch):
         watcher = Q.AnswerWatcher(case, manifest, settings)
         recs = run_pipeline(case, manifest, settings, con, answers=watcher)
         assert {r.step_id: r.status for r in recs} == {"hash": "done", "log_parse": "done", "hook": "done"}
+        assert all("antivirus" not in n for r in recs for n in r.notes)  # requeued step: no false removal
+        assert runner.recheck_outputs(recs) == []
         rows = con.execute("SELECT ts_utc, ts_source_tz FROM events ORDER BY id").fetchall()
     finally:
         con.close()

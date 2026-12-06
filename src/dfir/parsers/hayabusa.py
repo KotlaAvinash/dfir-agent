@@ -174,7 +174,8 @@ class Hayabusa:
         out_csv = work / "hayabusa.csv"
         log = work / "hayabusa.log"
         out_csv.unlink(missing_ok=True)
-        timeout = max(_MIN_TIMEOUT_S, int(ctx.settings.step_timeout_s) - 60)
+        limit = ctx.timeout_s if ctx.timeout_s else ctx.settings.step_timeout_s
+        timeout = max(_MIN_TIMEOUT_S, int(limit) - 60)
         argv = build_argv(exe, evtx_dir, out_csv, single)  # relative ./rules resolves against cwd
         cmd = {"command": list(argv), "log_file": log}
 

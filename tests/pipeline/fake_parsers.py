@@ -66,6 +66,46 @@ class HangParser:
 
 
 @register
+class GrandchildParser:
+    """Spawns a tool grandchild (a 60 s sleeper), records its pid in the work dir, then hangs."""
+    name = "grandchild_parser"
+
+    def run(self, item, ctx):
+        import subprocess
+        import sys
+
+        ctx.work_dir.mkdir(parents=True, exist_ok=True)
+        gc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        (ctx.work_dir / "gc.pid").write_text(str(gc.pid), encoding="utf-8")
+        time.sleep(60)
+        return StepOutput("done", None, {}, [])
+
+
+@register
+class CtxTimeoutParser:
+    name = "ctx_timeout_parser"
+
+    def run(self, item, ctx):
+        return StepOutput("done", None, {"timeout_s": ctx.timeout_s}, [])
+
+
+@register
+class QuarantinedOutputParser:
+    """Writes and declares tool.csv, then removes it (as antivirus would) before the parent looks."""
+    name = "quarantined_parser"
+
+    def run(self, item, ctx):
+        from dfir.activity import describe_file
+
+        ctx.work_dir.mkdir(parents=True, exist_ok=True)
+        f = ctx.work_dir / "tool.csv"
+        f.write_text("a,b\n1,2\n", encoding="utf-8")
+        declared = describe_file(f, "csv")
+        f.unlink()
+        return StepOutput("done", None, {}, ["ok"], tool="fake", outputs=[declared])
+
+
+@register
 class RowsThenHangParser:
     """Writes 3 good rows, 1 complete but malformed line and a cut-off last line to rows.jsonl plus a
     tool log, then hangs past any short timeout."""

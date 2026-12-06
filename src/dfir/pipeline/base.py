@@ -18,6 +18,8 @@ class StepContext:
     dep_artifacts: dict[str, dict] = field(default_factory=dict)  # dep step id -> artifacts
     extract_dir: Path | None = None  # 02_extracted/<label>: where extraction steps may write files
     params: dict = field(default_factory=dict)  # the step's playbook params (e.g. a plugin group)
+    # effective step timeout in seconds (None: no limit / unknown); tools get a bit less than this
+    timeout_s: float | None = None
 
 
 @dataclass

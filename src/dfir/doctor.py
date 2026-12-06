@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -23,6 +25,85 @@ def check_tools(settings: Settings) -> list[ToolCheck]:
         except Exception as e:  # noqa: BLE001
             out.append(ToolCheck(dep.name, False, f"check failed: {e}"))
     return out
+
+
+_PS_TIMEOUT_S = 20
+
+
+def _powershell(command: str) -> list[str]:
+    """Output lines of one read-only PowerShell command; raises on any failure."""
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+                       capture_output=True, text=True, timeout=_PS_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or f"exit code {r.returncode}")
+    return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def query_defender() -> tuple[bool | None, list[str] | None]:
+    """(real-time protection on?, excluded paths). Read-only; a part that cannot be read is None
+    (not Windows, no Defender cmdlets, a non-admin access error, a timeout)."""
+    if sys.platform != "win32":
+        return None, None
+    realtime: bool | None = None
+    exclusions: list[str] | None = None
+    try:
+        out = _powershell("(Get-MpComputerStatus).RealTimeProtectionEnabled")
+        if out:
+            realtime = out[0].lower() == "true"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        exclusions = _powershell("(Get-MpPreference).ExclusionPath")
+    except Exception:  # noqa: BLE001
+        pass
+    return realtime, exclusions
+
+
+def _norm(p) -> str:
+    return os.path.normcase(os.path.abspath(str(p))).rstrip("\\/")
+
+
+def _covered(path, exclusions: list[str]) -> bool:
+    """True when ``path`` is an excluded folder or inside one (case-insensitive)."""
+    p = _norm(path)
+    for e in exclusions:
+        e = _norm(e)
+        if e and (p == e or p.startswith(e + os.sep)):
+            return True
+    return False
+
+
+def defender_lines(settings: Settings, query=None) -> list[str]:
+    """The Defender check: warns when real-time protection is on and the cases root / tools folder
+    are not excluded. Reads only; never changes a setting and never raises."""
+    try:
+        realtime, exclusions = (query or query_defender)()
+    except Exception:  # noqa: BLE001
+        realtime, exclusions = None, None
+    if realtime is False:
+        return ["[OK] defender: real-time protection is off"]
+    if exclusions is None or realtime is None:
+        return ["[WARN] defender: could not read Defender exclusions"]
+    try:
+        from dfir.case_folder import default_cases_root
+
+        cases_root = default_cases_root(settings)
+    except Exception:  # noqa: BLE001
+        cases_root = None
+    tool_dirs = [Path(p).parent for p in settings.tools.values()]
+    tools_dir = None
+    if tool_dirs:
+        try:
+            tools_dir = Path(os.path.commonpath([os.path.abspath(str(d)) for d in tool_dirs]))
+        except ValueError:  # different drives
+            tools_dir = tool_dirs[0]
+    missing = [str(p) for p in (cases_root, tools_dir) if p is not None and not _covered(p, exclusions)]
+    if not missing:
+        return ["[OK] defender: cases root and tools folder are excluded from scanning"]
+    quoted = ", ".join(f'"{m}"' for m in missing)
+    return [f"[WARN] defender: real-time protection is on and not excluded: {', '.join(missing)}. "
+            "Antivirus may quarantine tool output mid-run. In an administrator PowerShell run: "
+            f"Add-MpPreference -ExclusionPath {quoted}"]
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config"
@@ -55,6 +136,8 @@ def run_doctor(config_dir: Path | None = None, fix: bool = False) -> int:
         print(f"[{'OK' if c.ok else 'FAIL'}] {c.name}: {c.detail}")
         if not c.ok and required.get(c.name, True):
             failed_required = True
+    for line in defender_lines(settings):  # advisory only: never fails doctor
+        print(line)
     return 1 if failed_required else 0
 
 

@@ -28,6 +28,8 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import psutil
+
 import dfir.parsers  # noqa: F401  (registers built-in parsers)
 from dfir.activity import Action, ActivityLog, OutputFile, describe_file
 from dfir.case import Case
@@ -85,6 +87,8 @@ class StepRecord:
     step_id: str
     status: str  # done | partial | failed | skipped
     notes: list[str] = field(default_factory=list)
+    # (path, file, size) of the declared outputs that were intact when the step was recorded
+    watch: list = field(default_factory=list, repr=False, compare=False)
 
 
 def _child(conn, parser_name: str, module: str, item: EvidenceItem, ctx: StepContext) -> None:
@@ -177,12 +181,93 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def _descendants(proc) -> list:
+    """Every live descendant of the worker process (tool grandchildren such as hayabusa.exe).
+    Taken before the worker dies: afterwards they are re-parented and can no longer be found."""
+    try:
+        return psutil.Process(proc.pid).children(recursive=True)
+    except (psutil.Error, ValueError, AttributeError, TypeError, OSError):
+        return []
+
+
 def _stop(proc) -> None:
-    proc.terminate()
+    """Stop a step worker and its whole process tree: terminate them all, wait, kill what is left.
+    Never raises on a process that already exited or cannot be touched."""
+    kids = _descendants(proc)
+    try:
+        proc.terminate()
+    except Exception:  # noqa: BLE001
+        pass
+    for k in kids:
+        try:
+            k.terminate()
+        except (psutil.Error, OSError):
+            pass
     proc.join(2)
+    try:
+        _gone, alive = psutil.wait_procs(kids, timeout=2)
+    except (psutil.Error, OSError):
+        alive = kids
     if proc.is_alive():
         proc.kill()
         proc.join(5)
+    for k in alive:
+        try:
+            k.kill()
+        except (psutil.Error, OSError):
+            pass
+    if alive:
+        try:
+            psutil.wait_procs(alive, timeout=5)
+        except (psutil.Error, OSError):
+            pass
+
+
+QUARANTINE_NOTE = ("{file} was removed or blocked after it was written — antivirus quarantine likely; "
+                   "add Defender exclusions for the case folder and tools (see README)")
+
+
+def _watched(out: StepOutput) -> list[tuple[str, str, int]]:
+    """(path, file name, size) of every declared output with a known size that must stay as written."""
+    watch = []
+    for o in getattr(out, "outputs", None) or []:
+        if isinstance(o, OutputFile) and o.size_bytes is not None and not o.point_in_time:
+            watch.append((o.path, o.file, int(o.size_bytes)))
+    return watch
+
+
+def _is_removed(path: str, size: int) -> bool:
+    """True when the file is gone, unreadable or no longer the size it was written with.
+    Existence + size + a 1-byte read only: large files are never re-hashed."""
+    try:
+        if os.stat(path).st_size != size:
+            return True
+        with open(path, "rb") as fh:
+            fh.read(1)
+        return False
+    except OSError:
+        return True
+
+
+def recheck_outputs(records: list, activity=None) -> list[str]:
+    """End-of-run check (before the exports): Defender often removes a file a little after the step
+    ended. Returns the limitation text for each watched output now gone; logs ``output_removed``.
+    Never raises."""
+    found: list[str] = []
+    for rec in records or []:
+        for path, name, size in getattr(rec, "watch", None) or []:
+            try:
+                if not _is_removed(path, size):
+                    continue
+                msg = QUARANTINE_NOTE.format(file=name)
+                found.append(msg)
+                if activity is not None:
+                    activity.event("examination", "output_removed", "system:pipeline", rec.step_id,
+                                   status="failed", evidence_id=rec.evidence_id, message=msg,
+                                   details={"path": path, "expected_size": size})
+            except Exception:  # noqa: BLE001 - logging must never abort a run
+                pass
+    return found
 
 
 def _rmtree_force(path: Path) -> None:
@@ -514,6 +599,8 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 notes.append(f"{res.skipped} malformed row(s) skipped{why}")
         settle(res.key, item, st, out, started, timed_out, status, notes, rows_loaded)
 
+    watched: dict = {}
+
     def settle(key, item, st, out: StepOutput, started, timed_out, status, notes, rows_loaded) -> None:
         if timed_out is not None:
             if status in _OK and rows_loaded:
@@ -522,6 +609,23 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             else:
                 status = "failed"
                 notes.append(f"timeout after {timed_out}s")
+        keep = []
+        for path, name, size in _watched(out):  # antivirus may have taken a file since it was written
+            if not _is_removed(path, size):
+                keep.append((path, name, size))
+                continue
+            msg = QUARANTINE_NOTE.format(file=name)
+            notes.append(msg)
+            if status == "done":
+                status = "partial"
+            if activity is not None:
+                try:
+                    activity.event("examination", "output_removed", "system:pipeline", st.id,
+                                   status="failed", evidence_id=item.evidence_id, message=msg,
+                                   details={"path": path, "expected_size": size})
+                except Exception as e:  # noqa: BLE001 - logging must never abort a run
+                    activity.report_failure(e)
+        watched[key] = keep
         verdict = None
         if status in _OK and st.parser == "media_hash":
             try:
@@ -776,7 +880,8 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                     ctx = StepContext(case.dir, work, settings,
                                       {n: arts.get((key[0], n), {}) for n in st.needs},
                                       case.extracted_dir / (item.label or item.evidence_id),
-                                      params=dict(getattr(st, "params", None) or {}))
+                                      params=dict(getattr(st, "params", None) or {}),
+                                      timeout_s=step_timeout(st))
                     ready.append((key, item, st, ctx, type(parser).__module__))
             while ready and len(running) < workers:
                 if ready[0][2].parser in _ANSWER_STEPS:
@@ -878,4 +983,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 act.finish("interrupted", error=interrupted)
             except Exception:  # noqa: BLE001 - logging must never abort a run
                 pass
+    for k, w in watched.items():
+        if k in records:
+            records[k].watch = w
     return [records[k] for k in order]

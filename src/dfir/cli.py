@@ -43,7 +43,7 @@ from dfir.intake.probe import probe_disk
 from dfir.intake.register import write_member_lists, write_register
 from dfir.logs.profiles import load_profiles
 from dfir.llm.router import Router
-from dfir.pipeline.runner import StepRecord, forget_evidence, run_pipeline
+from dfir.pipeline.runner import StepRecord, forget_evidence, recheck_outputs, run_pipeline
 from dfir.report.markdown import write_report
 from dfir.settings import load_settings
 from dfir.store.loader import delete_evidence_rows
@@ -780,6 +780,14 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
     for lim in acquisition_limitations(manifest):  # image content vs the hashes in its acquisition log
         if lim not in limitations:
             limitations.append(lim)
+
+    try:  # antivirus often removes a file a little after its step ended: look again before exporting
+        for lim in recheck_outputs(records, activity):
+            if lim not in limitations:
+                limitations.append(lim)
+                _say(f"[pipeline] warning: {lim}")
+    except Exception as e:  # noqa: BLE001
+        _say(f"[pipeline] output re-check failed: {type(e).__name__}: {e}")
 
     def export() -> None:
         """03_parsed / 04_detections / 05_timeline CSVs, written with the loader-type connection."""

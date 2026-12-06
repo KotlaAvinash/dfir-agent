@@ -214,6 +214,21 @@ def test_relative_paths_become_absolute_in_argv(tmp_path, monkeypatch):
     assert o.is_absolute() and o.parent == (tmp_path / "cases" / "c" / "work" / "E001" / "hb").resolve()
 
 
+def test_hayabusa_timeout_is_step_timeout_minus_60(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    evtx_dir = tmp_path / "evtx"
+    evtx_dir.mkdir()
+    (evtx_dir / "Security.evtx").write_bytes(b"x")
+    fake = _Fake(0, FIXTURE.read_text(encoding="utf-8"))
+    monkeypatch.setattr(hb.subprocess, "run", fake)
+    st = Settings(workers=1, tools={"hayabusa": _dummy_exe(tmp_path)}, step_timeout_s=7200)
+    ctx = StepContext(case_dir=tmp_path, work_dir=tmp_path / "work", settings=st,
+                      dep_artifacts={"dissect_windows": {"evtx_dir": str(evtx_dir)}}, timeout_s=900)
+    Hayabusa().run(EvidenceItem(evidence_id="E001", path=Path("x.E01")), ctx)
+    runs = [c for c in fake.calls if c[0][1] == "dfir-timeline"]
+    assert runs[0][1]["timeout"] == 840
+
+
 def test_build_argv_resolves_paths(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     a = build_argv(Path("C:/h/hayabusa.exe"), Path("rel/evtx"), Path("rel/o.csv"))

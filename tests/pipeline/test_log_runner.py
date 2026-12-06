@@ -116,7 +116,7 @@ def test_profile_edit_reparses(env):
     (prof_dir / "zs.yaml").write_text(text.replace("host: devicehostname", "host: dept"), encoding="utf-8")
     recs = run_pipeline(case, manifest, settings, con)
     assert _steps(recs)["log_parse"] == "done"
-    assert _rows(con)[0][0] == "Finance"
+    assert _rows(con)[0][0] == "FINANCE"  # hosts are stored upper case (Plan H2 M1)
     assert _log_parse_ran(case) != k1 and len(_rows(con)) == 3
 
 

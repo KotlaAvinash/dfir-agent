@@ -130,12 +130,26 @@ def test_extra_key_colliding_with_fixed_column_is_kept(env):
     assert row[hdr.index("message")] == "real" and "from-extra" in row
 
 
-def test_formula_cells_escaped(env):
+def test_parsed_keeps_raw_values_other_csvs_escape_formulas(env):
     case, con, man = env
     _ins(con, message="=cmd|' /c calc'!A1", extra={"f": "@SUM(1)"})
     hdr, row = _read(export_parsed(con, case, man, _settings())[0].path)
-    assert row[hdr.index("message")].startswith("'=")
-    assert row[hdr.index("f")] == "'@SUM(1)"
+    assert row[hdr.index("message")] == "=cmd|' /c calc'!A1"
+    assert row[hdr.index("f")] == "@SUM(1)"
+    export_timeline(con, case, man)
+    assert _read(case.timeline_dir / "super-timeline.csv")[1][8].startswith("'=")
+
+
+def test_timeline_excludes_events_a_detection_represents(env):
+    case, con, man = env
+    _ins(con, message="plain", ts="2024-03-01T10:00:00Z")
+    _ins(con, artifact="hayabusa", category="eventlogs", message="detected", parser="hayabusa")
+    eid = con.execute("select max(id) from events").fetchone()[0]
+    con.execute("INSERT INTO detections(rule_id, rule_name, severity, mitre, event_ids, evidence_id, parser) "
+                "VALUES ('r1','R','high',['T1'],[?],'E001','hayabusa')", [eid])
+    out = export_timeline(con, case, man)
+    assert [r[8] for r in _read(case.timeline_dir / "super-timeline.csv")[1:]] == ["plain"]
+    assert {Path(o.path).name: o.rows for o in out} == {"super-timeline.csv": 1, "WS01.csv": 1}
 
 
 def test_rows_in_csv_equal_rows_in_db(env):
@@ -155,7 +169,7 @@ def test_failure_leaves_no_partial_csv(env, monkeypatch):
         _ins(con, message=f"m{i}")
     monkeypatch.setattr(parsed, "_BATCH", 2)
     calls = {"n": 0}
-    real = parsed._csv_safe
+    real = parsed._cell
 
     def boom(v):
         calls["n"] += 1
@@ -163,7 +177,7 @@ def test_failure_leaves_no_partial_csv(env, monkeypatch):
             raise RuntimeError("disk gremlin")
         return real(v)
 
-    monkeypatch.setattr(parsed, "_csv_safe", boom)
+    monkeypatch.setattr(parsed, "_cell", boom)
     with pytest.raises(RuntimeError):
         export_parsed(con, case, man, _settings())
     left = [p for p in case.parsed_dir.rglob("*") if p.is_file()]

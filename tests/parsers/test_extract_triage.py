@@ -152,11 +152,11 @@ def test_long_or_illegal_path_skipped_with_reason(env):
                               "Windows/System32/Tasks/trail.": b"3",
                               "Windows/System32/Tasks/ok": b"4"})
     rows = {r["path_in_image"].rsplit("/", 1)[1]: r for r in _part(ctx)}
-    assert rows[long_name]["status"] == "skipped" and "259" in rows[long_name]["reason"]
+    assert rows[long_name]["status"] == "done"  # past 259 characters: written through \\?\ (Plan H2 M4)
     assert rows["a|b"]["status"] == "skipped" and "illegal" in rows["a|b"]["reason"]
     assert rows["trail."]["status"] == "skipped"
     assert rows["ok"]["status"] == "done"
-    assert out.status == "done" and out.artifacts["count"] == 1 and out.artifacts["skipped"] == 3
+    assert out.status == "done" and out.artifacts["count"] == 2 and out.artifacts["skipped"] == 2
     assert not (ex / "C/Windows/System32/Tasks/a|b").exists()
 
 
@@ -220,5 +220,34 @@ def test_bad_path_skips_reserved_names_and_deep_folders(tmp_path):
     assert _bad_path(base / "nullable.txt", ["nullable.txt"]) is None
     deep = Path("C:/" + "/".join(["d" * 49] * 5))  # 253 chars: file path still <= 259
     assert 247 < len(str(deep)) and len(str(deep / "f")) <= 259
-    why = _bad_path(deep / "f", ["f"])
-    assert why and "folder path longer than 247" in why
+    assert _bad_path(deep / "f", ["f"]) is None  # long paths are written through \\?\
+    from dfir.pathsafe import MAX_LONG
+    why = _bad_path(Path("C:/" + "/".join(["d" * 100] * 400)) / "f", ["f"])
+    assert why and f"longer than {MAX_LONG}" in why
+    from dfir.pathsafe import bad_path
+    assert "folder path longer than 247" in bad_path(deep / "f", ["f"])  # the plain rule is unchanged
+
+
+@pytest.mark.skipif(os.name != "nt", reason="\\\\?\\ long paths are a Windows feature")
+def test_destination_between_260_and_32k_is_extracted_via_long_path(env):
+    import shutil
+    from dfir.pathsafe import long_path
+    base = env / "/".join(["d" * 50] * 6)  # ~300 characters before the file even starts
+    ex = base / "02_extracted" / "E001_HOST1"
+    try:
+        out, ctx, _ = _run(env, {"Windows/System32/config/SYSTEM": b"hive"}, extract_dir=ex)
+        dest = ex / "C/Windows/System32/config/SYSTEM"
+        assert len(str(dest)) > 260
+        assert out.status == "done" and out.artifacts["skipped"] == 0
+        (row,) = _part(ctx)
+        assert row["status"] == "done" and row["sha256"] == hashlib.sha256(b"hive").hexdigest()
+        assert long_path(dest).read_bytes() == b"hive"
+        assert str(long_path(dest)).startswith("\\\\?\\")
+        assert [o.file for o in out.outputs if o.file == "SYSTEM"] == ["SYSTEM"]
+    finally:
+        def onexc(func, p, exc):
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        top = env / ("d" * 50)
+        if top.exists():
+            shutil.rmtree(long_path(top), onexc=onexc)

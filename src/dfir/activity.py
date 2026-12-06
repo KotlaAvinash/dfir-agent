@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from dfir.pathsafe import long_path
+
 PHASE_DIRS: dict[str, str] = {
     "identification": "1-identification",
     "preservation": "2-preservation",
@@ -65,14 +67,15 @@ def describe_file(path: Path, format: str, rows: int | None = None) -> OutputFil
     try:
         h = hashlib.sha256()
         m = hashlib.md5()
-        with p.open("rb") as fh:
+        lp = long_path(p)  # a file written past 260 characters must still be described
+        with lp.open("rb") as fh:
             while True:
                 chunk = fh.read(_CHUNK)
                 if not chunk:
                     break
                 h.update(chunk)
                 m.update(chunk)
-        size = p.stat().st_size
+        size = lp.stat().st_size
         digest, md5 = h.hexdigest(), m.hexdigest()
     except OSError:
         size = digest = md5 = None

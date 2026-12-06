@@ -5,8 +5,10 @@
 ``04_detections/<label>/<parser>.csv``, ``export_timeline`` writes ``05_timeline/`` (the
 super-timeline and one file per host) and ``write_parsed_index`` lists the 03_parsed files.
 
-Every CSV is UTF-8 with a BOM (opens correctly in Excel), every cell goes through ``_csv_safe``
-(formula injection), results are streamed in ``_BATCH``-row chunks and each file is written as
+Every CSV is UTF-8 with a BOM (opens correctly in Excel). The ``03_parsed`` files keep the raw
+values exactly as parsed (evidence must not be altered); the other CSVs (04_detections,
+05_timeline, ``_index.csv``) and the report CSVs go through ``_csv_safe`` (formula injection).
+Results are streamed in ``_BATCH``-row chunks and each file is written as
 ``<name>.tmp`` then ``os.replace``d, so a failure never leaves a partial ``.csv`` behind.
 """
 from __future__ import annotations
@@ -104,17 +106,19 @@ def _label(manifest: Manifest, evidence_id: str) -> str:
 class _AtomicCsv:
     """A BOM'd CSV written to ``<name>.tmp``; ``commit`` renames it into place, ``abort`` removes it."""
 
-    def __init__(self, path: Path, header: list[str]):
+    def __init__(self, path: Path, header: list[str], safe: bool = True):
+        """``safe``: formula-escape every cell (``_csv_safe``); False writes the values as they are."""
         self.path = Path(path)
+        self._esc = _csv_safe if safe else (lambda v: v)
         self.tmp = self.path.with_name(self.path.name + ".tmp")
         self.rows = 0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fh = open(self.tmp, "w", encoding="utf-8-sig", newline="")
         self._w = csv.writer(self._fh)
-        self._w.writerow([_csv_safe(h) for h in header])
+        self._w.writerow([self._esc(h) for h in header])
 
     def write(self, cells) -> None:
-        self._w.writerow([_csv_safe(c) for c in cells])
+        self._w.writerow([self._esc(c) for c in cells])
         self.rows += 1
 
     def close(self) -> None:
@@ -197,7 +201,7 @@ def _write_group(con, path: Path, chan: str, keys: list[str], odd: bool) -> Outp
         names.append(n)
     has_extra = bool(rest) or odd
     header = [*_FIXED, *names, *(["extra"] if has_extra else []), "raw_ref", "source_file"]
-    out = _AtomicCsv(path, header)
+    out = _AtomicCsv(path, header, safe=False)  # 03_parsed keeps the raw values (see the module doc)
     try:
         cur = con.execute(
             f"""SELECT {_TS.format(c='ts_utc')}, host, user, event_type, process, pid, parent_process,
@@ -302,6 +306,7 @@ _TL_HEADER = ["ts_utc", "label", "host", "category", "artifact", "event_type", "
 def export_timeline(con, case: Case, manifest: Manifest,
                     on_file: Callable[[OutputFile], None] | None = None) -> list[OutputFile]:
     """``05_timeline/super-timeline.csv`` (every event with a timestamp) and ``by-host/<host>.csv``.
+    Events that back a detection (Hayabusa) are left out, as in 03_parsed: 04_detections has them.
 
     All files are written as ``.tmp`` first and renamed together at the end; if a rename fails the
     not-yet-renamed files are aborted (tmp removed) and the renamed ones were already reported
@@ -320,7 +325,10 @@ def export_timeline(con, case: Case, manifest: Manifest,
                        coalesce(e.category, 'other'), e.artifact, e.event_type, e.user, e.process,
                        e.message, e.raw_ref, e.source_file
                 FROM events e LEFT JOIN _lbl l ON l.evidence_id = e.evidence_id
-                WHERE e.ts_utc IS NOT NULL ORDER BY """
+                WHERE e.ts_utc IS NOT NULL
+                  AND e.id NOT IN (SELECT d FROM (SELECT unnest(event_ids) AS d FROM detections)
+                                   WHERE d IS NOT NULL)
+                ORDER BY """
         cur = con.execute(sel + "e.ts_utc, e.id")
         while batch := cur.fetchmany(_BATCH):
             for r in batch:

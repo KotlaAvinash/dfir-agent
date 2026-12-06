@@ -14,9 +14,13 @@ _WHERE = [
     ("00_brief/", "the brief: what the investigator asked for"),
     ("01_evidence/", "evidence register (labels, hashes, status) and the chain-of-custody log"),
     ("02_extracted/", "files the tool extracted from the evidence, with a hashed index"),
-    ("03_parsed/", "parsed artifacts as CSV, by evidence label and category"),
-    ("04_detections/", "detection-tool results (for example Hayabusa) as CSV"),
-    ("05_timeline/", "the super-timeline and one timeline per host (rows without a timestamp are in 03_parsed only)"),
+    ("03_parsed/", "parsed artifacts as CSV, by evidence label and category; values are kept RAW "
+                   "(exactly as parsed, no spreadsheet-formula escaping: treat a cell starting with "
+                   "= + - @ as text, not a formula, when opening in a spreadsheet)"),
+    ("04_detections/", "detection-tool results (for example Hayabusa) as CSV; formula-like cells are "
+                       "escaped with a leading apostrophe, as in every report CSV"),
+    ("05_timeline/", "the super-timeline and one timeline per host (rows without a timestamp are in "
+                     "03_parsed only; events a detection already represents are in 04_detections only)"),
     ("06_analysis/", "agent working files and transcripts"),
     ("07_reports/", "interim and final reports (final/report.md is the report)"),
     ("logs/", "the activity log and per-phase, tool and agent logs"),

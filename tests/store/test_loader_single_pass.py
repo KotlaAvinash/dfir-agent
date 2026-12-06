@@ -39,7 +39,7 @@ def _tricky_rows():
         {"kind": "event", "message": "uni \u00e9\u65e5\U0001f600\u2028", "host": "H\u00c9",
          "extra": {"u": "\u00e9 \u65e5 \U0001f600 \u2028 \x7f", "k\u00e9y": "v"}},
         {"kind": "event", "message": "ctrl", "extra": {"s": ctrl}},
-        {"kind": "event", "message": {"nested": {"x": 1.5, "y": "\u00e9"}}, "pid": 1.0, "host": True,
+        {"kind": "event", "message": {"nested": {"x": 1.5, "y": "\u00e9"}}, "pid": 1.0, "host": {"a": 1},  # a host that is already its own normal form
          "user": 1e20, "process": [1, "a"], "action": False, "src_ip": 12345678901234567890123,
          "dst_ip": -7, "extra": "just a string"},
         {"kind": "event", "message": "nan", "extra": {"n": float("nan"), "i": float("inf"),
@@ -105,6 +105,43 @@ def test_stored_values_match_the_row_by_row_loader(tmp_path):
     for a, b in zip(ev_new, ev_old):
         assert a == b
     assert det_new == det_old
+
+
+def test_host_is_normalised_and_the_original_kept_in_extra(tmp_path):
+    """Plan H2 M1: HOST.domain.local and host -> HOST; extra.host_raw only when it differs."""
+    f = tmp_path / "rows.jsonl"
+    _write_lines(f, [
+        {"kind": "event", "message": "fqdn", "host": "WS01.corp.local", "extra": {"k": 1}},
+        {"kind": "event", "message": "lower", "host": "ws01"},
+        {"kind": "event", "message": "same", "host": "WS01", "extra": {"k": 2}},
+        {"kind": "event", "message": "ip4", "host": "10.1.2.3"},
+        {"kind": "event", "message": "ip6", "host": "fe80::1", "extra": {"k": 3}},
+        {"kind": "event", "message": "none"},
+        {"kind": "event", "message": "uni", "host": "hé.example.com"},
+        {"kind": "event", "message": "dot", "host": ".weird"},
+        {"kind": "event", "message": "keeps parser host_raw", "host": "a.b", "extra": {"host_raw": "x"}},
+        {"kind": "event", "message": "non-object extra", "host": "a.b", "extra": [1, 2]},
+        {"kind": "event", "message": "odd float", "host": "f.g", "extra": {"v": 1e-7}},
+        {"kind": "event", "message": "bad ts", "host": "t.u", "ts_utc": "nope"},
+        {"kind": "detection", "rule_id": "r", "event": {"message": "det", "host": "dc01.corp.local"}},
+    ])
+    con = open_store(tmp_path / "c.duckdb")
+    ld.load_rows(con, f, "E1", "s")
+    got = {m: (h, x) for m, h, x in con.execute(
+        "SELECT message, host, extra::VARCHAR FROM events").fetchall()}
+    assert got["fqdn"] == ("WS01", '{"k":1,"host_raw":"WS01.corp.local"}')
+    assert got["lower"] == ("WS01", '{"host_raw":"ws01"}')
+    assert got["same"] == ("WS01", '{"k":2}')
+    assert got["ip4"] == ("10.1.2.3", None)
+    assert got["ip6"] == ("fe80::1", '{"k":3}')
+    assert got["none"] == (None, None)
+    assert got["uni"] == ("HÉ", '{"host_raw":"h\\u00e9.example.com"}')
+    assert got["dot"] == (".weird", None)
+    assert got["keeps parser host_raw"] == ("A", '{"host_raw":"x"}')
+    assert got["non-object extra"] == ("A", "[1,2]")
+    assert got["odd float"][0] == "F" and '"host_raw":"f.g"' in got["odd float"][1]
+    assert got["bad ts"][0] == "T" and '"host_raw":"t.u"' in got["bad ts"][1] and "_ts_raw" in got["bad ts"][1]
+    assert got["det"][0] == "DC01" and '"host_raw":"dc01.corp.local"' in got["det"][1]
 
 
 def test_extra_json_is_ascii_and_compact(tmp_path):

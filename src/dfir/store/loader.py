@@ -19,6 +19,10 @@ distinct artifacts (for ``category``/``family``) and the rare rows described bel
 - ``extra`` of an event: compact JSON with ``ensure_ascii=True`` (``_json``); DuckDB's own
   serialisation is kept where it is byte-identical, non-ASCII characters are escaped in SQL, and
   values whose number or control-character formatting would differ go through Python;
+- ``host`` is normalised for grouping and timelines (``_host_norm``): the first DNS label in upper
+  case, so ``HOST.domain.local`` and ``host`` are both ``HOST``; IP addresses are left alone. The
+  original goes in ``extra.host_raw`` only when it differs (this is the one deliberate departure
+  from the row-by-row values; the oracle test compares on rows whose host is already normal);
 - detection rows take their event fields from the nested ``event`` object as before (DuckDB
   ``json_extract``), ``mitre`` is the list of ``str()`` of its items.
 
@@ -267,28 +271,49 @@ def _val(c: str, fix: bool) -> str:
     return f"coalesce(x.{c}, {_fast(f't.{c}')})" if fix else _fast(f"t.{c}")
 
 
+def _host_norm(h: str) -> str:
+    """SQL: the host name used for grouping and timelines (Plan H2 M1). ``HOST.domain.local`` and
+    ``host`` both become ``HOST`` (first DNS label, upper case). IP addresses (IPv4, or anything
+    with a colon) and names whose first label is empty are left as they are."""
+    return (f"CASE WHEN {h} IS NULL THEN NULL "
+            f"WHEN regexp_matches(trim({h}), '^[0-9]{{1,3}}([.][0-9]{{1,3}}){{3}}$') "
+            f"OR contains({h}, ':') THEN {h} "
+            f"WHEN length(split_part(trim({h}), '.', 1)) = 0 THEN {h} "
+            f"ELSE upper(split_part(trim({h}), '.', 1)) END")
+
+
 def _insert_events(con, params: dict, fix: bool) -> int:
     join = "LEFT JOIN _fix x ON x.ord = t.ord" if fix else ""
     fields = ", ".join(
         f"CASE WHEN t.kind = 'detection' THEN json_extract_string(t.event, '$.{c}') "
         f"ELSE {_val(c, fix)} END AS {c}" for c in _EVENT_FIELDS)
     extra = f"coalesce(x.extra::JSON, {_fast_extra('t.extra')})" if fix else _fast_extra("t.extra")
+    ts_extra = ("CASE WHEN f.ts_utc IS NOT NULL AND try_cast(f.ts_utc AS TIMESTAMPTZ) IS NULL "
+                "THEN json_merge_patch(coalesce(f.extra, '{}'::JSON), json_object('_ts_raw', f.ts_utc)) "
+                "ELSE f.extra END")
+    # the original host goes to extra.host_raw, only when normalising changed it (and never over a
+    # host_raw the parser wrote itself, or into an extra that is not an object)
+    merged = (f"json_merge_patch(coalesce(({ts_extra}), '{{}}'::JSON), "
+              "json_object('host_raw', f.host))::VARCHAR")
+    raw_host = f"({_fast_extra(merged)})::JSON"
     r = con.execute(f"""
         INSERT INTO events(id, ts_utc, ts_source_tz, evidence_id, host, artifact, parser,
             event_type, user, process, pid, parent_process, src_ip, dst_ip, object_path,
             action, message, extra, raw_ref, category, family, source_file)
         SELECT $base + row_number() OVER (ORDER BY f.ord) AS id,
-            try_cast(f.ts_utc AS TIMESTAMPTZ), f.ts_source_tz, $eid, f.host, f.artifact, $parser,
+            try_cast(f.ts_utc AS TIMESTAMPTZ), f.ts_source_tz, $eid, f.hn, f.artifact, $parser,
             f.event_type, f.user, f.process, try_cast(f.pid AS BIGINT), f.parent_process,
             f.src_ip, f.dst_ip, f.object_path, f.action, f.message,
-            CASE WHEN f.ts_utc IS NOT NULL AND try_cast(f.ts_utc AS TIMESTAMPTZ) IS NULL
-                 THEN json_merge_patch(coalesce(f.extra, '{{}}'::JSON), json_object('_ts_raw', f.ts_utc))
-                 ELSE f.extra END,
+            CASE WHEN f.host IS NOT NULL AND f.hn <> f.host
+                      AND (f.extra IS NULL OR json_type(f.extra) = 'OBJECT')
+                      AND (f.extra IS NULL OR json_extract(f.extra, '$.host_raw') IS NULL)
+                 THEN {raw_host} ELSE {ts_extra} END,
             f.raw_ref, c.category, c.family, f.source_file
-        FROM (SELECT t.ord, {fields},
-                     CASE WHEN t.kind = 'detection' THEN json_extract(t.event, '$.extra')
-                          ELSE {extra} END AS extra
-              FROM {_src('t')} {join} WHERE {_valid('t.')}) f
+        FROM (SELECT g.*, {_host_norm('g.host')} AS hn
+              FROM (SELECT t.ord, {fields},
+                           CASE WHEN t.kind = 'detection' THEN json_extract(t.event, '$.extra')
+                                ELSE {extra} END AS extra
+                    FROM {_src('t')} {join} WHERE {_valid('t.')}) g) f
         LEFT JOIN _cat c ON f.artifact IS NOT DISTINCT FROM c.artifact
         ORDER BY id""", params)
     return int(r.fetchone()[0])

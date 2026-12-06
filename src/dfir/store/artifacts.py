@@ -13,6 +13,8 @@ import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
+from dfir.pathsafe import long_path
+
 INDEX_COLUMNS = ["path_in_image", "extracted_path", "size_bytes", "sha256", "md5", "mtime_utc", "atime_utc",
                  "ctime_utc", "btime_utc", "status", "reason", "step"]
 
@@ -53,6 +55,7 @@ def copy_hashed(src, dest: Path) -> tuple[str, int, str]:
 def write_hashed(fi, dest: Path, check=None) -> tuple[str, int, str]:
     """Stream the binary file object ``fi`` into ``dest`` (sha256 and md5 while writing, read-only after).
     ``check(bytes_so_far)`` may raise to abort; a failed write leaves no partial file."""
+    dest = long_path(dest)  # \\?\ form past ~250 characters (Windows): no 260-character limit
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         os.chmod(dest, stat.S_IWRITE | stat.S_IREAD)

@@ -5,23 +5,45 @@ import os
 from pathlib import Path
 
 MAX_PATH = 259
+MAX_DIR = 247  # Windows refuses to create a directory longer than this (8.3 name reserve)
+MAX_LONG = 32000  # a Windows path with the \\?\ prefix may be up to 32767 characters; keep a margin
 
 
 def fs_key(p) -> str:
     """Comparison key for a file path: absolute, normalised separators, case-folded on Windows.
     The one normaliser for member paths (log sources, evtx_source, Hayabusa's EvtxFile)."""
     return os.path.normcase(os.path.abspath(str(p)))
-MAX_DIR = 247  # Windows refuses to create a directory longer than this (8.3 name reserve)
+
+
+def long_path(p) -> Path:
+    """``p`` in the form to open, create or delete it with: on Windows an absolute ``\\\\?\\`` path
+    (``\\\\?\\UNC\\server\\share`` for a share) once it is near the 260-character limit, which lifts
+    that limit to about 32k. Anywhere else, or for a short path, ``p`` unchanged. Only for file
+    operations: keep the plain path for display, the index and comparisons."""
+    p = Path(p)
+    if os.name != "nt" or len(str(p)) < MAX_DIR - 7:
+        return p
+    s = os.path.abspath(str(p))
+    if s.startswith("\\\\?\\"):
+        return Path(s)
+    if s.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + s[2:])
+    return Path("\\\\?\\" + s)
 ILLEGAL = set('<>:"|?*')
 RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
             *(f"lpt{i}" for i in range(1, 10)), "conin$", "conout$"}
 
 
-def bad_path(dest: Path, rel: list[str]) -> str | None:
-    """Why ``dest`` (built from the name components ``rel``) cannot be written, else None."""
-    if len(str(dest)) > MAX_PATH:
+def bad_path(dest: Path, rel: list[str], long_paths: bool = False) -> str | None:
+    """Why ``dest`` (built from the name components ``rel``) cannot be written, else None.
+    ``long_paths``: the writer uses ``long_path`` (``\\\\?\\``), so only a path beyond about 32k
+    characters is refused instead of one beyond 259."""
+    if long_paths:
+        if len(str(dest)) > MAX_LONG:
+            return f"destination path longer than {MAX_LONG} characters ({len(str(dest))})"
+    elif len(str(dest)) > MAX_PATH:
         return f"destination path longer than {MAX_PATH} characters ({len(str(dest))})"
-    if len(str(dest.parent)) > MAX_DIR:
+    elif len(str(dest.parent)) > MAX_DIR:
         return (f"destination folder path longer than {MAX_DIR} characters ({len(str(dest.parent))}); "
                 "Windows cannot create it")
     for comp in rel:

@@ -104,7 +104,9 @@ def _cap(caps: dict[str, int], name: str) -> int | None:
     return caps.get("*")
 
 
-_bad_path = bad_path  # shared rules live in dfir.pathsafe
+def _bad_path(dest, rel):
+    """Shared rules live in dfir.pathsafe; extraction writes through ``\\\\?\\`` long paths."""
+    return bad_path(dest, rel, long_paths=True)
 
 
 @register

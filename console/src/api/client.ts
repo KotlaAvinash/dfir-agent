@@ -87,7 +87,7 @@ export const getTrail = (id: string, agent: string, after?: number) =>
   request<TrailPage>(`${caseBase(id)}/agents/${enc(agent)}/trail${query({ after })}`);
 export const getPhaseLog = (id: string, phase: PhaseName, offset?: number) =>
   request<PhaseLogResponse>(`${caseBase(id)}/phase-logs/${enc(phase)}${query({ offset })}`);
-export const getFindings =(id: string) => request<Finding[]>(`${caseBase(id)}/findings`);
+export const getFindings = (id: string) => request<Finding[]>(`${caseBase(id)}/findings`);
 export const getFinding = (id: string, findingId: string) =>
   request<FindingDetail>(`${caseBase(id)}/findings/${enc(findingId)}`);
 export const getTimeline = (id: string, params?: TimelineParams) =>

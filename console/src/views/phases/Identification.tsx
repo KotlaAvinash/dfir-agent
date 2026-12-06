@@ -2,7 +2,7 @@ import { getEvidence, getQuestions } from "../../api/client";
 import type { CaseDetail, EvidenceItem, Question } from "../../api/types";
 import { useCase } from "../../shell/CaseContext";
 import { PhaseLog } from "./PhaseLog";
-import { baseName,CommandBox, formatBytes, PhaseHeader, Section, shellWord, StatusPill, useResource } from "./common";
+import { baseName, CommandBox, formatBytes, PhaseHeader, Section, shellWord, StatusPill, useResource } from "./common";
 
 function confidence(e: EvidenceItem): string | null {
   if (e.log_score === null || e.log_score === undefined) return null;

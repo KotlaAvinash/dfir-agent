@@ -65,6 +65,8 @@ function PhaseLogPanel({ caseId, phase, running }: { caseId: string; phase: Phas
   const [evidence, setEvidence] = useState("");
   const next = useRef<number | null>(null);
   const busy = useRef(false);
+  const wasRunning = useRef(false);
+  const finalQueued = useRef(false);
 
   // one in-flight request outlives a change of `running`, so only unmounting drops its answer
   const alive = useRef(true);
@@ -93,24 +95,43 @@ function PhaseLogPanel({ caseId, phase, running }: { caseId: string; phase: Phas
     const load = (first: boolean) => {
       if (busy.current) return;
       busy.current = true;
+      const done = () => {
+        busy.current = false;
+        // the final load was asked for while this request was in flight
+        if (finalQueued.current && alive.current) {
+          finalQueued.current = false;
+          load(next.current === null);
+        }
+      };
       getPhaseLog(caseId, phase, first ? undefined : (next.current ?? undefined)).then(
         (r) => {
-          busy.current = false;
-          if (!alive.current) return;
-          apply(r, first);
-          setLoaded(true);
+          if (alive.current) {
+            apply(r, first);
+            setLoaded(true);
+          }
+          done();
         },
         (e: unknown) => {
-          busy.current = false;
-          if (!alive.current) return;
-          setError(e instanceof Error ? e.message : "request failed");
-          setLoaded(true);
+          if (alive.current) {
+            setError(e instanceof Error ? e.message : "request failed");
+            setLoaded(true);
+          }
+          done();
         },
       );
     };
     // the first load is the tail; while the case runs, later loads continue from next_offset
     if (next.current === null) load(true);
-    if (!running) return;
+    if (!running) {
+      // polling just stopped: one last load picks up what was written since the final tick
+      if (wasRunning.current && next.current !== null) {
+        if (busy.current) finalQueued.current = true;
+        else load(false);
+      }
+      wasRunning.current = false;
+      return;
+    }
+    wasRunning.current = true;
     // a failed first load is retried by the next tick
     const timer = setInterval(() => load(next.current === null), POLL_MS);
     return () => clearInterval(timer);

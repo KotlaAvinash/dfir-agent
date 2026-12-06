@@ -122,6 +122,33 @@ describe("PhaseLog", () => {
     expect(logPre()).toHaveTextContent("second_action");
   });
 
+  it("does one final load from next_offset when the run ends", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    ctx.detail = { status: "running" };
+    const first = `${HEAD("first_action", "E001", "done")}\n`;
+    const closing = `${HEAD("closing_action", "E001", "done")}\n`;
+    vi.mocked(getPhaseLog)
+      .mockResolvedValueOnce(resp(first, { next_offset: 77 }))
+      .mockResolvedValue(resp(closing, { offset: 77, next_offset: 150 }));
+    const { rerender } = render(<PhaseLog phase="examination" />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(vi.mocked(getPhaseLog)).toHaveBeenCalledTimes(1);
+    ctx.detail = { status: "done" };
+    rerender(<PhaseLog phase="examination" />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(vi.mocked(getPhaseLog)).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(getPhaseLog).mock.calls[1][2]).toBe(77);
+    expect(logPre()).toHaveTextContent("closing_action");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(vi.mocked(getPhaseLog)).toHaveBeenCalledTimes(2);
+  });
+
   it("does not poll when the case is not running", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: false });
     render(<PhaseLog phase="examination" />);

@@ -1,10 +1,9 @@
 import { useMemo } from "react";
-import { getSteps } from "../../api/client";
+import { fileUrl, getSteps } from "../../api/client";
 import type { Step } from "../../api/types";
 import { deriveRunning, highestSeq, slotView } from "../../live/records";
 import { MIN_SLOTS } from "../../live/useLiveActivity";
 import { useCase } from "../../shell/CaseContext";
-import { fileUrl } from "../../api/client";
 import { PhaseLog } from "./PhaseLog";
 import {
   CommandBox,

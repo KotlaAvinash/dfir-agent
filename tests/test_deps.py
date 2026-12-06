@@ -274,6 +274,23 @@ def test_volatility_symbols_check_finds_windows_folder(tmp_path, monkeypatch):
     assert deps._volatility_symbols_check(s).ok
 
 
+def test_volatility_symbols_check_ignores_helper_jsons(tmp_path, monkeypatch):
+    monkeypatch.setattr(deps, "_volatility_default_symbol_dirs", lambda: [])
+    (tmp_path / "windows" / "bigpools").mkdir(parents=True)
+    (tmp_path / "windows" / "bigpools" / "x.json").write_text("{}")
+    (tmp_path / "windows" / "callbacks-x64.json").write_text("{}")
+    s = Settings(workers=1, tools={}, volatility_symbols_dir=tmp_path, volatility_offline=True)
+    assert not deps._volatility_symbols_check(s).ok
+
+
+def test_volatility_symbols_check_real_default_dirs_offline(tmp_path):
+    if any(deps._has_windows_symbols(d) for d in deps._volatility_default_symbol_dirs()):
+        pytest.skip("a real Windows kernel symbol pack is installed on this machine")
+    s = Settings(workers=1, tools={}, volatility_symbols_dir=tmp_path, volatility_offline=True)
+    r = deps._volatility_symbols_check(s)
+    assert not r.ok and str(tmp_path) in r.detail
+
+
 def test_optional_tool_check_reports_absence(monkeypatch):
     monkeypatch.setattr(deps.shutil, "which", lambda n: None)
     r = deps._optional_tool_check("tshark")(Settings(workers=1, tools={}))

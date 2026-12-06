@@ -308,8 +308,13 @@ def _has_windows_symbols(d: Path) -> bool:
             return False
         if any(d.glob("windows*.zip")):
             return True
+        # kernel symbol tables only: windows/<name>.pdb/<GUID>-<age>.json[.xz]; the helper type
+        # JSONs Volatility ships (windows/bigpools/*.json, windows/callbacks-x64.json) do not count
         w = d / "windows"
-        return w.is_dir() and (any(w.rglob("*.json.xz")) or any(w.rglob("*.json")))
+        if not w.is_dir():
+            return False
+        return any(any(p.glob("*.json.xz")) or any(p.glob("*.json"))
+                   for p in w.rglob("*.pdb") if p.is_dir())
     except OSError:
         return False
 

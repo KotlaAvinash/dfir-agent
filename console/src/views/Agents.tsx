@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { getAgents } from "../api/client";
+import { agentKey } from "../live/records";
 import { useCase } from "../shell/CaseContext";
 import { TrailBody } from "./phases/Analysis";
 import { Section, StatusPill, useResource } from "./phases/common";
@@ -43,7 +44,7 @@ export function Agents() {
                 <tbody>
                   {shown.map((a) => (
                     <tr
-                      key={`${a.run_id ?? ""}|${a.name}`}
+                      key={agentKey(a.name, a.run_id)}
                       className="click"
                       onClick={() => openDrawer({ kind: "Agent", title: `${a.name} (${a.role})`, body: <TrailBody caseId={caseId} agent={a} /> })}
                     >

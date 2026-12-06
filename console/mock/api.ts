@@ -202,6 +202,9 @@ export function handleApi(
       if (rest.length === 1) return json(200, c.agents);
       if (rest[2] !== "trail") return null;
       const trail = Object.prototype.hasOwnProperty.call(c.trails, rest[1]) ? c.trails[rest[1]] : undefined;
+      // like the server: a run_id picks that run's trail; the fixture has one run per agent
+      const runId = q.get("run_id");
+      if (runId && !c.agents.some((a) => a.name === rest[1] && a.run_id === runId)) return notFound("agent");
       return trail ? json(200, trailPage(trail, q)) : notFound("agent");
     }
     case "findings": {

@@ -172,7 +172,7 @@ describe("lint guard", () => {
     );
     expect(msgs.map((m) => m.ruleId)).toContain("react/no-danger");
     expect(msgs.some((m) => m.severity === 2)).toBe(true);
-  });
+  }, 30_000); // the first lintText loads ESLint and its plugins: slow when the whole suite runs in parallel
 
   it("fails on javascript: URLs and passes clean code", async () => {
     const bad = await lint(`export const X = () => <a href="javascript:alert(1)">x</a>;\n`);

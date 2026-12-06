@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { fileUrl, getActivity, getAgents, getTrail } from "../../api/client";
 import type { ActivityRecord, Agent, TrailEntry } from "../../api/types";
-import { highestSeq, mergeRecords, recordText } from "../../live/records";
+import { agentKey, highestSeq, mergeRecords, recordText } from "../../live/records";
 import { useCase } from "../../shell/CaseContext";
 import { LiveFeed } from "../Feed";
 import { PhaseLog } from "./PhaseLog";
@@ -44,7 +44,7 @@ export function TrailBody({ caseId, agent }: { caseId: string; agent: Agent }) {
   const load = (after?: number) => {
     setBusy(true);
     setError(null);
-    return getTrail(caseId, agent.name, after).then(
+    return getTrail(caseId, agent.name, after, agent.run_id).then(
       (p) => {
         setEntries((cur) => {
           const have = new Set(cur.map((x) => x.index));
@@ -66,7 +66,7 @@ export function TrailBody({ caseId, agent }: { caseId: string; agent: Agent }) {
     void load();
     // one first page per opened agent
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [caseId, agent.name]);
+  }, [caseId, agent.name, agent.run_id]);
 
   return (
     <>
@@ -147,10 +147,15 @@ export function Analysis() {
   );
   const records = useMemo(() => mergeRecords(page.data?.records ?? [], liveRecords), [page.data, liveRecords]);
 
-  // the current action of an agent is the message of its latest record
+  // the current action of an agent is the message of its latest record in the agent's own run
   const latest = useMemo(() => {
     const m = new Map<string, ActivityRecord>();
-    for (const r of liveRecords) if (r.actor.startsWith("agent:")) m.set(r.actor.slice(6), r);
+    for (const r of liveRecords) {
+      if (!r.actor.startsWith("agent:")) continue;
+      const name = r.actor.slice(6);
+      m.set(agentKey(name, r.run_id), r);
+      m.set(agentKey(name, null), r); // an older server that tags no agent with a run
+    }
     return m;
   }, [liveRecords]);
 
@@ -175,13 +180,14 @@ export function Analysis() {
             {(list) => (
               <ul className="agents" aria-label="Agents">
                 {list.map((a) => {
-                  const current = latest.get(a.name);
+                  const key = agentKey(a.name, a.run_id);
+                  const current = latest.get(key);
                   const action = current ? recordText(current) : a.current_action;
                   const pct = a.step_budget ? Math.min(100, Math.round((a.steps_used / a.step_budget) * 100)) : 0;
                   const open = () =>
                     openDrawer({ kind: "Agent", title: `${a.name} (${a.role})`, body: <TrailBody caseId={caseId} agent={a} /> });
                   return (
-                    <li key={a.name} className="card agent" onClick={open}>
+                    <li key={key} className="card agent" onClick={open}>
                       <div>
                         <button type="button" className="linklike" onClick={(e) => { e.stopPropagation(); open(); }}>
                           {a.name}
@@ -189,6 +195,7 @@ export function Analysis() {
                         <StatusPill status={a.status} />
                       </div>
                       <div className="hint">{a.role}</div>
+                      {a.run_id && a.run_id !== detail.run_id && <div className="hint mono">run {a.run_id}</div>}
                       <div className="hint">{a.model ?? "model unknown"}</div>
                       {a.log_path && (
                         <div className="hint">

@@ -370,8 +370,28 @@ describe("Analysis", () => {
     await openPhase(/analysis/i);
     const list = await screen.findByLabelText("Agents");
     await waitFor(() => expect(subscribeActivity).toHaveBeenCalled());
-    act(() => push(record(fx.detail.last_seq + 1, { actor: "agent:windows", message: "fresh live thought" })));
+    const runId = fx.agents.find((a) => a.name === "windows")!.run_id!;
+    act(() => push(record(fx.detail.last_seq + 1, { actor: "agent:windows", run_id: runId, message: "fresh live thought" })));
     await waitFor(() => expect(within(list).getByText("windows").closest("li")).toHaveTextContent("fresh live thought"));
+  });
+
+  it("keeps one card per agent and run, and live records only update their own run's card", async () => {
+    const lead = structuredClone(fx.agents.find((a) => a.name === "lead")!);
+    vi.mocked(getAgents).mockResolvedValue([
+      { ...lead, run_id: "R-new", current_action: "new run action" },
+      { ...lead, run_id: "R-old", status: "done", current_action: "old run action" },
+    ]);
+    await openPhase(/analysis/i);
+    const list = await screen.findByLabelText("Agents");
+    const cards = within(list).getAllByRole("listitem");
+    expect(cards).toHaveLength(2);
+    expect(cards[1]).toHaveTextContent("R-old");
+    await waitFor(() => expect(subscribeActivity).toHaveBeenCalled());
+    act(() => push(record(fx.detail.last_seq + 1, { actor: "agent:lead", run_id: "R-new", message: "live in new run" })));
+    await waitFor(() => expect(within(list).getAllByRole("listitem")[0]).toHaveTextContent("live in new run"));
+    expect(within(list).getAllByRole("listitem")[1]).toHaveTextContent("old run action");
+    await userEvent.click(within(cards[1]).getByRole("button", { name: /lead/i }));
+    await waitFor(() => expect(getTrail).toHaveBeenCalledWith(FIXTURE_CASE_ID, "lead", undefined, "R-old"));
   });
 
   it("opens the reasoning trail and tool calls in the drawer, paged", async () => {
@@ -394,7 +414,7 @@ describe("Analysis", () => {
     expect(drawer).toHaveTextContent(/SELECT 1/);
     await userEvent.click(within(drawer).getByRole("button", { name: /load more/i }));
     expect(await within(drawer).findByText("trail entry 21")).toBeInTheDocument();
-    expect(getTrail).toHaveBeenLastCalledWith(FIXTURE_CASE_ID, "lead", 20);
+    expect(getTrail).toHaveBeenLastCalledWith(FIXTURE_CASE_ID, "lead", 20, fx.agents.find((a) => a.name === "lead")!.run_id);
   });
 
   it("explains an agent with no trail yet", async () => {
@@ -695,7 +715,7 @@ describe("empty strings from the real log", () => {
     act(() =>
       push(
         record(fx.detail.last_seq + 1, {
-          kind: "agent_tool_call", actor: `agent:${agent.name}`, action: "query_events", message: "", status: "done",
+          kind: "agent_tool_call", actor: `agent:${agent.name}`, run_id: agent.run_id!, action: "query_events", message: "", status: "done",
           details: { arguments: { host: "WS01" } },
         }),
       ),

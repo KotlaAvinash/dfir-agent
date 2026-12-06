@@ -111,6 +111,16 @@ describe("api client", () => {
     expect(lastCall().url).toBe("/api/cases/c1/agents/lead/trail?after=12");
   });
 
+  it("getTrail passes the agent's run", async () => {
+    fetchMock.mockImplementation(async () => jsonResponse({ entries: [], next_after: null }));
+    await getTrail("c1", "lead", undefined, "R 1");
+    expect(lastCall().url).toBe("/api/cases/c1/agents/lead/trail?run_id=R%201");
+    await getTrail("c1", "lead", 12, "R1");
+    expect(lastCall().url).toBe("/api/cases/c1/agents/lead/trail?after=12&run_id=R1");
+    await getTrail("c1", "lead", undefined, null);
+    expect(lastCall().url).toBe("/api/cases/c1/agents/lead/trail");
+  });
+
   it("fileUrl builds an encoded download URL without fetching", () => {
     expect(fileUrl("c1", "07_reports/final/report.md")).toBe(
       "/api/cases/c1/files?path=07_reports%2Ffinal%2Freport.md",

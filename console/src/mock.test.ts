@@ -238,6 +238,13 @@ describe("agents trail, custody, files", () => {
     expect(get(`${base}/agents/nobody/trail`).status).toBe(404);
   });
 
+  it("honours run_id on a trail like the server", () => {
+    const lead = get<Agent[]>(`${base}/agents`).body.find((a) => a.run_id)!;
+    const url = `${base}/agents/${encodeURIComponent(lead.name)}/trail`;
+    expect(get(`${url}?run_id=${encodeURIComponent(lead.run_id!)}`).status).toBe(200);
+    expect(get(`${url}?run_id=other-run`).status).toBe(404);
+  });
+
   it("serves custody and an attachment-only file route", () => {
     const cust = get<unknown[]>(`${base}/custody`).body;
     expect(cust.length).toBeGreaterThan(3);

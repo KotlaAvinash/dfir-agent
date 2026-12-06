@@ -417,6 +417,29 @@ describe("Agents", () => {
     expect(within(table).getByText("old-agent")).toBeInTheDocument();
   });
 
+  it("lists the same agent once per run and opens the trail of the picked run", async () => {
+    const user = userEvent.setup();
+    detailPatch = { runs: ["R-new", "R-old"], run_id: "R-new" };
+    const lead = structuredClone(fx.agents[0]);
+    vi.mocked(getAgents).mockResolvedValue([
+      { ...lead, run_id: "R-new", current_action: "new run action" },
+      { ...lead, run_id: "R-old", current_action: "old run action" },
+    ]);
+    await openWorkspace(/^agents$/i);
+    const table = await screen.findByRole("table", { name: "Agents" });
+    expect(within(table).getAllByRole("row")).toHaveLength(2);
+    expect(within(table).getByText("new run action")).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("Run"), "R-old");
+    expect(within(table).getAllByRole("row")).toHaveLength(2);
+    expect(within(table).getByText("old run action")).toBeInTheDocument();
+    expect(within(table).queryByText("new run action")).toBeNull();
+    await user.click(within(table).getByText(lead.name).closest("tr")!);
+    await waitFor(() => expect(getTrail).toHaveBeenCalled());
+    expect(vi.mocked(getTrail).mock.calls.at(-1)).toEqual([FIXTURE_CASE_ID, lead.name, undefined, "R-old"]);
+    await user.selectOptions(screen.getByLabelText("Run"), "");
+    expect(within(table).getAllByRole("row")).toHaveLength(3);
+  });
+
   it("shows every agent when the server tags none with a run", async () => {
     vi.mocked(getAgents).mockResolvedValue(structuredClone(fx.agents).map((a) => ({ ...a, run_id: null })));
     await openWorkspace(/^agents$/i);

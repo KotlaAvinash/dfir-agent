@@ -61,6 +61,8 @@ export function LiveOverview() {
     ? live.currentPhases.map((p) => PHASE_LABELS[p.phase]).join(", ")
     : "Not started";
   const conn = live.connection ? CONNECTION_TEXT[live.connection] : null;
+  // the list has one entry per agent and run; count each agent once
+  const agentNames = new Set(live.agents.map((a) => a.name)).size;
 
   return (
     <div className="panel-body">
@@ -84,7 +86,7 @@ export function LiveOverview() {
             <div className="card" aria-label="Agents active">
               <h3>Agents active</h3>
               <div className="big">{live.counters.agentsActive}</div>
-              <div className="hint">{live.agents.length ? `${live.agents.length} agents in this case` : " "}</div>
+              <div className="hint">{agentNames ? `${agentNames} agents in this case` : " "}</div>
             </div>
             <div className="card" aria-label="Tools running">
               <h3>Tools running</h3>

@@ -36,10 +36,22 @@ def test_drive_letter_move_keeps_id_label_and_state(tmp_path):
     assert (j.sha256, j.md5, j.host, j.os, j.probed) == (sha, md5, "WS01", "windows", True)
     assert j.status == "pending" and j.playbook == "windows_disk"
     assert m2.changed == []  # not re-parsed: events are tied to the evidence id
-    assert any("moved from" in n for n in j.notes)
+    assert any("moved from" in n and "(same content, sha256 verified)" in n for n in j.notes)
     # round trip keeps moved_from
     m2.save(tmp_path / "m.json")
     assert Manifest.load(tmp_path / "m.json").items[0].moved_from == str(old.resolve())
+
+
+def test_pcap_is_unsupported_with_network_label(tmp_path):
+    from dfir.intake.labels import assign_labels
+    p = tmp_path / "in" / "cap.pcap"
+    p.parent.mkdir()
+    p.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 60)
+    m = build_manifest([p.parent])
+    assign_labels(m)
+    it = m.items[0]
+    assert it.kind == "pcap" and it.status == "unsupported" and it.playbook is None
+    assert it.label.startswith("N001_")
 
 
 def test_different_size_is_not_a_move(tmp_path):

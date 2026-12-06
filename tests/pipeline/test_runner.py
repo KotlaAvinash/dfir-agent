@@ -18,7 +18,7 @@ from dfir.store.schema import open_store
 def _write_pb(d, name, steps):
     lines = [f"name: {name}", "steps:"]
     for sid, parser, needs in steps:
-        lines += [f"  - id: {sid}", f"    parser: {parser}", f"    needs: [{', '.join(needs)}]", "    tier: fast"]
+        lines += [f"  - id: {sid}", f"    parser: {parser}", f"    needs: [{', '.join(needs)}]"]
     (d / f"{name}.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -136,7 +136,8 @@ def test_dissect_step_expands_per_plugin_group():
     expanded = [s for s in pb.steps if s.id in _GROUP_STEPS]
     assert [s.id for s in expanded] == [f"dissect_{g}" for g in groups]
     for s, (g, plugins) in zip(expanded, groups.items()):
-        assert (s.parser, s.needs, s.after, s.tier) == ("dissect_windows", [], [], "fast")
+        assert (s.parser, s.needs, s.after) == ("dissect_windows", [], [])
+        assert not hasattr(s, "tier")
         assert s.params == {"group": g, "plugins": plugins}
     assert "dissect_windows" not in {s.id for s in pb.steps}
     # the groups come from the settings handed to the loader

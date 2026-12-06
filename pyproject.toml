@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "dfir"
 version = "0.1.0"
 description = "Autonomous DFIR agent"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.12,<3.14"
 # Compatible-release bounds around the tested versions (exact versions: requirements.lock).
 dependencies = [
     "dissect>=3.22,<3.23",

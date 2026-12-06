@@ -1,4 +1,4 @@
-"""Playbook loading (YAML: name, steps: [{id, parser, needs, tier, timeout_s}]).
+"""Playbook loading (YAML: name, steps: [{id, parser, needs, timeout_s}]).
 
 ``timeout_s`` is optional: absent -> the global ``settings.step_timeout_s``;
 ``null`` -> no timeout (e.g. hashing a multi-TB image); a number -> that many seconds.
@@ -6,7 +6,7 @@
 ``when`` is optional: an evidence item attribute; while it is falsy the step is skipped.
 ``expand`` is optional: the name of a settings mapping of group name -> list (e.g.
 ``dissect_plugin_groups``). The step is replaced by one step per group, id ``expand_id`` with
-``{group}`` filled in (default ``<id>_{group}``), same parser, needs, after, tier, timeout and
+``{group}`` filled in (default ``<id>_{group}``), same parser, needs, after, timeout and
 when, and ``params = {"group": <name>, "plugins": <list>}``. A ``needs`` or ``after`` naming the
 original id resolves to all of the group steps.
 """
@@ -28,7 +28,6 @@ class PlaybookStep:
     id: str
     parser: str
     needs: list[str] = field(default_factory=list)
-    tier: str = "fast"
     timeout_s: int | float | None = USE_SETTINGS
     when: str | None = None  # EvidenceItem attribute: the step is skipped while it is falsy
     # ordering only: scheduled once these steps have finished with ANY status (never skipped for it)
@@ -99,8 +98,7 @@ def _expand(name: str, raw: list[dict], settings) -> tuple[list[PlaybookStep], d
     aliases: dict[str, list[str]] = {}
     for s in raw:
         base = dict(id=s["id"], parser=s["parser"], needs=list(s.get("needs") or []),
-                    after=list(s.get("after") or []), tier=s.get("tier", "fast"),
-                    timeout_s=_timeout(name, s), when=_when(name, s))
+                    after=list(s.get("after") or []),                    timeout_s=_timeout(name, s), when=_when(name, s))
         if "expand" not in s:
             steps.append(PlaybookStep(**base))
             continue

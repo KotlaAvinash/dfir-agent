@@ -36,6 +36,7 @@ class EvidenceItem:
     os: str | None = None
     filesystems: list[str] = field(default_factory=list)
     probed: bool = False  # identification probe succeeded (host may still be unknown)
+    probe_attempts: int = 0  # failed probes so far; after MAX_PROBE_ATTEMPTS it is not retried
     parent_evidence: str | None = None  # evidence_id of the archive this file was unpacked from
     # --- log sources (kind "log_source"; dfir.intake.log_sources) ---
     # path is the group folder (per_folder) or the file (per_file); members are the files
@@ -316,16 +317,20 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None,
                          f"mtime_ns {prev.mtime_ns} -> {mtime_ns}): re-hashed and re-parsed")
         moved_from = str(prev.path) if moved else (prev.moved_from if prev else None)
         if moved:
-            notes.append(f"moved from {prev.path} (same name and size)")
+            how = "same content, sha256 verified" if moved_hash else "same name and size"
+            notes.append(f"moved from {prev.path} ({how})")
         label = prev.label if prev else None  # a label never changes once saved
         host = os_ = None
         filesystems: list[str] = []
         probed = False
+        probe_attempts = 0
         if prev and eid not in changed:  # changed evidence is re-probed
             host, os_, filesystems, probed = prev.host, prev.os, list(prev.filesystems), prev.probed
+            probe_attempts = prev.probe_attempts
         item = EvidenceItem(
             evidence_id=eid,
             label=label, host=host, os=os_, filesystems=filesystems, probed=probed,
+            probe_attempts=probe_attempts,
             parent_evidence=prev.parent_evidence if prev else None,
             # the image content hashes stay until the image changes (the log is attached afresh)
             media_md5=prev.media_md5 if prev and eid not in changed else None,

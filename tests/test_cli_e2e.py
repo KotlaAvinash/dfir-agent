@@ -515,6 +515,25 @@ def test_rerun_does_not_reprobe_and_keeps_labels(env, monkeypatch):
     assert calls == ["E001"] and man2["items"][0]["label"] == "E001_disk"
 
 
+def test_failed_probe_is_retried_once_then_noted(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    calls = []
+
+    def fake_probe(item, timeout_s):
+        calls.append(item.evidence_id)
+        return ProbeResult(None, None, [], "probe timed out after 120s")
+
+    monkeypatch.setattr(cli, "probe_disk", fake_probe)
+    target = tmp_path / "fp case"
+    for _ in range(3):
+        _router(monkeypatch, {"fake": lambda c: _good_model()})
+        assert _run(cfg, "--case-dir", str(target), str(ev)).exit_code == 0
+    assert calls == ["E001", "E001"]  # max 2 attempts, the third run does not probe
+    it = json.loads((target / "_system" / "manifest.json").read_text(encoding="utf-8"))["items"][0]
+    assert it["probe_attempts"] == 2 and it["probed"] is False
+    assert any("probe failed 2 times" in n for n in it["notes"])
+
+
 def test_linux_image_is_unsupported_with_note(env, monkeypatch):
     tmp_path, ev, brief, cfg = env
     monkeypatch.setattr(cli, "probe_disk",

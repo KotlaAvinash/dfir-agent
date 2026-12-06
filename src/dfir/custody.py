@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -104,6 +104,13 @@ class CustodyCheck:
     first_bad_line: int | None  # 1-based
     reason: str
     chained: bool = False  # True if at least one line carries prev_sha256
+    # every problem found as (1-based line, reason), at most MAX_PROBLEMS; the first one is
+    # first_bad_line / reason (kept for compatibility); problems_total counts them all
+    problems: list[tuple[int, str]] = field(default_factory=list)
+    problems_total: int = 0
+
+
+MAX_PROBLEMS = 20
 
 
 def verify_custody(path: Path) -> CustodyCheck:
@@ -116,7 +123,7 @@ def verify_custody(path: Path) -> CustodyCheck:
     legacy (unchained) log, which is ``ok`` but proves nothing.
 
     The scan does NOT stop at the first problem: ``first_bad_line``/``reason`` describe
-    the first one, but every later link is still checked against the stored bytes of
+    the first one and ``problems`` lists them all (capped at MAX_PROBLEMS), but every later link is still checked against the stored bytes of
     its predecessor (so a crash-truncated line, which stands alone after the next
     record, costs one bad line and the rest of the chain still verifies).
 
@@ -131,7 +138,8 @@ def verify_custody(path: Path) -> CustodyCheck:
     prev_hash = ZERO_HASH
     chained = False
     n = 0
-    bad: tuple[int, str] | None = None
+    bad: list[tuple[int, str]] = []
+    total = 0
     with path.open("rb") as f:
         for raw in f:
             n += 1
@@ -153,11 +161,13 @@ def verify_custody(path: Path) -> CustodyCheck:
                         problem = problem or "prev_sha256 does not match previous line (modified, deleted or reordered)"
                 elif chained:
                     problem = problem or "unchained line after chained lines"
-            if problem and bad is None:
-                bad = (n, problem)
+            if problem:
+                total += 1
+                if len(bad) < MAX_PROBLEMS:
+                    bad.append((n, problem))
             prev_hash = hashlib.sha256(line).hexdigest()
     if bad:
-        return CustodyCheck(False, n, bad[0], bad[1], chained)
+        return CustodyCheck(False, n, bad[0][0], bad[0][1], chained, bad, total)
     return CustodyCheck(True, n, None, "ok" if chained or n == 0 else "legacy log (no chain)", chained)
 
 

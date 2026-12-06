@@ -3,35 +3,29 @@ steps:
   - id: hash
     parser: hash
     needs: []
-    tier: fast
     timeout_s: null   # hashing a multi-TB image may take hours; never kill it
   - id: dissect_evtx_extract
     parser: dissect_evtx_extract
     needs: []
-    tier: fast
   - id: extract_triage
     parser: extract_triage
     needs: []
-    tier: fast
   # one step per settings.dissect_plugin_groups entry: dissect_<group>, all needs: [] so they run
   # in parallel (each opens the image itself). `dissect_windows` in a needs/after means all of them.
   - id: dissect_windows
     parser: dissect_windows
     needs: []
-    tier: fast
     expand: dissect_plugin_groups
     expand_id: "dissect_{group}"
   - id: hayabusa
     parser: hayabusa
     needs: [dissect_evtx_extract]
-    tier: fast
   # hash of the image content, compared with the acquisition log (only when one is attached).
   # `after` is ordering only: it runs (and verifies the image) even when a parse step failed.
   - id: media_hash
     parser: media_hash
     needs: [hash]
     after: [dissect_windows, extract_triage]
-    tier: fast
     when: acquisition_log
     timeout_s: null   # a multi-TB image may take hours; never kill it
   # extracted files against the image's FTK listing (only when one is attached)
@@ -39,5 +33,4 @@ steps:
     parser: listing_check
     needs: []
     after: [extract_triage]
-    tier: fast
     when: acquisition_listing

@@ -16,6 +16,36 @@ from pathlib import Path
 from dfir.intake.manifest import EvidenceItem
 
 DEFAULT_OPENER = "dfir.intake.probe:_open_target"
+MAX_PROBE_ATTEMPTS = 2  # a failed probe is retried on the next run once, then given up (noted)
+
+
+def needs_probe(item: EvidenceItem) -> bool:
+    """True while an item's identification probe has not succeeded and has failed fewer than
+    MAX_PROBE_ATTEMPTS times."""
+    return not item.probed and item.probe_attempts < MAX_PROBE_ATTEMPTS
+
+
+def record_probe(item: EvidenceItem, result: "ProbeResult") -> None:
+    """Store a probe's outcome on the item: host/OS on success, else one more failed attempt (with a
+    note once the last attempt has failed)."""
+    if result.error is None:
+        item.host, item.os, item.filesystems = result.host, result.os, result.filesystems
+        item.probed = True  # a hostless success is not re-probed every run
+        return
+    item.probe_attempts += 1
+    note_gave_up(item, result.error)
+
+
+def note_gave_up(item: EvidenceItem, error: str | None = None) -> None:
+    """Note on an item whose probe is not retried any more (notes are rebuilt on every intake, so
+    this is called again on the runs that skip the probe)."""
+    if item.probed or item.probe_attempts < MAX_PROBE_ATTEMPTS:
+        return
+    if any(n.startswith("identification probe failed") for n in item.notes):
+        return
+    why = f" ({error})" if error else ""
+    item.notes.append(f"identification probe failed {item.probe_attempts} times{why}; "
+                      "not retried: host and OS unknown")
 
 
 @dataclass

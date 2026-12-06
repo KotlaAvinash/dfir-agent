@@ -4,20 +4,16 @@ steps:
   - id: hash
     parser: hash
     needs: []
-    tier: fast
     timeout_s: null
   - id: evtx_parse
     parser: evtx_parse
     needs: [hash]
-    tier: fast
   # Points Hayabusa at the source's own folder (the original location: loose EVTX are already on
   # disk, nothing is copied) and lists EVTX under it that belong to other sources or are
   # duplicates, whose detections Hayabusa then drops.
   - id: evtx_source
     parser: evtx_source
     needs: [hash]
-    tier: fast
   - id: hayabusa
     parser: hayabusa
     needs: [evtx_source]
-    tier: fast

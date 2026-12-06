@@ -149,6 +149,22 @@ def test_later_break_still_reported_after_partial(tmp_path):
     p.write_bytes(b"\n".join(raw) + b"\n")
     res = verify_custody(p)
     assert res.first_bad_line == 2 and not res.ok
+    assert [ln for ln, _ in res.problems] == [2, 3] and res.problems_total == 2
+    assert res.problems[0][1] == res.reason
+
+
+def test_problems_capped_but_counted(tmp_path):
+    p = tmp_path / "custody.jsonl"
+    c = Custody(p)
+    for i in range(40):
+        c.record(f"r{i}")
+    raw = _lines(p)
+    raw = [b"garbage" if i % 2 == 0 else r for i, r in enumerate(raw)]
+    p.write_bytes(b"\n".join(raw) + b"\n")
+    res = verify_custody(p)
+    assert len(res.problems) == 20 and res.problems_total > 20
+    assert res.problems[0][0] == res.first_bad_line == 1
+    assert verify_custody(tmp_path / "none.jsonl").problems == []
 
 
 def test_chained_flag(tmp_path):

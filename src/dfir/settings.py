@@ -73,10 +73,10 @@ def memory_limit_bytes(value) -> int | None:
     num = s.rstrip("abcdefghijklmnopqrstuvwxyz").strip()
     unit = s[len(s.rstrip("abcdefghijklmnopqrstuvwxyz")):]
     try:
-        size = float(num) * _MEMORY_UNITS[unit]
-    except (ValueError, KeyError):
+        size = int(float(num) * _MEMORY_UNITS[unit])  # inf/nan/huge raise OverflowError/ValueError
+    except (ValueError, KeyError, OverflowError):
         raise ValueError(f"not a memory size: {value!r} (expected e.g. 8GB, 512MB, 4GiB)") from None
-    return int(size)
+    return size
 
 
 def check_memory_limit(value, name: str) -> str:

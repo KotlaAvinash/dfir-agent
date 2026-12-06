@@ -22,7 +22,6 @@ import multiprocessing as mp
 import os
 import shutil
 import stat
-import sys
 import time
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
@@ -282,10 +281,7 @@ def _rmtree_force(path: Path) -> None:
         os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
         func(p)
 
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=onerr)
-    else:
-        shutil.rmtree(path, onerror=lambda f, p, e: onerr(f, p, e))
+    shutil.rmtree(path, onexc=onerr)
 
 
 def forget_evidence(case: Case, evidence_id: str, label: str | None = None) -> list[str]:
@@ -572,11 +568,12 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         settle(key, item, st, out, started, timed_out, status, notes, 0)
 
     def emits_rows(st) -> bool:
-        """False for parsers that never write rows (``emits_rows = False``): no slot in the load order."""
+        """False for parsers that never write rows (``emits_rows = False``): no slot in the load order.
+        A parser without the attribute, or an unknown one, counts as emitting rows (base.py)."""
         try:
             return bool(getattr(get_parser(st.parser), "emits_rows", True))
         except KeyError:
-            return False
+            return True
 
     def queue_load(key, item, st, out, rows, started, timed_out, status, notes) -> None:
         token = object()

@@ -99,3 +99,20 @@ def test_media_hash_setting(tmp_path):
     f.write_text("workers: 1\nmedia_hash: sometimes\n")
     with pytest.raises(ValueError, match="media_hash"):
         load_settings(f)
+
+
+def test_shipped_yaml_equals_dataclass_defaults():
+    import dataclasses
+    from dfir.settings import Settings
+    cfg = Path(__file__).parents[1] / "config"
+    s = load_settings(cfg / "settings.yaml")
+    expected = Settings(workers=s.workers, tools=s.tools, log_profiles_dir=cfg / "log_profiles")
+    assert s == expected
+    assert dataclasses.replace(expected) == s
+
+
+def test_memory_limit_overflow_rejected_naming_field():
+    from dfir.settings import Settings
+    for bad in ("1e400GB", "infGB", "nanGB"):
+        with pytest.raises(ValueError, match="loader_memory_limit"):
+            Settings(workers=1, tools={}, loader_memory_limit=bad)

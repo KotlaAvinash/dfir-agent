@@ -39,7 +39,7 @@ from dfir.intake.labels import assign_labels
 from dfir.intake.log_sources import (Hints, apply_log_sources, check_tz, check_year,
                                      load_log_hints, parse_hint_flags)
 from dfir.intake.manifest import DISK_KINDS, Manifest, apply_os_routing, build_manifest
-from dfir.intake.probe import probe_disk
+from dfir.intake.probe import needs_probe, note_gave_up, probe_disk, record_probe
 from dfir.intake.register import write_member_lists, write_register
 from dfir.logs.profiles import load_profiles
 from dfir.llm.router import Router
@@ -498,11 +498,12 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
         group_logs()
         for it in manifest.items:
             if (it.kind in DISK_KINDS and it.status not in ("unsupported", "encrypted", "missing")
-                    and not it.encrypted and not it.probed):
+                    and not it.encrypted):
+                if not needs_probe(it):
+                    note_gave_up(it)  # failed twice before: not retried, said so in the notes
+                    continue
                 res = probe_disk(it, settings.probe_timeout_s)
-                if res.error is None:
-                    it.host, it.os, it.filesystems = res.host, res.os, res.filesystems
-                    it.probed = True  # a hostless success is not re-probed every run
+                record_probe(it, res)
                 activity.event("identification", "step_finished", "tool:dissect.target", "probe",
                                evidence_id=it.evidence_id, tool="dissect.target",
                                status="failed" if res.error else "done", error=res.error,
@@ -1005,6 +1006,10 @@ def verify_custody_cmd(
     typer.echo(f"chained: {chk.chained}")
     typer.echo(f"first_bad_line: {chk.first_bad_line}")
     typer.echo(f"lines: {chk.lines} ({chk.reason})")
+    for ln, why in chk.problems:
+        typer.echo(f"problem: line {ln}: {why}")
+    if chk.problems_total > len(chk.problems):
+        typer.echo(f"problem: ... and {chk.problems_total - len(chk.problems)} more")
     failed = not chk.ok
     a = _last_anchor(folder)
     if a is None:

@@ -1042,7 +1042,7 @@ def console(
     from dfir import doctor as _doctor
     from dfir.console.server import serve
 
-    config =Path(config) if config is not None else _doctor.default_config_dir()
+    config = Path(config) if config is not None else _doctor.default_config_dir()
     root = cases_dir if cases_dir is not None else default_cases_root(load_settings(config / "settings.yaml"))
     serve(root.resolve(), port=port, open_browser=not no_browser, config=config)
 

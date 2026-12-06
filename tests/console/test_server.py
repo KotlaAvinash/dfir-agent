@@ -18,7 +18,10 @@ from dfir.console.server import ConsoleServer
 from .conftest import make_case
 
 TOKEN = "tok-test-123"
-COOKIE = f"dfir_console={TOKEN}"
+
+
+def cookie_for(srv) -> str:
+    return f"dfir_console_{srv.port}={TOKEN}"
 
 
 @pytest.fixture
@@ -42,7 +45,7 @@ def req(srv, method, path, *, headers=None, body=None, cookie=True, host=None):
     conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
     h = {"Host": host or f"127.0.0.1:{srv.port}"}
     if cookie:
-        h["Cookie"] = COOKIE
+        h["Cookie"] = cookie_for(srv)
     h.update(headers or {})
     try:
         conn.request(method, path, body=body, headers=h)
@@ -58,7 +61,7 @@ def test_http_token_handshake(server):
     assert r.status == 303
     assert r.getheader("Location") == "/?x=1"
     sc = r.getheader("Set-Cookie")
-    assert f"dfir_console={TOKEN}" in sc and "HttpOnly" in sc and "SameSite=Strict" in sc
+    assert f"dfir_console_{server.port}={TOKEN}" in sc and "HttpOnly" in sc and "SameSite=Strict" in sc
     r, body = req(server, "GET", "/", cookie=False)
     assert r.status == 401
     r, body = req(server, "GET", "/")
@@ -97,6 +100,80 @@ def test_http_post_rules(server):
     r, _ = req(server, "POST", "/api/cases/case-a/stop", body=b"{}",
                headers={**j, "Origin": f"http://127.0.0.1:{server.port}"})
     assert r.status == 409
+
+
+def test_http_stop_without_body_or_content_type(server):
+    # exactly what console/src/api/client.ts stopCase sends
+    r, body = req(server, "POST", "/api/cases/case-a/stop")
+    assert r.status == 409, body
+    # a body still needs JSON
+    r, _ = req(server, "POST", "/api/cases/case-a/stop", body=b"x")
+    assert r.status == 415
+
+
+def test_http_no_host_header_403(server):
+    s = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+    s.sendall(f"GET /api/cases HTTP/1.0\r\nCookie: {cookie_for(server)}\r\n\r\n".encode())
+    assert s.recv(64).split()[1] == b"403"
+    s.close()
+
+
+def test_http_origin_null_403(server):
+    r, _ = req(server, "POST", "/api/cases/case-a/stop", body=b"{}",
+               headers={"Content-Type": "application/json", "Origin": "null"})
+    assert r.status == 403
+
+
+def test_http_protocol_errors_are_json_with_security_headers(server):
+    for method, path in (("HEAD", "/"), ("OPTIONS", "/api/cases")):
+        r, body = req(server, method, path)
+        assert r.status == 501
+        assert r.getheader("Content-Security-Policy") == "default-src 'self'"
+        assert r.getheader("X-Content-Type-Options") == "nosniff"
+        assert r.getheader("Referrer-Policy") == "no-referrer"
+        assert r.getheader("Content-Type").startswith("application/json")
+        if method != "HEAD":
+            assert "detail" in json.loads(body)
+    s = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+    s.sendall(b"GET / HTTP/9.9\r\n\r\n")  # a malformed request line
+    data = b""
+    while True:  # the server closes after an error
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    assert b" 505 " in data.split(b"\r\n")[0]
+    assert b"Content-Security-Policy: default-src 'self'" in data
+    assert data.rstrip().endswith(b"}")
+
+
+def test_http_static_unc_and_backslash_404(server):
+    for p in ("/%5C%5Chost%5Cshare%5Cx", "/..%5Cx", "/C%3A/Windows/win.ini", "/%2F%2Fhost/x"):
+        r, _ = req(server, "GET", p)
+        assert r.status == 404, p
+
+
+def test_http_redirect_never_leaves_host(server):
+    for raw, want in (("//evil.example/x", "/evil.example/x"), ("/\\evil.example", "/evil.example")):
+        r, _ = req(server, "GET", f"{raw}?token={TOKEN}", cookie=False)
+        assert r.status == 303 and r.getheader("Location") == want
+
+
+def test_allowed_hosts_port_80():
+    from dfir.console.server import _allowed_hosts
+    assert "127.0.0.1" in _allowed_hosts(80) and "localhost" in _allowed_hosts(80)
+    assert "127.0.0.1" not in _allowed_hosts(8080)
+
+
+def test_http_file_missing_or_directory_404(server, case_root, monkeypatch):
+    from dfir.console.api import Response
+    for target in (case_root / "case-a" / "nope.bin", case_root / "case-a" / "00_brief"):
+        monkeypatch.setattr(api_mod.Api, "handle", lambda self, r, t=target: Response(200, file=t))
+        r, body = req(server, "GET", "/api/cases/case-a/files?path=x")
+        assert r.status in (404, 409)
+        if target.name == "nope.bin":
+            assert r.status == 404 and json.loads(body) == {"detail": "file not found"}
 
 
 def test_http_oversized_body_413(server):
@@ -152,7 +229,7 @@ class Sse:
         self.sock = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
         lines = [f"GET {path} HTTP/1.1", f"Host: 127.0.0.1:{srv.port}"]
         if cookie:
-            lines.append(f"Cookie: {COOKIE}")
+            lines.append(f"Cookie: {cookie_for(srv)}")
         for k, v in (headers or {}).items():
             lines.append(f"{k}: {v}")
         self.sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
@@ -237,6 +314,29 @@ def test_sse_stream_and_resume(server, case_root):
     s4.close()
 
 
+def test_sse_last_event_id_beyond_last_seq(server, case_root):
+    _, idx = server.api.stream_case("case-a")
+    last = idx.last_seq()
+    s = Sse(server, "/api/cases/case-a/stream", {"Last-Event-ID": str(last + 1)})
+    assert s.block() == ["retry: 1000"]
+    s.sock.settimeout(1.5)
+    with pytest.raises(OSError):  # nothing to send yet (keep-alive is 15 s away)
+        s.block()
+    s.close()
+    s = Sse(server, "/api/cases/case-a/stream", {"Last-Event-ID": str(last + 1)})
+    s.block()
+    log = ActivityLog(case_root / "case-a", "20261205T000001Z")
+    log.event("system", "run_started", "system:cli", "run", message="one")
+    log.event("system", "run_started", "system:cli", "run", message="two")
+    idx.refresh()
+    assert idx.last_seq() == last + 2
+    assert s.event()[0] == last + 2
+    s.sock.settimeout(1.5)
+    with pytest.raises(OSError):
+        s.block()
+    s.close()
+
+
 def test_sse_unknown_case_404(server):
     s = Sse(server, "/api/cases/nope/stream")
     assert s.status == 404
@@ -255,6 +355,8 @@ def test_shutdown_closes_streams(server):
     t0 = time.time()
     server.shutdown()
     assert time.time() - t0 < 5
+    s.sock.settimeout(5)
+    assert isinstance(s.f.read(), bytes)  # reads to EOF (a timeout would raise); buffered events may precede it
     s.close()
 
 

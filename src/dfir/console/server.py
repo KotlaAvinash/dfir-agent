@@ -9,11 +9,13 @@ import hmac
 import json
 import os
 import secrets
+import socket
 import sys
 import threading
 import time
 import traceback
 import webbrowser
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlencode
@@ -27,7 +29,7 @@ SSE_POLL_S = 0.5
 SSE_KEEPALIVE_S = 15
 COOKIE = "dfir_console"
 _CHUNK = 64 * 1024
-_DROPPED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+_DROPPED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout)
 
 _SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'",
@@ -45,6 +47,11 @@ _CONTENT_TYPES = {
     ".json": "application/json",
 }
 _UNAUTH_TEXT = "Open the console with the URL printed by `dfir console`."
+
+
+def _allowed_hosts(port: int) -> tuple[str, ...]:
+    hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
+    return hosts + ("127.0.0.1", "localhost") if port == 80 else hosts
 
 
 def _json_bytes(obj) -> bytes:
@@ -81,6 +88,10 @@ class ConsoleServer:
         return self._httpd.server_address[1]
 
     @property
+    def cookie_name(self) -> str:
+        return f"{COOKIE}_{self.port}"  # cookies ignore ports; keep two consoles apart
+
+    @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}/?token={self.token}"
 
@@ -113,6 +124,7 @@ class _Handler(BaseHTTPRequestHandler):
     server_version = "dfir-console"
     sys_version = ""
     timeout = 60
+    _sent = False
 
     def log_message(self, format, *args) -> None:  # noqa: A002 - stdlib signature
         pass
@@ -125,7 +137,23 @@ class _Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = lambda self: self._dispatch()
 
     # -- output helpers ----------------------------------------------------
+    def send_error(self, code, message=None, explain=None) -> None:
+        """Protocol-level errors (HEAD/OPTIONS 501, bad request line, 414, 431) as JSON."""
+        try:
+            phrase = HTTPStatus(code).phrase
+        except ValueError:
+            phrase = "error"
+        data = _json_bytes({"detail": message or phrase})
+        self.close_connection = True
+        if self.request_version == "HTTP/0.9":  # unparsable request line: still answer with real headers
+            self.request_version = "HTTP/1.1"
+        self._head(code, {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store",
+                          "Connection": "close"}, len(data))
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
     def _head(self, status: int, headers: dict[str, str], length: int | None) -> None:
+        self._sent = True
         self.send_response(status)
         for k, v in {**_SECURITY_HEADERS, **headers}.items():
             self.send_header(k, v)
@@ -146,6 +174,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     # -- dispatch ----------------------------------------------------------
     def _dispatch(self) -> None:
+        self._sent = False
         try:
             self._handle()
         except _DROPPED:
@@ -153,10 +182,11 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001 - never drop the connection or leak an HTML page
             traceback.print_exc(file=sys.stderr)
             self.close_connection = True
-            try:
-                self._err(500, "internal error")
-            except Exception:  # noqa: BLE001
-                pass
+            if not self._sent:  # once headers are out, an error body would corrupt the stream
+                try:
+                    self._err(500, "internal error")
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _handle(self) -> None:
         con = self.console
@@ -174,19 +204,19 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True  # until the body is consumed, a reject leaves it unread
 
         # 1. host check
-        if headers.get("host", "") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+        if headers.get("host", "") not in _allowed_hosts(port):
             return self._err(403, "forbidden host")
 
         # 2. token handshake
         tok = query.get("token")
         if method == "GET" and tok is not None and self._token_ok(tok):
             rest = [(k, v) for k, v in pairs if k != "token"]
-            loc = "/" + raw_path.lstrip("/")
+            loc = "/" + raw_path.lstrip("/\\")
             if rest:
                 loc += "?" + urlencode(rest)
             self._head(303, {"Location": loc, "Content-Type": "text/plain; charset=utf-8",
                              "Cache-Control": "no-store",
-                             "Set-Cookie": f"{COOKIE}={con.token}; HttpOnly; SameSite=Strict; Path=/"}, 0)
+                             "Set-Cookie": f"{con.cookie_name}={con.token}; HttpOnly; SameSite=Strict; Path=/"}, 0)
             return
 
         # 3. auth
@@ -203,14 +233,17 @@ class _Handler(BaseHTTPRequestHandler):
             origin = headers.get("origin")
             if origin is not None and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
                 return self._err(403, "forbidden origin")
-            if not headers.get("content-type", "").lower().startswith("application/json"):
-                return self._err(415, "expected application/json")
+            if "transfer-encoding" in headers:
+                return self._err(400, "transfer-encoding is not supported")
             try:
                 length = int(headers.get("content-length") or 0)
             except ValueError:
                 return self._err(400, "bad content-length")
             if length < 0:
                 return self._err(400, "bad content-length")
+            # a POST that declares no body (the UI's Stop) needs no content type
+            if length > 0 and not headers.get("content-type", "").lower().startswith("application/json"):
+                return self._err(415, "expected application/json")
             if length > MAX_BODY:
                 self.rfile.read(MAX_BODY + 1)  # swallow what the client is sending, but no more
                 return self._err(413, "request body too large")
@@ -247,7 +280,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _cookie_ok(self, header: str) -> bool:
         for part in header.split(";"):
             name, _, value = part.strip().partition("=")
-            if name == COOKIE and self._token_ok(value):
+            if name == self.console.cookie_name and self._token_ok(value):
                 return True
         return False
 
@@ -256,6 +289,8 @@ class _Handler(BaseHTTPRequestHandler):
         if resp.file is not None:
             try:
                 fh = open(resp.file, "rb")
+            except (FileNotFoundError, IsADirectoryError):
+                return self._err(404, "file not found")
             except OSError as exc:
                 return self._err(409, f"file is in use: {resp.file.name} ({exc.__class__.__name__})")
             with fh:
@@ -284,9 +319,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _static(self, raw_path: str) -> None:
         base = self.console.static_dir
-        rel = unquote(raw_path, errors="replace").lstrip("/") or "index.html"
-        if "\x00" in rel:
+        decoded = unquote(raw_path, errors="replace")
+        rel = decoded[1:] if decoded.startswith("/") else decoded
+        # Reject before resolve(): resolving a UNC path would open an outbound SMB connection.
+        if (not decoded.startswith("/") or rel[:1] in ("/", "\\") or "\\" in rel
+                or ":" in rel or "\x00" in rel):
             return self._err(404, "not found")
+        rel = rel or "index.html"
         try:
             base_r = base.resolve()
             target = (base_r / rel).resolve()

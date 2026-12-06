@@ -24,7 +24,10 @@ _WHERE = [
     ("06_analysis/", "agent working files and transcripts"),
     ("07_reports/", "interim and final reports (final/report.md is the report)"),
     ("logs/", "the activity log and per-phase, tool and agent logs"),
-    ("_system/", "the case database, manifest and resume state (tool-internal)"),
+    ("_system/", "the case database, manifest and resume state (tool-internal). state/run.lock marks "
+                 "a running case (a second run on it exits 2; a lock from another computer is treated "
+                 "as stale, so do not run one case from two machines at once); tmp/ is scratch "
+                 "(loader spill) and may be deleted when no run is active"),
 ]
 
 
@@ -78,6 +81,10 @@ def render(case: Case, manifest: Manifest, phase_status: dict[str, str]) -> str:
                 f"{_cell(i.status)} | {_cell((i.sha256 or '')[:12])} |" for i in manifest.items]
     else:
         out.append("No evidence registered yet.")
+    if any(i.status == "missing" for i in manifest.items):
+        out += ["", "Status `missing`: the evidence file was not found on the last run (or it moved and "
+                "its sha256 no longer matches, so the new file is treated as new evidence). It is not "
+                "analysed until it is back."]
     out += ["", "## Where things are", ""]
     out += [f"- `{d}`: {text}" for d, text in _WHERE]
     out += ["", "## Open questions", ""]

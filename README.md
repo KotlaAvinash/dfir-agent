@@ -14,9 +14,12 @@ Findings, Agents and Custody views work like a forensic tool, and everything is 
 
 > The screens below come from the approved design prototype
 > ([docs/design/console-prototype.html](docs/design/console-prototype.html)) and use
-> **illustrative data**. The pipeline, agents and report behind them are implemented; the console
+> **illustrative data**. They show the target design, not what this version does today. The
+> pipeline (intake, Dissect, Hayabusa, one lead agent, verifier, report) is implemented; the console
 > front end is complete as a UI preview running on a mock case, and its real server (Plan B) is
-> still to come.
+> still being built. Captions below mark what the screens show that is **planned** rather than
+> implemented: a multi-agent team, Eric Zimmerman tools, Volatility, Plaso, memory and pcap
+> analysis, and an `iocs.csv` export.
 
 ### Analyst console (UI preview)
 
@@ -89,8 +92,8 @@ with its command recorded.
 
 ![Phase 3 Examination](docs/images/console-examination.png)
 
-Every tool run across all evidence: Hayabusa, Dissect plugins, Eric Zimmerman tools, Volatility,
-Plaso… with its evidence item, status (done / running / failed / queued), rows produced and elapsed
+Every tool run across all evidence: Hayabusa and the Dissect plugin groups today (Eric Zimmerman
+tools, Volatility and Plaso are **planned**; the screenshot shows them as design), with its evidence item, status (done / running / failed / queued), rows produced and elapsed
 time. The cards show steps done, tools running, failures and rows loaded; **worker slots** show
 which tool occupies each parallel slot.
 
@@ -103,7 +106,8 @@ tail of the tool's own log — so every result can be reproduced.
 
 ![Phase 4 Analysis](docs/images/console-analysis.png)
 
-One card per agent — Lead, Windows specialist, Memory specialist, Correlation, Verifier — with the
+One card per agent. **Today there is one lead agent plus a deterministic verifier; the specialist
+agents shown here (Windows, Memory, Correlation) are planned.** Each card shows the
 model it runs on, **what it is doing right now**, and how much of its step budget it has used.
 Below: the investigation **hypotheses** (open / supported / not yet tested) and the live feed of
 agent actions and findings.
@@ -119,9 +123,10 @@ with the evidence IDs it cites.
 ![Phase 5 Reporting](docs/images/console-reporting.png)
 
 How many findings were **verified** or **rejected** by the verifier (a finding is kept only if
-every evidence row it cites really exists), remaining drafts, IOC count, the **MITRE ATT&CK
-techniques** covered, and the output files: `report.md`, `findings.json`, `timeline.csv`,
-`iocs.csv`, `custody.log`.
+every evidence row it cites really exists), remaining drafts, the **MITRE ATT&CK
+techniques** covered, and the output files. Implemented today: `report.md`, `findings.json`,
+`timeline.csv` (plus `activity_log.csv`, `activity_log.md`, `phase_logs.zip` and `custody.log`).
+An IOC count and an `iocs.csv` export are **planned**.
 
 ### Findings with their evidence
 
@@ -135,7 +140,7 @@ source file and record number in the original evidence — so an analyst can che
 ![Merged timeline](docs/images/console-timeline.png)
 
 All events from every source merged into one UTC timeline (event logs, prefetch, registry,
-memory…), with host, user and the findings that cite each event.
+memory sources are planned), with host, user and the findings that cite each event.
 
 ## Current scope (milestone 1)
 
@@ -144,8 +149,10 @@ memory…), with host, user and the findings that cite each event.
 - Loose logs, and logs inside zip / 7z / tar triage packages, are identified, grouped into log
   sources and parsed (see [Loose logs and log packages](#loose-logs-and-log-packages)).
 - Every other input is still identified, hashed and listed in the report, but marked
-  `unsupported`: Linux disks and memory images come in later milestones.
-  Encrypted volumes (BitLocker, LUKS) are flagged `encrypted`.
+  `unsupported`: a disk with a recognised non-Windows OS (Linux playbook planned), memory images
+  (planned) and pcap files (identified as kind `pcap`, no playbook yet, planned). Memory and
+  network analysis, Eric Zimmerman tools, Volatility, Plaso and a multi-agent team do not exist
+  yet. Encrypted volumes (BitLocker, LUKS) are flagged `encrypted`.
 
 ## Install (Windows)
 
@@ -165,6 +172,9 @@ The executables live in the venv: `.venv\Scripts\dfir.exe` (activate with
 .\.venv\Scripts\dfir.exe doctor          # check dependencies (exit 1 if a required one fails)
 .\.venv\Scripts\dfir.exe doctor --fix    # install whatever is missing, then re-check
 ```
+
+`dfir doctor` also warns about missing Windows Defender exclusions (see
+[Windows Defender exclusions](#windows-defender-exclusions)).
 
 ## Run
 
@@ -282,9 +292,31 @@ roles:
 | `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) | Anthropic models |
 | `DFIR_ALT_MODEL`, `DFIR_ALT_BASE_URL`, `DFIR_ALT_API_KEY` | optional OpenAI-compatible fallback model |
 
-`config\settings.yaml` holds worker count, tool paths, the Dissect plugin list, row/output caps,
-the agent step budget and the default per-step timeout (playbook steps may override it;
-hashing has no timeout).
+`config\settings.yaml` only carries overrides: worker count and tool paths are active, and every
+other key is commented out with its default value (the defaults live in `src\dfir\settings.py`).
+Keys include the Dissect plugin groups, row/output caps, `loader_memory_limit` (default 8GB), the
+agent step budget and the default per-step timeout (playbook steps may override it; hashing has no
+timeout).
+
+## Windows Defender exclusions
+
+Windows Defender real-time protection can quarantine or delete files that tools write during a
+run, for example the Hayabusa detection CSV or parsed PowerShell logs that contain attack strings.
+The step then fails or loses its output, and the report lists it as an antivirus limitation.
+Exclude the folders `dfir` writes to and runs tools from. This changes a security setting, so `dfir`
+never does it for you; run it yourself in an **elevated** (administrator) PowerShell, with your own
+paths. The defaults are the cases root (`<repo parent>\dfir-cases`, or `cases_root` in settings)
+and the tools folder (`<repo>\tools`):
+
+```powershell
+Add-MpPreference -ExclusionPath 'F:\dfir-cases', 'F:\dfir agent\tools'
+```
+
+`dfir doctor` checks this: when real-time protection is on and the cases root or tools folder is
+not excluded, it prints a warning with this command filled in with your real paths. It only reads
+the Defender settings (reading exclusions needs an administrator PowerShell, otherwise the check
+says it could not read them); it never changes them. If you keep a case folder elsewhere (`--case-dir`),
+exclude that folder too.
 
 ## Outputs (the case folder)
 
@@ -312,20 +344,55 @@ hashing has no timeout).
     1-identification\ ... 5-reporting\   per-phase logs (phase.log, phase.jsonl);
                               3-examination\tools\ holds each tool's console output,
                               4-analysis\agents\ each agent's reasoning log
-  _system\case.duckdb, manifest.json, state\, work\   tool scratch and resume state
+  _system\case.duckdb, manifest.json, state\, work\, tmp\
+                              tool scratch and resume state; state\run.lock marks a running case;
+                              tmp\ is scratch (loader spill), safe to delete when no run is active
 ```
+
+`03_parsed` CSVs hold the raw parsed values; the CSVs in `04_detections`, `05_timeline` and
+`07_reports` escape cells that start with `=`, `+`, `-` or `@` so a spreadsheet does not run them
+as formulas. Treat any such cell in `03_parsed` as text. The super-timeline leaves out events that
+`04_detections` already shows. Host names are normalised to an uppercase short name (the original
+is kept in the row's `extra.host_raw`). Paths longer than 260 characters are handled.
 
 Every evidence item gets a stable label used in folder names (`E001_<hostname>` for disk images,
 then letter prefixes by kind); a label is fixed once written to the evidence register.
 
 ## Re-running a case
 
-Running `dfir run` again with the same `--case-dir` (or `--case`) resumes: completed steps are not repeated,
-failed ones are retried. If an evidence file changed (size or modification time), its hashes
+Running `dfir run` again with the same `--case-dir` (or `--case`) resumes: **done and partial
+steps are reused (not repeated) and failed steps are retried.** A step that timed out keeps the
+complete rows it had written and is `partial`; a step that finished but whose rows were not yet
+loaded is loaded from its `rows.jsonl` instead of being run again. Dissect now runs as parallel
+plugin-group steps (`dissect_plugin_groups` in settings); a case from before that change runs
+Dissect once more, because the step ids changed from `dissect_windows` to `dissect_<group>`, and its
+old rows are removed.
+
+**One run at a time.** A running case holds `_system\state\run.lock`; a second `dfir run` on the
+same case exits 2. A lock left by a dead process is taken over. A lock written by another computer
+counts as stale, so a case folder on a network share used from two machines at once is **not
+protected**: do not do that. Manifest saves are atomic.
+
+**Evidence that moved.** Evidence keeps its id and label when moved or renamed, but only if its
+sha256 still matches; otherwise the old item is marked `missing` and the file is treated as new.
+
+If an evidence file changed (size or modification time), its hashes
 are cleared, a custody `evidence_changed` record is written and it is re-hashed and re-parsed.
 Findings from earlier runs are kept and re-verified against the current data; the lead is
 shown them and told not to record them again. If nothing changed since a lead run that
 finished normally, the lead is skipped and its previous summary reused.
+
+At the end of a run, every evidence file is re-hashed and compared with its intake hash
+(`reverify_evidence: auto`, the default; `off` skips it), and a custody anchor (a hash of the custody
+log) is recorded. Check a case's custody log at any time; it is read-only and exits 1 on failure:
+
+```powershell
+.\.venv\Scripts\dfir.exe verify-custody --case-dir D:\Cases\ws01-intrusion
+```
+
+It prints `ok`, `chained`, `first_bad_line` and any `problems` (line and reason) for the hash chain,
+then checks the whole file against the last anchor in `logs\activity.jsonl` (`match`, `MISMATCH` or
+`TRUNCATED`; no anchor is reported for a case that predates it or whose run did not finish).
 
 ## Tests
 

@@ -7,11 +7,12 @@ is wrapped so a failure is noted and the run still reaches its summary.
 """
 from __future__ import annotations
 
+import re
 import traceback
 from pathlib import Path
 from typing import Any, Callable
 
-from dfir.activity import describe_file
+from dfir.activity import describe_file, new_run_id
 from dfir.agents.lead import PREFACE, _c, _evidence, _fence, _overview, _processing
 from dfir.agents.loop import AgentResult
 from dfir.agents.tools import _table, _wrap
@@ -85,6 +86,9 @@ class _LeadWatch:
     def prices(self):
         return self._models.prices()
 
+    def __getattr__(self, name: str):  # anything else a TeamModels implementation offers
+        return getattr(self._models, name)
+
 
 # ------------------------------------------------------------ orchestrator
 
@@ -100,8 +104,9 @@ def _task_text(t: Task, brief: str, hypotheses: list[str]) -> str:
 
 class _Run:
     def __init__(self, env: TeamEnv, manifest: Manifest, step_records: list[StepRecord], brief: str,
-                 lessons_dir: Path | None):
+                 lessons_dir: Path | None, first_new_finding: int):
         self.env, self.manifest = env, manifest
+        self.first_new_finding = first_new_finding  # findings with id >= this were created by this run
         self.step_records, self.brief, self.lessons_dir = step_records, brief, lessons_dir
         self.hypotheses: list[str] = []
         self.outcomes: list[DebateOutcome] = []
@@ -164,11 +169,19 @@ class _Run:
                 env.board.block(task.id, f"role run ended with status {run.result.status}"
                                 + (f": {_one(run.result.error, 300)}" if run.result.error else ""))
 
+    def rework(self, task: Task) -> None:
+        """Gate dispatch: a failure counts toward the run status; run_gate still blocks the task."""
+        try:
+            self.dispatch(task)
+        except Exception as e:  # noqa: BLE001 - noted here, re-raised for run_gate to block the task
+            self.failed(f"rework task {task.id}", e)
+            raise
+
     def gate(self, phase: str) -> None:
         inp = GateInput(self.manifest, self.step_records, self.brief, list(self.hypotheses),
                         self.outcomes)
         self.gates[phase] = self.phase(f"gate {phase}", lambda: run_gate(
-            self.env, phase, inp, self.dispatch, lessons_dir=self.lessons_dir))
+            self.env, phase, inp, self.rework, lessons_dir=self.lessons_dir))
 
     # --------------------------------------------------------------- phases
     def identification(self) -> None:
@@ -234,8 +247,10 @@ class _Run:
     def analysis(self) -> None:
         env = self.env
         env.ctx.phase = "analysis"
+        why = f"max_rounds ({env.team.max_rounds}) reached"
         for n in range(1, env.team.max_rounds + 1):
             if not env.budget_ok():
+                why = COST
                 break
             open_tasks = env.board.list(status="open")
             if not open_tasks:
@@ -245,7 +260,11 @@ class _Run:
             for t in open_tasks:
                 self.phase(f"task {t.id}", lambda t=t: self.dispatch(t))
             if self.phase(f"lead review of round {n}", lambda: self.lead_review(n), default=False):
+                why = "the Lead declared the analysis done"
                 break
+        left = env.board.list(status="open")
+        if left:
+            env.notes.append(f"{len(left)} open task(s) not run ({why}): " + ", ".join(t.id for t in left))
 
     def correlation(self) -> None:
         env = self.env
@@ -292,18 +311,25 @@ class _Run:
 
     # ---------------------------------------------------------------- end
     def sweep_undebated(self) -> None:
-        decided = {o.finding_id for o in self.outcomes}
-        for fid in self.proposed:
-            if fid in decided:
+        """Every draft this run created that no debate supported becomes 'unreviewed', so the
+        deterministic verifier cannot promote it into the report. This includes drafts proposed
+        outside a dispatched task (a witness or proposer-answer run inside a debate)."""
+        supported = {o.finding_id for o in self.outcomes if o.outcome == "supported"}
+        rows = self.env.con.execute("SELECT id, title FROM findings WHERE status = 'draft' AND id >= ? "
+                                    "ORDER BY id", [self.first_new_finding]).fetchall()
+        for fid, title in rows:
+            if fid in supported:
                 continue
-            row = self.env.con.execute("SELECT status, title FROM findings WHERE id = ?", [fid]).fetchone()
-            if row is None or row[0] != "draft":
-                continue
-            reason = self.undebated.get(fid, "the run ended before its debate")
+            if fid in self.undebated:
+                reason = self.undebated[fid]
+            elif fid in self.proposed:
+                reason = "the run ended before its debate"
+            else:
+                reason = "proposed outside a debated task"
             self.env.con.execute("UPDATE findings SET status = 'unreviewed', verify_note = ? WHERE id = ?",
                                  [f"not debated: {reason}", fid])
             self.env.records.note("finding_unreviewed", finding_id=fid, reason=reason)
-            self.unreviewed.append((fid, row[1] or "", reason))
+            self.unreviewed.append((fid, title or "", reason))
 
     def role_failures(self) -> None:
         for n in self.env.records.notes("role_run"):
@@ -325,6 +351,16 @@ class _Run:
 
 
 # ----------------------------------------------------------------- summary
+
+def _rel(case: Case, p: Path) -> str:
+    """Case-relative path of a written file, or "-" when it was not written."""
+    if not p.is_file():
+        return "-"
+    try:
+        return p.resolve().relative_to(case.dir.resolve()).as_posix()
+    except ValueError:
+        return _c(p)
+
 
 def _render(r: _Run, exec_text: str) -> str:
     env = r.env
@@ -374,7 +410,7 @@ def _render(r: _Run, exec_text: str) -> str:
         if g is None:
             out.append(f"| {phase} | {'failed' if phase in r.gates else 'not run'} | - |")
         else:
-            out.append(f"| {phase} | {len(g.open_issues)} | 06_analysis/qa/{phase}.md |")
+            out.append(f"| {phase} | {len(g.open_issues)} | {_rel(env.case, g.notes_path)} |")
     out.append("")
 
     t = env.budget.totals()
@@ -393,12 +429,14 @@ def run_team(case: Case, manifest: Manifest, step_records: list[StepRecord], con
              settings: Settings, *, round: int = 1, activity=None,
              lessons_dir: Path | None = None) -> AgentResult:
     team = TeamSettings.from_settings(settings)
-    team_dir = case.agents_dir / "team"
+    run_id = _run_id(case, activity)
+    team_dir = case.agents_dir / "team" / run_id
     records = TeamRecords(team_dir / "records", activity)
+    first_new = 1 + (con.execute("SELECT coalesce(max(id), 0) FROM findings").fetchone()[0] or 0)
     counts = {f: n for f, n in con.execute(
         "SELECT family, count(*) FROM events GROUP BY family").fetchall() if f}
     roster = plan_roster(counts)
-    records.note("roster", roles=[r.name for r in roster], family_counts=counts)
+    records.note("roster", run_id=run_id, roles=[r.name for r in roster], family_counts=counts)
     skills = SkillLibrary.load(team.skills_dir)
     board = TaskBoard(records)
     ctx = TeamContext(board, records, skills, [r.name for r in roster],
@@ -408,23 +446,27 @@ def run_team(case: Case, manifest: Manifest, step_records: list[StepRecord], con
     watch = _LeadWatch(models)
     env = TeamEnv(con, case, settings, team, watch, records, board,
                   Budget(team.token_limit, team.cost_limit_usd, models.prices()), ctx, roster,
-                  activity=activity, round=round)
+                  activity=activity, round=round, team_dir=team_dir,
+                  qa_dir=case.analysis_dir / "qa" / run_id)
     for p in skills.problems:
         records.note("skill_problem", problem=p)
         env.notes.append(f"skill problem: {p}")
 
-    r = _Run(env, manifest, step_records, case.brief(), lessons_dir)
-    r.phase("identification", r.identification)
-    for phase in _GATE_PHASES:
-        r.gate(phase)
-    r.phase("planning meeting", r.planning)
-    r.phase("analysis rounds", r.analysis)
-    r.phase("correlation", r.correlation)
-    r.phase("case conference", r.conference)
-    env.ctx.phase = "analysis"
-    r.gate("analysis")
-    exec_text = r.phase("executive summary", r.executive_summary, default="") or ""
-    r.phase("unreviewed sweep", r.sweep_undebated)
+    r = _Run(env, manifest, step_records, case.brief(), lessons_dir, first_new)
+    exec_text = ""
+    try:
+        r.phase("identification", r.identification)
+        for phase in _GATE_PHASES:
+            r.gate(phase)
+        r.phase("planning meeting", r.planning)
+        r.phase("analysis rounds", r.analysis)
+        r.phase("correlation", r.correlation)
+        r.phase("case conference", r.conference)
+        env.ctx.phase = "analysis"
+        r.gate("analysis")
+        exec_text = r.phase("executive summary", r.executive_summary, default="") or ""
+    finally:  # no draft of this run may stay undebated, whatever happened above
+        r.phase("unreviewed sweep", r.sweep_undebated)
     r.role_failures()
     if env.budget.exhausted():
         env.budget_ok()  # records the "cost limit reached" limitation
@@ -451,6 +493,25 @@ def run_team(case: Case, manifest: Manifest, step_records: list[StepRecord], con
         if status == "done":
             status, error = "max_steps", f"team summary not written: {e}"
     steps = sum(int(n.get("steps") or 0) for n in records.notes("role_run"))
-    records.finalize()
-    env.declare_transcripts()
+    for what, fn in (("team records", records.finalize), ("agent transcripts", env.declare_transcripts)):
+        try:
+            fn()
+        except OSError as e:  # the run result still stands; say what could not be declared
+            msg = f"{what} not declared: {e}"
+            status = "max_steps" if status == "done" else status
+            error = f"{error}; {msg}" if error else msg
     return AgentResult(status, text, steps, error)
+
+
+def _run_id(case: Case, activity) -> str:
+    """This run's folder name: the activity run id (else a UTC timestamp), unique under agents/team."""
+    base = getattr(activity, "run_id", None) if activity is not None else None
+    taken = {p.name for d in (case.agents_dir / "team", case.analysis_dir / "qa") if d.is_dir()
+             for p in d.iterdir()}
+    if not base:
+        return new_run_id(taken)
+    base = re.sub(r"[^A-Za-z0-9_-]", "_", str(base))
+    n, rid = 2, base
+    while rid in taken:
+        rid, n = f"{base}-{n}", n + 1
+    return rid

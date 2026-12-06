@@ -462,7 +462,7 @@ def run_gate(env: TeamEnv, phase: str, inp: GateInput, dispatch: Callable[[Task]
     open_issues = [i for r in after for i in r.issues]
 
     outputs: list[OutputFile] = []
-    qa_dir = env.case.analysis_dir / "qa"
+    qa_dir = env.qa_dir or env.case.analysis_dir / "qa"
     notes_path = qa_dir / f"{phase}.md"
     text = "\n".join([
         f"# QA notes: {phase}", "",

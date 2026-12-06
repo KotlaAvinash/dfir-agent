@@ -138,15 +138,19 @@ def _lines(p: Path) -> list[dict]:
     return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
 
 
-REC = ("06_analysis", "agents", "team", "records")
+def _run_dir(case) -> Path:
+    """The folder of the (only) team run so far: 06_analysis/agents/team/<run_id>."""
+    dirs = [d for d in (case.agents_dir / "team").iterdir() if d.is_dir()]
+    assert len(dirs) == 1, dirs
+    return dirs[0]
 
 
 def _rec(case, name):
-    return _lines(case.dir.joinpath(*REC, f"{name}.jsonl"))
+    return _lines(_run_dir(case) / "records" / f"{name}.jsonl")
 
 
 def _summary_path(case):
-    return case.agents_dir / "team" / "summary.md"
+    return _run_dir(case) / "summary.md"
 
 
 # ------------------------------------------------------------------ lifecycle
@@ -165,8 +169,12 @@ def test_run_team_full_lifecycle_scripted(case, con, tmp_path):
     assert [d["subject"] for d in decisions] == ["plan", "F1", "F2"]
     assert [d["decision"]["outcome"] for d in decisions[1:]] == ["supported", "refuted"]
     assert len(_rec(case, "votes")) == 6
+    run_dir = _run_dir(case)
+    assert run_dir.name == "run1"  # the activity run id
+    assert [n for n in _rec(case, "events") if n["kind"] == "roster"][0]["run_id"] == "run1"
+    assert (run_dir / "evidence_officer-1.jsonl").is_file()  # transcripts in the run folder
     for phase in ("identification", "preservation", "examination", "analysis"):
-        assert (case.analysis_dir / "qa" / f"{phase}.md").is_file()
+        assert (case.analysis_dir / "qa" / "run1" / f"{phase}.md").is_file()
     summary = _summary_path(case)
     assert summary.is_file() and summary.read_text(encoding="utf-8") == res.final_text
     text = res.final_text
@@ -175,7 +183,7 @@ def test_run_team_full_lifecycle_scripted(case, con, tmp_path):
         assert h in text
     assert "alice logged on to WS01 from an external address." in text
     assert "| F1 | Logon from external address | supported | high | 3/3 supported |" in text
-    assert "06_analysis/qa/analysis.md" in text
+    assert "| analysis | " in text and "| 06_analysis/qa/run1/analysis.md |" in text
     tasks = {t["id"]: t for t in _rec(case, "tasks")}
     assert tasks["T1"]["status"] == "done" and tasks["T1"]["assigned_role"] == "specialist-eventlogs"
     role_runs = [n for n in _rec(case, "events") if n["kind"] == "role_run"]
@@ -335,12 +343,136 @@ def test_undecided_proposed_task_stays_proposed(case, con):
 
 
 def test_lead_decisions_json_is_type_checked(case, con):
+    """`"decisions": "all"` decides nothing and `"done": "yes"` does not end the analysis."""
+    def specialist(state):
+        if state.step == 1 and (state.user_text or "").startswith("Task T1"):
+            return _t("", [ToolCall("p1", "propose_task", {"title": "Proposed more", "detail": "",
+                                                           "assigned_role": "specialist-eventlogs"})])
+        return _t("Done.")
+
     def lead(state):
-        if (state.user_text or "").startswith("Analysis round"):
+        u = state.user_text or ""
+        if state.step == 1 and u.startswith("Analysis round"):
+            return _t("", [ToolCall("c1", "create_task", {"title": "Follow-up of " + u.split(" review", 1)[0], "detail": "",
+                                                          "assigned_role": "specialist-eventlogs"})])
+        if state.step > 1 and not u:  # the Lead's review run, after its create_task call
             return _t(json.dumps({"decisions": "all", "done": "yes"}))
         return _lead(state)
-    res = run_team(case, _manifest(), STEPS, con, _models(_model(lead=lead)), _settings(max_rounds=2))
-    assert res.status == "done"  # no open tasks after round 1: the loop ends without a decision
+    model = _model(lead=lead, specialist=specialist)
+    res = run_team(case, _manifest(), STEPS, con, _models(model), _settings(max_rounds=2))
+    assert res.status == "done"
+    tasks = {t["id"]: t for t in _rec(case, "tasks")}
+    assert tasks["T2"]["status"] == "proposed" and tasks["T2"]["title"] == "Proposed more"
+    # round 1's Lead follow-up ran in round 2; round 2's follow-up is left open (max_rounds reached)
+    assert tasks["T3"]["title"] == "Follow-up of Analysis round 1" and tasks["T3"]["status"] == "done"
+    assert tasks["T4"]["title"] == "Follow-up of Analysis round 2" and tasks["T4"]["status"] == "open"
+    lim = res.final_text.split("## Limitations", 1)[1]
+    assert "1 open task(s) not run (max_rounds (2) reached): T4" in lim
+
+
+def test_findings_proposed_outside_dispatched_tasks_become_unreviewed(case, con):
+    """A draft created in a debate's proposer-answer run is swept to 'unreviewed' (never verified)."""
+    from dfir.verify.deterministic import verify_findings
+    new = {"title": "Logon by alice", "severity": "high", "confidence": "medium",
+           "narrative": "alice logged on to WS01", "event_ids": [1]}
+
+    def specialist(state):
+        u = state.user_text or ""
+        if state.step == 1 and u.startswith("Task "):
+            return _t("", [ToolCall("p0", "propose_finding", dict(GOOD))])
+        if state.step == 1 and u.startswith("Your proposed finding"):
+            return _t("", [ToolCall("p9", "propose_finding", dict(new))])
+        return _t("Done.")
+    model = _model(specialist=specialist, voter=lambda s: _t("no json here"))  # abstain -> answer run
+    res = run_team(case, _manifest(), STEPS, con, _models(model), _settings())
+    assert _status(con, 1)[0] == "contested"
+    assert _status(con, 2)[0] == "unreviewed"
+    assert _status(con, 2)[2] == "not debated: proposed outside a debated task"
+    assert "| F2 | Logon by alice | proposed outside a debated task |" in res.final_text
+    verify_findings(con)
+    assert [r[0] for r in con.execute("SELECT status FROM findings ORDER BY id").fetchall()] == \
+        ["contested", "unreviewed"]
+
+
+def test_sweep_leaves_earlier_runs_findings_alone(case, con):
+    con.execute("INSERT INTO findings(agent, title, severity, confidence, narrative, event_ids, status, round) "
+                "VALUES ('lead', 'Old finding', 'low', 'low', 'n', [1], 'draft', 1)")
+    run_team(case, _manifest(), STEPS, con, _models(_model()), _settings())
+    assert _status(con, 1)[0] == "draft"  # not this run's: the verifier decides it as before
+    assert _status(con, 2)[:2] == ("draft", "high") and _status(con, 3)[0] == "rejected"
+
+
+def test_sweep_runs_even_when_an_error_escapes(case, con, monkeypatch):
+    from dfir.team import orchestrator
+    real = orchestrator._Run.gate
+
+    def gate(self, phase):
+        if phase == "analysis":
+            raise RuntimeError("programming error")
+        return real(self, phase)
+    monkeypatch.setattr(orchestrator._Run, "gate", gate)
+    huge = {"input_tokens": 10, "output_tokens": 10_000_000}
+    model = _model(specialist=lambda s: _specialist(s, usage=huge))
+    with pytest.raises(RuntimeError, match="programming error"):
+        run_team(case, _manifest(), STEPS, con, _models(model), _settings())
+    assert [_status(con, f)[0] for f in (1, 2)] == ["unreviewed", "unreviewed"]
+
+
+def test_phase_failure_is_noted_and_run_continues(case, con, monkeypatch):
+    from dfir.team import orchestrator
+
+    def boom(env, outcomes):
+        raise RuntimeError("conference broke")
+    monkeypatch.setattr(orchestrator, "case_conference", boom)
+    res = run_team(case, _manifest(), STEPS, con, _models(_model()), _settings())
+    assert res.status == "max_steps" and "case conference failed: RuntimeError: conference broke" in res.final_text
+    assert _status(con, 1)[:2] == ("draft", "high")  # supported: stays a draft for the verifier
+    assert (case.analysis_dir / "qa" / _run_dir(case).name / "analysis.md").is_file()
+
+
+def _tree(d: Path) -> dict[str, str]:
+    return {p.relative_to(d).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(d.rglob("*")) if p.is_file()}
+
+
+def test_second_run_leaves_first_runs_files_untouched(case, con):
+    run_team(case, _manifest(), STEPS, con, _models(_model()), _settings())
+    first = _run_dir(case)
+    qa_first = case.analysis_dir / "qa" / first.name
+    before, qa_before = _tree(first), _tree(qa_first)
+    assert "summary.md" in before and "records/votes.jsonl" in before and "analysis.md" in qa_before
+    run_team(case, _manifest(), STEPS, con, _models(_model()), _settings())
+    runs = sorted(d for d in (case.agents_dir / "team").iterdir() if d.is_dir())
+    assert len(runs) == 2 and first in runs
+    assert _tree(first) == before and _tree(qa_first) == qa_before
+    second = next(d for d in runs if d != first)
+    assert (second / "summary.md").is_file() and (case.analysis_dir / "qa" / second.name / "analysis.md").is_file()
+
+
+def test_gate_rework_dispatch_failure_counts_toward_status(case, con, monkeypatch):
+    from dfir.team import orchestrator
+
+    def boom(*a, **k):
+        raise RuntimeError("no task text")
+    monkeypatch.setattr(orchestrator, "_task_text", boom)
+    propose = ("identification phase", {"title": "Recheck eventlogs", "detail": "",
+                                        "assigned_role": "specialist-eventlogs"})
+    res = run_team(case, _manifest(), STEPS, con, _models(_model(auditor=lambda s: _auditor(s, propose))),
+                   _settings())
+    assert res.status == "max_steps"
+    assert "rework task T1 failed: RuntimeError: no task text" in res.final_text
+    tasks = {t["id"]: t for t in _rec(case, "tasks")}
+    assert tasks["T1"]["status"] == "blocked"
+
+
+def test_finalize_oserror_is_reported_not_raised(case, con, monkeypatch):
+    from dfir.team.records import TeamRecords
+
+    def boom(self):
+        raise OSError("disk full")
+    monkeypatch.setattr(TeamRecords, "finalize", boom)
+    res = run_team(case, _manifest(), STEPS, con, _models(_model()), _settings())
+    assert res.status == "max_steps" and "team records not declared: disk full" in res.error
 
 
 def test_correlation_runs_with_supported_findings_in_two_families(case, con):

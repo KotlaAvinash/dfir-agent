@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from dfir.activity import OutputFile, describe_file
@@ -43,6 +44,9 @@ class TeamEnv:
     activity: Any = None
     round: int = 1
     notes: list[str] = field(default_factory=list)
+    # per-run folders (the orchestrator sets them); None = case.agents_dir/"team" and case.analysis_dir/"qa"
+    team_dir: Path | None = None
+    qa_dir: Path | None = None
     _transcripts: set = field(default_factory=set, init=False, repr=False)
 
     def role(self, name: str) -> Role | None:
@@ -57,7 +61,7 @@ class TeamEnv:
         return False
 
     def _transcript(self, instance: str):
-        d = self.case.agents_dir / "team"
+        d = self.team_dir or self.case.agents_dir / "team"
         d.mkdir(parents=True, exist_ok=True)
         p = d / f"{instance}.jsonl"
         self._transcripts.add(p)

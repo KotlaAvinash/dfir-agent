@@ -70,10 +70,12 @@ def test_cli_team_mode_calls_run_team(env, monkeypatch):
     case_dir = tmp_path / "cases" / "t 1"
     st = next(case_dir.rglob("team.json"))
     data = json.loads(st.read_text(encoding="utf-8"))
-    assert data["status"] in ("done", "max_steps")
+    # every fake reply is plain text: default plan, no specialist (the fake rows have no family), no failure
+    assert data["status"] == "done", data
+    assert "default plan used" in data["final_text"]
     assert not list(case_dir.rglob("lead.json"))
-    summary = case_dir / "06_analysis" / "agents" / "team" / "summary.md"
-    assert summary.is_file()
+    summaries = list((case_dir / "06_analysis" / "agents" / "team").glob("*/summary.md"))
+    assert len(summaries) == 1 and summaries[0].parent.name == seen["activity"].run_id
     md = e2e._report(tmp_path)
     assert "Team summary" in md
     assert model.conversations  # the fake models were used through the router

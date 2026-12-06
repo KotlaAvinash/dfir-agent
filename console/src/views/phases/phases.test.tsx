@@ -346,7 +346,7 @@ describe("Examination", () => {
 describe("Analysis", () => {
   it("shows an agent card for every agent in the data, whatever its role", async () => {
     const agents = structuredClone(fx.agents);
-    agents.push({ name: "triage-7", role: "Persistence hunter", model: "Sonnet 5.5", status: "running", run_id: "r1", current_action: "checking Run keys", steps_used: 4, step_budget: 20, log_path: null });
+    agents.push({ name: "triage-7", role: "Persistence hunter", model: "Sonnet 5.5", status: "running", run_id: fx.detail.run_id, current_action: "checking Run keys", steps_used: 4, step_budget: 20, log_path: null });
     vi.mocked(getAgents).mockResolvedValue(agents);
     await openPhase(/analysis/i);
     const list = await screen.findByLabelText("Agents");
@@ -375,7 +375,8 @@ describe("Analysis", () => {
     await waitFor(() => expect(within(list).getByText("windows").closest("li")).toHaveTextContent("fresh live thought"));
   });
 
-  it("keeps one card per agent and run, and live records only update their own run's card", async () => {
+  it("shows only the latest run's agents, and live records from another run do not touch them", async () => {
+    caseDetailPatch = { run_id: "R-new", runs: ["R-new", "R-old"] };
     const lead = structuredClone(fx.agents.find((a) => a.name === "lead")!);
     vi.mocked(getAgents).mockResolvedValue([
       { ...lead, run_id: "R-new", current_action: "new run action" },
@@ -384,14 +385,24 @@ describe("Analysis", () => {
     await openPhase(/analysis/i);
     const list = await screen.findByLabelText("Agents");
     const cards = within(list).getAllByRole("listitem");
-    expect(cards).toHaveLength(2);
-    expect(cards[1]).toHaveTextContent("R-old");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toHaveTextContent("new run action");
+    expect(list).not.toHaveTextContent("old run action");
     await waitFor(() => expect(subscribeActivity).toHaveBeenCalled());
-    act(() => push(record(fx.detail.last_seq + 1, { actor: "agent:lead", run_id: "R-new", message: "live in new run" })));
+    act(() => push(record(fx.detail.last_seq + 1, { actor: "agent:lead", run_id: "R-old", message: "stale old run record" })));
+    act(() => push(record(fx.detail.last_seq + 2, { actor: "agent:lead", run_id: "R-new", message: "live in new run" })));
     await waitFor(() => expect(within(list).getAllByRole("listitem")[0]).toHaveTextContent("live in new run"));
-    expect(within(list).getAllByRole("listitem")[1]).toHaveTextContent("old run action");
-    await userEvent.click(within(cards[1]).getByRole("button", { name: /lead/i }));
-    await waitFor(() => expect(getTrail).toHaveBeenCalledWith(FIXTURE_CASE_ID, "lead", undefined, "R-old"));
+    await userEvent.click(within(cards[0]).getByRole("button", { name: /lead/i }));
+    await waitFor(() => expect(getTrail).toHaveBeenCalledWith(FIXTURE_CASE_ID, "lead", undefined, "R-new"));
+    const drawer = await screen.findByRole("complementary", { name: /details/i });
+    expect(within(drawer).getByRole("heading", { level: 2 })).toHaveTextContent("lead (Lead investigator) · run R-new");
+  });
+
+  it("shows every agent when no agent is tagged with a run", async () => {
+    vi.mocked(getAgents).mockResolvedValue(structuredClone(fx.agents).map((a) => ({ ...a, run_id: null })));
+    await openPhase(/analysis/i);
+    const list = await screen.findByLabelText("Agents");
+    expect(within(list).getAllByRole("listitem")).toHaveLength(fx.agents.length);
   });
 
   it("opens the reasoning trail and tool calls in the drawer, paged", async () => {

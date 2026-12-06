@@ -211,11 +211,75 @@ def test_phase_log_outside_the_case_is_missing(case_root, tmp_path):
     shutil.rmtree(pdir)
     _link_dir(pdir, outside)
     try:
-        log = caseread.phase_log(case, "reporting", None)["log"]
+        got = caseread.phase_log(case, "reporting", None)
+        log = got["log"]
         assert log["text"] == "" and log["size"] == 0 and log["next_offset"] == 0
+        assert got["files"] == []
         assert caseread.phase_log(case, "reporting", 0)["log"]["text"] == ""
     finally:
         os.rmdir(pdir) if os.name == "nt" else os.unlink(pdir)
+
+
+def _junction(link: Path, target: Path) -> None:
+    """A directory junction (Windows, no privilege needed); skip elsewhere or when it cannot be made."""
+    import subprocess
+    if os.name != "nt":
+        pytest.skip("directory junctions are Windows-only")
+    r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+    if r.returncode != 0 or not link.is_dir():
+        pytest.skip("cannot create a directory junction")
+
+
+def test_phase_log_lists_nothing_from_dirs_outside_the_case(case_root, tmp_path):
+    """Follow-up: a tools/ or phase dir junctioned out of the case lists no files from there."""
+    import shutil
+    case = make_case(case_root)
+    out_tools = tmp_path / "out-tools"
+    out_tools.mkdir()
+    (out_tools / "E009-outside.log").write_text("outside tool log\n", encoding="utf-8")
+    tools = case / "logs" / "3-examination" / "tools"
+    shutil.rmtree(tools)
+    _junction(tools, out_tools)
+    out_phase = tmp_path / "out-phase"
+    out_phase.mkdir()
+    for name in ("phase.log", "phase.jsonl", "x.log"):
+        (out_phase / name).write_text("outside\n", encoding="utf-8")
+    (out_phase / "agents").mkdir()
+    (out_phase / "agents" / "lead-x.log").write_text("outside\n", encoding="utf-8")
+    pdir = case / "logs" / "4-analysis"
+    shutil.rmtree(pdir)
+    _junction(pdir, out_phase)
+    try:
+        exam = caseread.phase_log(case, "examination", None)
+        assert not [f for f in exam["files"] if f["kind"] == "tool_log"]
+        assert {f["name"] for f in exam["files"]} == {"phase.log", "phase.jsonl"}
+        assert exam["log"]["text"]  # the phase dir itself is inside the case
+        ana = caseread.phase_log(case, "analysis", None)
+        assert ana["files"] == [] and ana["log"]["text"] == "" and ana["log"]["size"] == 0
+    finally:
+        os.rmdir(tools)
+        os.rmdir(pdir)
+
+
+def test_steps_do_not_tail_a_tool_log_outside_the_case(case_root, tmp_path):
+    """Follow-up: the chosen tool log is resolved; outside the case it has no path and no tail."""
+    import shutil
+    case = make_case(case_root)
+    tools = case / "logs" / "3-examination" / "tools"
+    name = f"E001-hayabusa-{RUN_ID}.log"
+    outside = tmp_path / "out-tools"
+    outside.mkdir()
+    (outside / name).write_text("outside secret line\n", encoding="utf-8")
+    shutil.rmtree(tools)
+    _junction(tools, outside)
+    try:
+        idx = ActivityIndex(case / "logs" / "activity.jsonl")
+        idx.refresh()
+        run = derive.run_records(idx.records(), RUN_ID)
+        hay = {s["action"]: s for s in derive.steps(run, case, live=False)}["hayabusa"]
+        assert hay["log_path"] is None and hay["log_tail"] is None
+    finally:
+        os.rmdir(tools)
 
 
 def test_case_rel_resolves_relative_case_dir(case_root, monkeypatch):

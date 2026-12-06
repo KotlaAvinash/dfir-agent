@@ -47,6 +47,15 @@ def _strip(actor, prefix: str) -> str:
     return actor[len(prefix):] if actor.startswith(prefix) else actor
 
 
+def _really_inside(case_dir: Path, rel: str) -> bool:
+    """True when ``rel`` still lies in the case folder once links are resolved (one resolve)."""
+    try:
+        real = (Path(case_dir) / rel).resolve()
+    except (OSError, RuntimeError):
+        return False
+    return case_rel(case_dir, real) is not None
+
+
 def _tail(path: Path) -> str | None:
     try:
         with path.open("rb") as fh:
@@ -224,6 +233,8 @@ def steps(run_recs: list[dict], case_dir: Path, live: bool, now: datetime | None
             if rel and rel.startswith(TOOL_LOG_PREFIX):
                 log_rel = rel
                 break
+        if log_rel is not None and not _really_inside(case_dir, log_rel):
+            log_rel = None  # a link out of the case folder: no path, no tail
         status = _group_status(g, live)
         elapsed = None
         if finish is not None:

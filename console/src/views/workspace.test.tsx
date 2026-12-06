@@ -440,6 +440,31 @@ describe("Agents", () => {
     expect(within(table).getAllByRole("row")).toHaveLength(3);
   });
 
+  it("switching the open drawer to the same agent in another run shows only that run's trail", async () => {
+    const user = userEvent.setup();
+    detailPatch = { runs: ["R-new", "R-old"], run_id: "R-new" };
+    const lead = structuredClone(fx.agents[0]);
+    vi.mocked(getAgents).mockResolvedValue([
+      { ...lead, run_id: "R-new", current_action: "new run action" },
+      { ...lead, run_id: "R-old", current_action: "old run action" },
+    ]);
+    vi.mocked(getTrail).mockImplementation(async (_id, _agent, _after, runId) => ({
+      entries: [{ index: 1, ts: "2026-12-04T10:00:00Z", step: 1, kind: "thought", text: `${runId} reasoning`, tool: null, args: null, is_error: false }],
+      next_after: null,
+    }));
+    await openWorkspace(/^agents$/i);
+    await user.selectOptions(screen.getByLabelText("Run"), "");
+    const table = await screen.findByRole("table", { name: "Agents" });
+    await user.click(within(table).getByText("new run action").closest("tr")!);
+    const drawer = await screen.findByRole("complementary", { name: /details/i });
+    expect(await within(drawer).findByText("R-new reasoning")).toBeInTheDocument();
+    expect(within(drawer).getByRole("heading", { level: 2 })).toHaveTextContent(`${lead.name} (${lead.role}) · run R-new`);
+    await user.click(within(table).getByText("old run action").closest("tr")!);
+    expect(await within(drawer).findByText("R-old reasoning")).toBeInTheDocument();
+    expect(within(drawer).queryByText("R-new reasoning")).toBeNull();
+    expect(within(drawer).getByRole("heading", { level: 2 })).toHaveTextContent("· run R-old");
+  });
+
   it("shows every agent when the server tags none with a run", async () => {
     vi.mocked(getAgents).mockResolvedValue(structuredClone(fx.agents).map((a) => ({ ...a, run_id: null })));
     await openWorkspace(/^agents$/i);

@@ -198,6 +198,15 @@ def safe_case_file(case_dir: Path, rel: str) -> Path:
 
 
 # -- phase logs -----------------------------------------------------------------
+def _dir_inside(case_dir: Path, d: Path) -> bool:
+    """True when ``d`` resolves to a place inside the case folder (a missing dir counts as inside)."""
+    try:
+        real = d.resolve()
+    except (OSError, RuntimeError):
+        return False
+    return case_rel(case_dir, real) is not None
+
+
 def _entry(case_dir: Path, path: Path, kind: str) -> dict | None:
     try:
         size = path.stat().st_size
@@ -215,12 +224,13 @@ def phase_log(case_dir: Path, phase: str, offset: int | None) -> dict | None:
     case_dir = Path(case_dir)
     pdir = case_dir / "logs" / PHASE_DIRS[phase]
     files: list[dict] = []
+    pdir_inside = _dir_inside(case_dir, pdir)  # one resolve per listed dir: nothing from a dir linked out
     for name, kind in (("phase.log", "phase_log"), ("phase.jsonl", "phase_jsonl")):
-        e = _entry(case_dir, pdir / name, kind)
+        e = _entry(case_dir, pdir / name, kind) if pdir_inside else None
         if e:
             files.append(e)
     extra = {"examination": ("tools", "tool_log"), "analysis": ("agents", "agent_log")}.get(phase)
-    if extra:
+    if extra and pdir_inside and _dir_inside(case_dir, pdir / extra[0]):
         try:
             for p in sorted((pdir / extra[0]).glob("*.log")):
                 if p.is_file() and (e := _entry(case_dir, p, extra[1])):

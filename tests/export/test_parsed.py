@@ -355,3 +355,8 @@ def test_timeline_many_hosts_never_holds_many_handles(env, monkeypatch):
     assert hosts == {f"H{i:02d}.csv": 3 for i in range(10)}
     rows = _read(case.timeline_dir / "by-host" / "H03.csv")
     assert [r[0] for r in rows[1:]] == sorted(r[0] for r in rows[1:])
+
+
+def test_memory_and_pcap_categories():
+    assert categorise("memory.pslist") == ("memory", "memory")
+    assert categorise("pcap.flow") == ("network", "network")

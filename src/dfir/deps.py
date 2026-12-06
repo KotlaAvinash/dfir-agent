@@ -39,6 +39,8 @@ PINS = {
     "anthropic": "anthropic>=2.17,<3",
     "openai": "openai>=3.63,<4",
     "psutil": "psutil>=7.2.2,<8",
+    "volatility3": "volatility3>=2.28.2,<2.29",
+    "dpkt": "dpkt>=1.9.8,<1.10",
 }
 
 
@@ -291,12 +293,73 @@ def _rules_install(settings: Settings) -> None:
         raise RuntimeError(f"hayabusa update-rules failed (exit {r.returncode})")
 
 
+def _volatility_default_symbol_dirs() -> list[Path]:
+    """Volatility 3's own symbol directories (empty if volatility3 cannot be imported)."""
+    try:
+        from volatility3.framework import constants
+        return [Path(p) for p in constants.SYMBOL_BASEPATHS]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _has_windows_symbols(d: Path) -> bool:
+    try:
+        if not d.is_dir():
+            return False
+        if any(d.glob("windows*.zip")):
+            return True
+        w = d / "windows"
+        return w.is_dir() and (any(w.rglob("*.json.xz")) or any(w.rglob("*.json")))
+    except OSError:
+        return False
+
+
+def _volatility_symbols_check(settings: Settings) -> ToolCheck:
+    dirs: list[Path] = []
+    if settings.volatility_symbols_dir is not None:
+        dirs.append(Path(settings.volatility_symbols_dir))
+    dirs.extend(d for d in _volatility_default_symbol_dirs() if d not in dirs)
+    found = [d for d in dirs if _has_windows_symbols(d)]
+    if found:
+        return ToolCheck("volatility_symbols", True, "Windows symbol pack in " + ", ".join(str(d) for d in found))
+    where = ", ".join(str(d) for d in dirs) or "(no symbol directories)"
+    if settings.volatility_offline:
+        target = dirs[0] if dirs else "the Volatility symbols directory"
+        return ToolCheck("volatility_symbols", False,
+                         f"no Windows symbol pack in {where}; offline mode cannot download kernel symbols: "
+                         f"put a Volatility 3 Windows symbol pack (windows.zip) in {target}")
+    return ToolCheck("volatility_symbols", True,
+                     "no local Windows symbol pack: kernel symbols are downloaded from the Microsoft "
+                     "symbol server on first use (needs internet)")
+
+
+_OPTIONAL_TOOL_PURPOSE = {
+    "tshark": "extra packet-capture protocol detail",
+    "zeek": "extra packet-capture log analysis",
+}
+
+
+def _optional_tool_check(name: str) -> Callable[[Settings], ToolCheck]:
+    def check(settings: Settings) -> ToolCheck:
+        configured = settings.tools.get(name)
+        if configured is not None and Path(configured).is_file():
+            return ToolCheck(name, True, str(configured))
+        found = shutil.which(name)
+        if found:
+            return ToolCheck(name, True, found)
+        return ToolCheck(name, False, f"not found (optional: {_OPTIONAL_TOOL_PURPOSE.get(name, name)})")
+    return check
+
+
 def _register_builtins() -> None:
     register_dependency(Dependency("python", _python_check))
     for name, module in [("dissect", "dissect.target"), ("duckdb", "duckdb"), ("pyyaml", "yaml"),
                          ("typer", "typer"), ("anthropic", "anthropic"), ("openai", "openai"),
-                         ("psutil", "psutil")]:
+                         ("psutil", "psutil"), ("volatility3", "volatility3"), ("dpkt", "dpkt")]:
         register_dependency(_package_dep(name, module))
+    register_dependency(Dependency("volatility_symbols", _volatility_symbols_check, required=False))
+    for tool in ("tshark", "zeek"):
+        register_dependency(Dependency(tool, _optional_tool_check(tool), required=False))
     register_dependency(Dependency("hayabusa", _hayabusa_check, _hayabusa_install))
     register_dependency(Dependency("hayabusa_rules", _rules_check, _rules_install))
 

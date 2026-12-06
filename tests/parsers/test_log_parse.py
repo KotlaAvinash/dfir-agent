@@ -157,7 +157,7 @@ def test_ts_unparsed_counted_and_rows_kept(tmp_path):
     ("zscaler_nss_web_csv", "proxy", "proxy"),
     ("sysinternals_autoruns_csv", "persistence", "execution_persistence"),
     ("ftk_listing", "filesystem", "filesystem"),
-    ("windows_firewall", "network", "other"),
+    ("windows_firewall", "network", "network"),
     ("generic_csv", "other", "other"),
 ])
 def test_category_from_profile(profile, category, family):

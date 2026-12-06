@@ -13,6 +13,24 @@ tools:
 #   accounts: [users]
 #   filesystem: [lnk]
 #   browser: [browser.history]
+# Volatility 3 plugins for memory images by group: each group is its own pipeline step
+# `memory_<group>`. The heavy handles plugin is not a default; to enable it add a group named
+# handles with the single plugin windows.handles.Handles.
+# memory_plugin_groups:
+#   processes: [windows.pslist.PsList, windows.pstree.PsTree]
+#   psscan: [windows.psscan.PsScan]
+#   cmdline: [windows.cmdline.CmdLine]
+#   network: [windows.netscan.NetScan]
+#   dlls: [windows.dlllist.DllList]
+#   malfind: [windows.malware.malfind.Malfind]
+#   services: [windows.svcscan.SvcScan]
+#   registry: [windows.registry.hivelist.HiveList, windows.registry.userassist.UserAssist]
+# Never download Volatility symbols (offline lab); the doctor then reports a missing Windows pack.
+# volatility_offline: false
+# Dotted module:function that runs one Volatility plugin (tests point it at a fake).
+# volatility_backend: dfir.parsers.vol_backend:run_plugin
+# Extra directory searched for Volatility symbol packs (windows.zip). Unset by default; a relative
+# path resolves against the repo root, e.g. volatility_symbols_dir set to tools/volatility/symbols.
 # sql_row_cap: 200
 # tool_output_chars: 20000
 # agent_max_steps: 60
@@ -72,6 +90,8 @@ tools:
 #   recyclebin: filesystem
 #   browser: browser
 #   registry: registry
+#   memory: memory
+#   pcap: network
 # Category -> family (the group an examiner picks a specialist for)
 # category_families:
 #   eventlogs: eventlogs
@@ -87,5 +107,6 @@ tools:
 #   auth: linux_logs
 #   web: web
 #   cloud: cloud
-#   network: other
+#   memory: memory
+#   network: network
 #   other: other

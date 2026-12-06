@@ -138,3 +138,41 @@ def test_memory_limit_overflow_rejected_naming_field():
     for bad in ("1e400GB", "infGB", "nanGB"):
         with pytest.raises(ValueError, match="loader_memory_limit"):
             Settings(workers=1, tools={}, loader_memory_limit=bad)
+
+
+def test_memory_plugin_groups_default_and_validation():
+    from dfir.settings import Settings
+    s = Settings(workers=1, tools={})
+    assert s.memory_plugin_groups["processes"] == ["windows.pslist.PsList", "windows.pstree.PsTree"]
+    assert "handles" not in s.memory_plugin_groups
+    with pytest.raises(ValueError, match="memory_plugin_groups"):
+        Settings(workers=1, tools={}, memory_plugin_groups={"bad name": ["x"]})
+
+
+def test_volatility_symbols_dir_relative_to_repo_root(tmp_path):
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/settings.yaml").write_text(
+        "workers: 1\nvolatility_symbols_dir: tools/vol/symbols\n", encoding="utf-8")
+    s = load_settings(tmp_path / "config/settings.yaml")
+    assert s.volatility_symbols_dir == tmp_path / "tools/vol/symbols"
+
+
+def test_volatility_offline_must_be_bool(tmp_path):
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/settings.yaml").write_text("workers: 1\nvolatility_offline: maybe\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="volatility_offline"):
+        load_settings(tmp_path / "config/settings.yaml")
+
+
+def test_default_memory_plugins_exist_and_not_deprecated():
+    import volatility3.framework as fw
+    import volatility3.plugins as vp
+    from volatility3.framework import deprecation
+    from dfir.settings import DEFAULT_MEMORY_PLUGIN_GROUPS
+    fw.require_interface_version(2, 0, 0)
+    fw.import_files(vp, True)
+    avail = fw.list_plugins()
+    for group in DEFAULT_MEMORY_PLUGIN_GROUPS.values():
+        for name in group:
+            assert name in avail and not issubclass(avail[name], deprecation.PluginRenameClass), name
+    assert "windows.handles.Handles" in avail and "windows.info.Info" in avail and "windows.envars.Envars" in avail

@@ -331,6 +331,9 @@ def _run_locked(lock, the_case, run_id, evidence, case, brief_text, config, sett
             phase_status[name] = status
         if open_phases:  # a clean run already refreshed it at the end of reporting
             _refresh_readme(the_case, activity, phase_status)
+        # an aborted run (Ctrl-C, a stage that raised) is anchored too; a run that already anchored
+        # at its end is not anchored again (_log_anchor never raises)
+        _log_anchor(custody, activity, "reporting" if "reporting" in phase_status else "system")
         activity.event("system", "run_finished", _ACTOR, "run", status=status,
                        error=interrupted, details={"exit_code": exit_code})
 
@@ -520,8 +523,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
         assign_labels(manifest)
         for it in manifest.items:  # matched by content this run (a note exists only on that run)
             if it.moved_from and any(n.startswith("moved from ") for n in it.notes):
-                mv_seq = activity.event(
-                    "identification", "artifact_written", "system:intake", "evidence_moved",
+                mv_seq = activity.event(  # a custody fact, no file written: not artifact_written
+                    "identification", "custody_event", "system:intake", "evidence_moved",
                     evidence_id=it.evidence_id, status="done",
                     message=f"{it.label or it.evidence_id}: moved from {it.moved_from} to {it.path}",
                     details={"moved_from": it.moved_from, "path": str(it.path)})
@@ -783,7 +786,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             limitations.append(lim)
 
     try:  # antivirus often removes a file a little after its step ended: look again before exporting
-        for lim in recheck_outputs(records, activity):
+        for lim in recheck_outputs(records, activity, case=the_case):  # (marks the step to run again)
             if lim not in limitations:
                 limitations.append(lim)
                 _say(f"[pipeline] warning: {lim}")
@@ -863,23 +866,31 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
 
         reverify_results: list = []
 
-        def verify_evidence() -> None:
-            """End of run: bind every parse step to its input hash, then re-hash all evidence
-            (read-only) and compare with the intake hashes. A mismatch is a limitation."""
+        def bind_inputs(results) -> None:
+            """Bind parse steps recorded without their input hash to it: only items whose end-of-run
+            re-hash matched (``results``), or the manifest hash when re-verification is off (each
+            custody record says which)."""
             try:
-                bound = bind_step_inputs(custody, manifest)
-                if bound:
-                    activity.event("preservation", "artifact_written", _ACTOR, "step_input_bound",
+                verified = None if results is None else {r.evidence_id: r.result for r in results}
+                bound = bind_step_inputs(custody, manifest, verified=verified)
+                if bound:  # a custody fact, no file written: not artifact_written
+                    activity.event("preservation", "custody_event", _ACTOR, "step_input_bound",
                                    message=f"{bound} step input hash(es) bound in custody",
-                                   details={"bound": bound})
+                                   details={"bound": bound,
+                                            "from": "manifest" if results is None else "reverified"})
             except Exception as e:  # noqa: BLE001
                 limitations.append(f"step input hashes not bound: {type(e).__name__}: {e}")
+
+        def verify_evidence() -> None:
+            """End of run: re-hash all evidence (read-only) and compare with the intake hashes (a
+            mismatch is a limitation), then bind every parse step to its verified input hash."""
             if getattr(settings, "reverify_evidence", "auto") == "off":
                 activity.event("preservation", "step_finished", _ACTOR, "verify_evidence",
                                status="skipped",
                                message="evidence re-verification skipped: reverify_evidence: off",
                                details={"reason": "reverify_evidence: off"})
                 _say("[verify_evidence] skipped (reverify_evidence: off)")
+                bind_inputs(None)
                 return
             act = activity.start("preservation", "step_started", _ACTOR, "verify_evidence",
                                  tool="dfir-hash", tool_version="1",
@@ -916,6 +927,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
                     limitations.append(f"Evidence {r.evidence_id} ({r.name}) could not be re-read at the "
                                        f"end of the run: {r.error}")
                 _say(f"[verify_evidence] {r.evidence_id} {r.name} {r.result}")
+            bind_inputs(results)
 
         stage("verify_evidence", verify_evidence)
         integrity: list[str] = []
@@ -970,14 +982,19 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
     typer.echo(str(report_md.resolve()))
 
 
-def _log_anchor(custody: Custody, activity: ActivityLog) -> None:
+def _log_anchor(custody: Custody, activity: ActivityLog, phase: str = "reporting") -> None:
     """Record the custody anchor (sha256 + byte length of the whole custody file) in the activity
-    log. It lives outside the custody file, so tampering with even its last line shows. Never raises."""
+    log. It lives outside the custody file, so tampering with even its last line shows. Never raises;
+    never writes the same custody state twice for one activity log (a run that already anchored
+    is not anchored again on its way out)."""
     try:
         sha, n = anchor_state(custody.path)
-        activity.event("reporting", "custody_anchor", _ACTOR, "custody_anchor",
+        if getattr(activity, "_dfir_anchored", None) == (sha, n):
+            return
+        activity.event(phase, "custody_anchor", _ACTOR, "custody_anchor",
                        message=f"custody anchor sha256 {sha} over {n} bytes",
                        details={"sha256": sha, "bytes": n, "path": str(custody.path)})
+        activity._dfir_anchored = (sha, n)
     except Exception:  # noqa: BLE001
         pass
 

@@ -91,6 +91,54 @@ def test_bind_step_inputs_appends_once(tmp_path):
     assert bind_step_inputs(c, Manifest([it])) == 0  # idempotent
 
 
+def test_bind_skips_parse_records_from_before_the_evidence_changed(tmp_path):
+    """An interrupted earlier run left a hash-less parse record; the evidence then changed and was
+    hashed again. That record parsed the OLD content: it is never bound to the new hash."""
+    cp = tmp_path / "custody.log"
+    c = Custody(cp)
+    it = _item(tmp_path)
+    c.record("parse", args=["old", "p"], input_sha256="", evidence_id="E001", step="old",
+             started_utc="t0", finished_utc="t1")  # run 1, interrupted before its hash
+    c.record("evidence_changed", args=["E001", "a.bin"], evidence_id="E001")
+    c.record("parse", args=["new", "p"], input_sha256="", evidence_id="E001", step="new",
+             started_utc="t2", finished_utc="t3")  # run 2, finished before its hash step
+    c.record("hash", args=["a.bin"], input_sha256=it.sha256, evidence_id="E001", sha256=it.sha256)
+    assert bind_step_inputs(c, Manifest([it])) == 1
+    assert [r["step"] for r in _records(cp) if r["action"] == "step_input_bound"] == ["new"]
+
+
+def test_bind_skips_parse_records_hashed_under_an_older_hash(tmp_path):
+    cp = tmp_path / "custody.log"
+    c = Custody(cp)
+    it = _item(tmp_path)
+    c.record("parse", args=["old", "p"], input_sha256="", evidence_id="E001", step="old")
+    c.record("hash", args=["a.bin"], input_sha256="f" * 64, evidence_id="E001", sha256="f" * 64)
+    c.record("parse", args=["new", "p"], input_sha256="", evidence_id="E001", step="new")
+    c.record("hash", args=["a.bin"], input_sha256=it.sha256, evidence_id="E001", sha256=it.sha256)
+    assert bind_step_inputs(c, Manifest([it])) == 1
+    assert [r["step"] for r in _records(cp) if r["action"] == "step_input_bound"] == ["new"]
+
+
+def test_bind_only_reverified_items_and_says_what_it_bound_from(tmp_path):
+    cp = tmp_path / "custody.log"
+    c = Custody(cp)
+    a = _item(tmp_path)
+    b = _item(tmp_path, name="b.bin", data=b"xyz")
+    b.evidence_id = "E002"
+    for eid in ("E001", "E002"):
+        c.record("parse", args=["s", "p"], input_sha256="", evidence_id=eid, step="s")
+    # E002 changed during the run: its re-hash did not match, so nothing is bound to its hash
+    assert bind_step_inputs(c, Manifest([a, b]), verified={"E001": "match", "E002": "mismatch"}) == 1
+    bound = [r for r in _records(cp) if r["action"] == "step_input_bound"]
+    assert [(r["evidence_id"], r["bound_from"]) for r in bound] == [("E001", "end-of-run re-hash match")]
+    cp.unlink()
+    c = Custody(cp)
+    c.record("parse", args=["s", "p"], input_sha256="", evidence_id="E001", step="s")
+    assert bind_step_inputs(c, Manifest([a])) == 1  # re-verification off: the manifest hash, said so
+    assert [r["bound_from"] for r in _records(cp) if r["action"] == "step_input_bound"] == [
+        "manifest hash (not re-verified)"]
+
+
 # ---- anchor -----------------------------------------------------------------------------
 def test_anchor_is_sha256_of_whole_file(tmp_path):
     cp = tmp_path / "custody.log"
@@ -265,6 +313,61 @@ def test_every_step_input_bound_after_run(env, monkeypatch):
     for r in recs:
         if r["action"] == "parse" and not r["input_sha256"]:
             assert (r["evidence_id"], r["step"]) in bound
+
+
+def _anchors(case_dir):
+    return [r for r in read_activity(case_dir) if r.get("action") == "custody_anchor"]
+
+
+def test_aborted_run_still_records_one_anchor(env, monkeypatch):
+    """Ctrl-C mid-run: the anchor is written on the way out (once), so verify-custody can check it."""
+    tmp_path, ev, brief, cfg = env
+
+    def ctrl_c(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli, "run_lead", ctrl_c)
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code != 0
+    case_dir = _case(tmp_path)
+    cp = case_dir / "01_evidence" / "custody.log"
+    acts = _anchors(case_dir)
+    assert len(acts) == 1 and acts[0]["details"]["sha256"] == anchor(cp)
+    assert acts[0]["phase"] == "system"  # reporting never began: no orphan reporting record
+    res = CliRunner().invoke(app, ["verify-custody", "--case-dir", str(case_dir)])
+    assert res.exit_code == 0 and "anchor: match" in res.output, res.output
+
+
+def test_report_failure_anchors_once(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+
+    def boom(*a, **k):
+        raise RuntimeError("report broke")
+    monkeypatch.setattr(cli, "write_report", boom)
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    assert _run(cfg, "--case-dir", "cases/t 1", str(ev)).exit_code == 1
+    assert len(_anchors(_case(tmp_path))) == 1
+
+
+def test_log_anchor_never_raises_and_never_doubles(tmp_path):
+    from dfir.activity import ActivityLog
+    c = Custody(tmp_path / "custody.log")
+    c.record("a")
+    act = ActivityLog(tmp_path, "r1")
+    cli._log_anchor(c, act)
+    cli._log_anchor(c, act)  # same custody state: not written again
+    assert len(_anchors(tmp_path)) == 1
+    c.record("b")
+    cli._log_anchor(c, act)  # custody grew: a new anchor
+    assert len(_anchors(tmp_path)) == 2
+    cli._log_anchor(Custody(tmp_path / "missing" / "x.log"), None)  # never raises
+
+
+def test_custody_only_events_use_the_custody_event_kind(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    monkeypatch.setattr(cli, "bind_step_inputs", lambda *a, **k: 2)
+    _run_case(env, monkeypatch)
+    recs = [r for r in read_activity(_case(tmp_path)) if r.get("action") == "step_input_bound"]
+    assert recs and all(r["kind"] == "custody_event" and not r.get("outputs") for r in recs)
 
 
 def test_reverify_setting_validated(tmp_path):

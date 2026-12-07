@@ -567,6 +567,9 @@ def test_moved_image_keeps_id_and_is_not_parsed_again(env, monkeypatch):
     actions = [json.loads(l)["action"] for l in
                (target / "01_evidence" / "custody.log").read_text(encoding="utf-8").splitlines()]
     assert "evidence_moved" in actions and "evidence_changed" not in actions
+    from dfir.activity_export import read_activity
+    moved = [r for r in read_activity(target) if r.get("action") == "evidence_moved"]
+    assert moved and all(r["kind"] == "custody_event" for r in moved)  # no outputs: not artifact_written
 
 
 def test_register_failure_is_a_limitation(env, monkeypatch):

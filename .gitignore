@@ -1,6 +1,7 @@
 .venv/
 cases/
 tools/
+eztools/
 __pycache__/
 *.duckdb
 *.duckdb.wal

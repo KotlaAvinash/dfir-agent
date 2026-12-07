@@ -188,3 +188,92 @@ def test_malformed_packet_counted():
         pkt = pd.to_packet(1, 1.0, ip_obj) if ip_obj is not None else None
         assert pkt is None or isinstance(pkt, pd.Packet)
     assert pd.to_packet(1, 1.0, None) is None
+
+
+def test_random_bytes_never_raise():
+    import random
+
+    rng = random.Random(1234)
+    http_seed = b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n"
+    for i in range(400):
+        n = rng.choice([0, 1, 3, 7, 14, 20, 40, 64, 200, 600])
+        buf = bytes(rng.getrandbits(8) for _ in range(n))
+        variants = [buf, b"\x16\x03\x01" + buf, http_seed[: rng.randint(0, len(http_seed))] + buf]
+        for b in variants:
+            for lt in (1, 101, 113, 0, 108, 12, 147):
+                ip = pd.decode_ip(lt, b)
+                pkt = pd.to_packet(i, 1.0, ip)
+                assert pkt is None or isinstance(pkt, pd.Packet)
+            pd.parse_dns(b)
+            h = pd.parse_http_request(b)
+            pd.parse_tls_sni(b)
+            pk = pd.Packet(1, 1.0, "10.0.0.1", "10.0.0.2", "tcp", 1, rng.choice([21, 110, 143, 80]),
+                           40, 0x18, b)
+            pd.find_credentials(pk, h)
+
+
+def test_ipv6_extension_header_protocol():
+    hbh = bytes([17, 0, 1, 4, 0, 0, 0, 0])  # hop-by-hop, next header UDP
+    udp = pb.udp_datagram(5000, 53, b"hi")
+    fr = pb.ethernet(pb.ipv6_packet("fd00::1", "fd00::2", 0, hbh + udp), 0x86DD)
+    pkt = pd.to_packet(1, 1.0, pd.decode_ip(1, fr))
+    assert (pkt.proto, pkt.sport, pkt.dport, pkt.payload) == ("udp", 5000, 53, b"hi")
+    hbh_tcp = bytes([6, 0, 1, 4, 0, 0, 0, 0])
+    tcp = pb.tcp_segment(40000, 443, pb.TCP_SYN)
+    fr = pb.ethernet(pb.ipv6_packet("fd00::1", "fd00::2", 0, hbh_tcp + tcp), 0x86DD)
+    pkt = pd.to_packet(1, 1.0, pd.decode_ip(1, fr))
+    assert (pkt.proto, pkt.sport, pkt.dport, pkt.tcp_flags) == ("tcp", 40000, 443, pb.TCP_SYN)
+    hbh_icmp = bytes([58, 0, 1, 4, 0, 0, 0, 0])
+    fr = pb.ethernet(pb.ipv6_packet("fd00::1", "ff02::16", 0, hbh_icmp + b"\x8f\x00\x00\x00"), 0x86DD)
+    pkt = pd.to_packet(1, 1.0, pd.decode_ip(1, fr))
+    assert pkt.proto == "icmp6"
+
+
+def test_bogus_record_length_is_truncation_without_huge_allocation(tmp_path):
+    import tracemalloc
+
+    p = pb.write_pcap(tmp_path / "b.pcap", [(1.0, _udp())])
+    import struct
+    p.write_bytes(p.read_bytes() + struct.pack("<IIII", 2, 0, 0xFFFFFFF0, 0xFFFFFFF0))
+    tracemalloc.start()
+    with pytest.raises(pd.TruncatedCapture) as e:
+        list(pd.iter_packets(p))
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert e.value.frames_read == 1
+    assert peak < 50_000_000
+
+    q = pb.write_pcapng(tmp_path / "b.pcapng", [(1.0, _udp())])
+    q.write_bytes(q.read_bytes() + struct.pack("<II", 6, 0xFFFFFFF0))
+    with pytest.raises(pd.TruncatedCapture) as e:
+        list(pd.iter_packets(q))
+    assert e.value.frames_read == 1
+
+
+def test_big_endian_and_nanosecond_pcap(tmp_path):
+    import struct
+
+    frame = _udp()
+    be = struct.pack(">IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+    be += struct.pack(">IIII", 1700000000, 250000, len(frame), len(frame)) + frame
+    p = tmp_path / "be.pcap"
+    p.write_bytes(be)
+    (n, ts, data), = list(pd.iter_packets(p))
+    assert ts == pytest.approx(1700000000.25) and data == frame
+    q = pb.write_pcap(tmp_path / "ns.pcap", [(1700000000.5, frame)], nano=True)
+    (n, ts, data), = list(pd.iter_packets(q))
+    assert ts == pytest.approx(1700000000.5)
+
+
+def test_incomplete_record_header_is_truncation(tmp_path):
+    p = pb.write_pcap(tmp_path / "h.pcap", [(1.0, _udp()), (2.0, _udp())])
+    p.write_bytes(p.read_bytes() + b"\x01" * 9)  # 9 of 16 header bytes
+    with pytest.raises(pd.TruncatedCapture) as e:
+        list(pd.iter_packets(p))
+    assert e.value.frames_read == 2
+
+
+def test_sni_must_be_a_hostname():
+    bad = pb.client_hello("a\x01b\x7f.example")
+    assert pd.parse_tls_sni(bad)["sni"] is None
+    assert pd.parse_tls_sni(pb.client_hello("a" * 300 + ".example"))["sni"] is None

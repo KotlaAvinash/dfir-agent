@@ -35,6 +35,10 @@ _PCAP_MAGICS = {
 _PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
 
 
+_MAX_PCAP_REC = 16 * 1024 * 1024
+_MAX_PCAPNG_BLOCK = 16 * 1024 * 1024
+
+
 class LinkTypeError(ValueError):
     """The capture's link type cannot be decoded."""
 
@@ -89,14 +93,16 @@ def _iter_pcapng(f) -> Iterator[tuple[int, bytes, float | None, int | None]]:
                 raise EOFError
             endian = "<" if bom == b"\x4d\x3c\x2b\x1a" else ">"
             total = struct.unpack(endian + "I", head[4:])[0]
-            rest = f.read(max(total - 12, 0))
-            if len(rest) < max(total - 12, 0) or total < 12:
+            if total < 12 or total > _MAX_PCAPNG_BLOCK:
+                raise EOFError
+            rest = f.read(total - 12)
+            if len(rest) < total - 12:
                 raise EOFError
             ifaces = []
             continue
         btype, total = struct.unpack(endian + "II", head)
-        if total < 12:
-            raise ValueError("corrupt pcapng block")
+        if total < 12 or total > _MAX_PCAPNG_BLOCK:
+            raise EOFError  # corrupt length: treated as a cut capture
         rest = f.read(total - 8)
         if len(rest) < total - 8:
             raise EOFError
@@ -164,6 +170,8 @@ def iter_packets(path: Path) -> Iterator[tuple[int, float, bytes]]:
             if len(hdr) < 24:
                 raise TruncatedCapture(0)
             endian, unit = _PCAP_MAGICS[hdr[:4]]
+            snaplen = struct.unpack_from(endian + "I", hdr, 16)[0]
+            max_rec = max(min(snaplen, _MAX_PCAP_REC), 262144)
             while True:
                 rec = f.read(16)
                 if not rec:
@@ -171,6 +179,8 @@ def iter_packets(path: Path) -> Iterator[tuple[int, float, bytes]]:
                 if len(rec) < 16:
                     raise TruncatedCapture(frames)
                 sec, frac, incl, _orig = struct.unpack(endian + "IIII", rec)
+                if incl > max_rec:  # corrupt length: do not allocate it
+                    raise TruncatedCapture(frames)
                 data = f.read(incl)
                 if len(data) < incl:
                     raise TruncatedCapture(frames)
@@ -250,7 +260,8 @@ def to_packet(frame: int, ts: float, ip) -> Packet | None:
         if isinstance(ip, dpkt.ip.IP):
             fam, proto_n, length = socket.AF_INET, ip.p, ip.len
         elif isinstance(ip, dpkt.ip6.IP6):
-            fam, proto_n, length = socket.AF_INET6, ip.nxt, ip.plen + 40
+            # ip.p is the final protocol after dpkt walks extension headers (ip.nxt is the first)
+            fam, proto_n, length = socket.AF_INET6, ip.p, ip.plen + 40
         else:
             return None
         src = socket.inet_ntop(fam, ip.src)
@@ -368,6 +379,7 @@ def parse_http_request(payload: bytes) -> dict | None:
 
 
 # --------------------------------------------------------------------------- TLS
+_HOST_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
 _TLS_VERSIONS = {0x0301: "TLS1.0", 0x0302: "TLS1.1", 0x0303: "TLS1.2", 0x0304: "TLS1.3"}
 
 
@@ -402,7 +414,9 @@ def parse_tls_sni(payload: bytes) -> dict | None:
                 if etype == 0 and len(edata) >= 5 and sni is None:
                     nlen = struct.unpack_from("!H", edata, 3)[0]
                     if edata[2] == 0:
-                        sni = edata[5:5 + nlen].decode("ascii", "replace")
+                        cand = edata[5:5 + nlen].decode("ascii", "replace")
+                        if 0 < len(cand) <= 253 and _HOST_RE.match(cand):
+                            sni = cand
                 elif etype == 0x2B and edata:
                     vers = [struct.unpack_from("!H", edata, i)[0]
                             for i in range(1, 1 + min(edata[0], len(edata) - 1) - 1, 2)]
@@ -467,7 +481,7 @@ def find_credentials(pkt: Packet, http: dict | None) -> dict | None:
 
 
 # --------------------------------------------------------------------------- flows
-@dataclass
+@dataclass(slots=True)
 class Flow:
     proto: str
     src: str

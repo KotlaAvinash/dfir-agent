@@ -174,6 +174,13 @@ export function agentFeed(
   return out;
 }
 
+/** An agent runs once per run, so the same name can appear in several runs: key it by both. */
+export const agentKey = (name: string, runId: string | null | undefined): string => `${name}|${runId ?? ""}`;
+
+/** Drawer title of an agent: name, role and, when known, its run. */
+export const agentTitle = (a: { name: string; role: string; run_id: string | null }): string =>
+  `${a.name} (${a.role})${a.run_id ? ` · run ${a.run_id}` : ""}`;
+
 /** Finding ids compare as text without a leading "F": the log writes 7, the API may say "F7". */
 export const findingKey = (id: unknown): string | null =>
   typeof id === "string" || typeof id === "number" ? String(id).replace(/^F/i, "") : null;

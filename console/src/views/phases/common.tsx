@@ -215,6 +215,11 @@ const PILL: Record<string, string> = {
   skipped: "q",
   pending: "q",
   draft: "q",
+  missing: "warn",
+  listed: "q",
+  unpacked: "q",
+  attached: "q",
+  merged: "q",
 };
 
 export function StatusPill({ status }: { status: string }) {

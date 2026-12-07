@@ -1,9 +1,10 @@
 import { useMemo } from "react";
-import { getSteps } from "../../api/client";
+import { fileUrl, getSteps } from "../../api/client";
 import type { Step } from "../../api/types";
 import { deriveRunning, highestSeq, slotView } from "../../live/records";
 import { MIN_SLOTS } from "../../live/useLiveActivity";
 import { useCase } from "../../shell/CaseContext";
+import { PhaseLog } from "./PhaseLog";
 import {
   CommandBox,
   commandLine,
@@ -27,7 +28,6 @@ export function StepBody({ step, caseId }: { step: Step; caseId: string }) {
     ["Elapsed", step.elapsed_s === null ? null : formatDuration(step.elapsed_s)],
     ["Timeout", step.timeout_s === null ? null : formatDuration(step.timeout_s)],
     ["Worker slot", step.worker_slot === null ? null : String(step.worker_slot + 1)],
-    ["Tool log", step.log_path],
   ];
   return (
     <>
@@ -41,6 +41,16 @@ export function StepBody({ step, caseId }: { step: Step; caseId: string }) {
                 <td className="mono wrap">{v}</td>
               </tr>
             ))}
+          {step.log_path && (
+            <tr>
+              <th scope="row">Tool log</th>
+              <td className="mono wrap">
+                <a href={fileUrl(caseId, step.log_path)} download aria-label="Download tool log">
+                  {step.log_path}
+                </a>
+              </td>
+            </tr>
+          )}
         </tbody>
       </table>
       {step.error && (
@@ -177,6 +187,7 @@ export function Examination() {
           }}
         </Section>
       )}
+      <PhaseLog phase="examination" />
     </div>
   );
 }

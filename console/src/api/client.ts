@@ -10,6 +10,8 @@ import type {
   EvidenceItem,
   Finding,
   FindingDetail,
+  PhaseLogResponse,
+  PhaseName,
   Question,
   Step,
   TimelinePage,
@@ -81,8 +83,11 @@ export const getActivity = (id: string, params?: ActivityParams) =>
 export const getEvidence = (id: string) => request<EvidenceItem[]>(`${caseBase(id)}/evidence`);
 export const getSteps = (id: string) => request<Step[]>(`${caseBase(id)}/steps`);
 export const getAgents = (id: string) => request<Agent[]>(`${caseBase(id)}/agents`);
-export const getTrail = (id: string, agent: string, after?: number) =>
-  request<TrailPage>(`${caseBase(id)}/agents/${enc(agent)}/trail${query({ after })}`);
+/** An agent's trail in one run; an agent runs once per run, so pass its run_id. */
+export const getTrail = (id: string, agent: string, after?: number, runId?: string | null) =>
+  request<TrailPage>(`${caseBase(id)}/agents/${enc(agent)}/trail${query({ after, run_id: runId })}`);
+export const getPhaseLog = (id: string, phase: PhaseName, offset?: number) =>
+  request<PhaseLogResponse>(`${caseBase(id)}/phase-logs/${enc(phase)}${query({ offset })}`);
 export const getFindings = (id: string) => request<Finding[]>(`${caseBase(id)}/findings`);
 export const getFinding = (id: string, findingId: string) =>
   request<FindingDetail>(`${caseBase(id)}/findings/${enc(findingId)}`);

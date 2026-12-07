@@ -1,6 +1,7 @@
 import { getEvidence, getQuestions } from "../../api/client";
 import type { CaseDetail, EvidenceItem, Question } from "../../api/types";
 import { useCase } from "../../shell/CaseContext";
+import { PhaseLog } from "./PhaseLog";
 import { baseName, CommandBox, formatBytes, PhaseHeader, Section, shellWord, StatusPill, useResource } from "./common";
 
 function confidence(e: EvidenceItem): string | null {
@@ -8,10 +9,10 @@ function confidence(e: EvidenceItem): string | null {
   return `${Math.round(e.log_score * 100)}%${e.log_status ? ` ${e.log_status}` : ""}`;
 }
 
-/** Why an item cannot be examined, or its notes; encrypted and unsupported items always say why. */
+/** Why an item cannot be examined, or its notes; encrypted, unsupported and missing items always say why. */
 function reasonOf(e: EvidenceItem): string[] {
   if (e.notes.length > 0) return e.notes;
-  if (e.status === "encrypted" || e.status === "unsupported") return ["no reason recorded"];
+  if (e.status === "encrypted" || e.status === "unsupported" || e.status === "missing") return ["no reason recorded"];
   return [];
 }
 
@@ -217,6 +218,7 @@ export function Identification() {
       >
         {(qs) => <QuestionsPanel questions={qs} />}
       </Section>
+      <PhaseLog phase="identification" />
     </div>
   );
 }

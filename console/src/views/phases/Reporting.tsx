@@ -5,6 +5,7 @@ import type { ActivityRecord, Finding, OutputFile } from "../../api/types";
 import { highestSeq, mergeRecords, recordFindingKey, verdictOf } from "../../live/records";
 import { useCase } from "../../shell/CaseContext";
 import { FindingBody } from "../shared/FindingBody";
+import { PhaseLog } from "./PhaseLog";
 import { Empty, ErrorNote, Loading, OutputFilesTable, PhaseHeader, Section, StatusPill, toCaseRelative, useResource } from "./common";
 
 const isReportMd = (o: OutputFile) => /(^|[\\/])report\.md$/i.test(o.path);
@@ -180,6 +181,7 @@ export function Reporting() {
         <h3>Report preview</h3>
         <ReportPreview caseId={caseId} file={report} />
       </div>
+      <PhaseLog phase="reporting" />
     </div>
   );
 }

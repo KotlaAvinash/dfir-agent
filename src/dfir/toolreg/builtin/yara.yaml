@@ -22,6 +22,16 @@ tools:
     optional: true
     family: malware
 
-  # signature-base (Neo23x0, optional) is pinned to commit 06a9af77fab17c5492b27f7b921fa4907721a1ca
-  # (master, 2026-12-07); the entry is added once the archive's sha256 has been recorded:
-  # https://github.com/Neo23x0/signature-base/archive/06a9af77fab17c5492b27f7b921fa4907721a1ca.zip
+  # Neo23x0 signature-base, pinned to a master commit (2026-12-07); its LICENSE is at the archive's
+  # top level (signature-base-<commit>/LICENSE)
+  - name: signature-base
+    version: "06a9af77fab17c5492b27f7b921fa4907721a1ca"
+    kind: rules
+    description: Neo23x0 signature-base YARA rules
+    source:
+      url: "https://github.com/Neo23x0/signature-base/archive/06a9af77fab17c5492b27f7b921fa4907721a1ca.zip"
+      sha256: "dfe831d61e328347485ce1aff923c1a6caf9f222dfd86dcf129443ae1ff79ccf"
+      offline_name: signature-base-06a9af77.zip
+    install: {dir: yara/signature-base, rules_glob: "**/yara/*.yar"}
+    optional: true
+    family: malware

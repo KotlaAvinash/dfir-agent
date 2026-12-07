@@ -1,12 +1,10 @@
 .venv/
 cases/
-tools/
-eztools/
-# ...but the tool registry's code, tests and user folder are source (user tool entries stay local)
-!src/dfir/eztools/
-!tests/eztools/
-!config/tools/
+/tools/
+/eztools/
+# user tool registry entries stay local (README and the example stay tracked)
 config/tools/*.yaml
+config/tools/*.yml
 __pycache__/
 *.duckdb
 *.duckdb.wal

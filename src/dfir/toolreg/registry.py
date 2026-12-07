@@ -33,6 +33,12 @@ _FLAG_RE = re.compile(r"--?[A-Za-z0-9][A-Za-z0-9_-]*")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PLACEHOLDER_RE = re.compile(r"\{([^{}]*)\}")
+_EXE_RE = re.compile(r"[A-Za-z0-9_.-]+\.exe", re.IGNORECASE)
+# PEP 508 name, optional extras, then one or more version clauses (no URL, no markers)
+_VERSION_CLAUSE = r"(?:===|==|!=|~=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+"
+_PIP_REQ_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+                         r"(?:\[[A-Za-z0-9._-]+(?:\s*,\s*[A-Za-z0-9._-]+)*\])?"
+                         rf"\s*{_VERSION_CLAUSE}(?:\s*,\s*{_VERSION_CLAUSE})*")
 _FORBIDDEN = frozenset("&|<>^%!`\0")
 _DEVICES = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
                       *(f"LPT{i}" for i in range(1, 10))})
@@ -256,8 +262,9 @@ def _source(raw, kind: str) -> Source:
 def _install(raw, kind: str, name: str) -> Install:
     i = _mapping(raw, "install", ("dir", "exe", "data_dirs", "rules_glob"))
     exe = i.get("exe")
-    if exe is not None:
-        exe = _bare_name(exe, "install.exe")
+    if exe is not None and not (isinstance(exe, str) and _EXE_RE.fullmatch(exe) and _plain(exe)):
+        # only a real .exe: .bat/.cmd would run through cmd.exe, and Authenticode covers .exe files
+        raise ValueError(f"install.exe must be a bare <name>.exe file name, not {exe!r}")
     if kind in ("cli", "gui") and exe is None:
         raise ValueError(f"install.exe is required for kind {kind}")
     rules_glob = i.get("rules_glob")
@@ -358,6 +365,8 @@ def _check(raw, origin: str, name: str) -> ToolEntry:
     kind = e.get("kind")
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}, not {kind!r}")
+    if kind == "pip" and not origin.startswith("builtin:"):
+        raise ValueError("kind pip is reserved for built-in entries")
     version = e.get("version")
     if version is not None and not isinstance(version, str):
         raise ValueError("version must be a string (quote numbers)")
@@ -366,8 +375,10 @@ def _check(raw, origin: str, name: str) -> ToolEntry:
         raise ValueError("description must be a string")
     source = _source(e.get("source"), kind)
     signers = _str_list(e.get("authenticode"), "authenticode")
-    if kind != "pip" and not source.sha256 and not signers:
+    if kind in ("cli", "gui") and not source.sha256 and not signers:
         raise ValueError("needs source.sha256 (the pinned archive hash) or authenticode signers")
+    if kind == "rules" and not source.sha256:
+        raise ValueError("kind rules needs source.sha256 (Authenticode only covers .exe files)")
     family = e.get("family")
     if family is not None and family not in FAMILIES:
         raise ValueError(f"family must be one of {', '.join(FAMILIES)}, not {family!r}")
@@ -381,8 +392,12 @@ def _check(raw, origin: str, name: str) -> ToolEntry:
     if ez is not None and not origin.startswith("builtin:"):
         raise ValueError("the ez block is reserved for built-in entries")
     package, module = _opt_str(e.get("package"), "package"), _opt_str(e.get("module"), "module")
-    if kind == "pip" and (package is None or module is None):
-        raise ValueError("kind pip needs package and module")
+    if kind == "pip":
+        if package is None or not _PIP_REQ_RE.fullmatch(package.strip()):
+            raise ValueError(f"kind pip needs package: a name with a version specifier such as "
+                             f"'name>=1.2,<2' (no URL, no @, no options), not {package!r}")
+        if module is None or not all(p.isascii() and p.isidentifier() for p in module.split(".")):
+            raise ValueError(f"kind pip needs module: a dotted import name, not {module!r}")
     return ToolEntry(
         name=name, version=version, kind=kind, description=description, source=source,
         authenticode=signers, install=_install(e.get("install"), kind, name),

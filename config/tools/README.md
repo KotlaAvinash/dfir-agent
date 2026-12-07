@@ -18,13 +18,14 @@ The installer, `dfir doctor`, the pipeline and the agents' `tool_run` all read t
 ## The rules an entry must follow
 
 - `name`: unique, 1-64 of `A-Z a-z 0-9 _ . -`. It cannot reuse a built-in tool's name.
-- `kind`: `cli`, `gui`, `rules` (a YARA rule set) or `pip`.
+- `kind`: `cli`, `gui` or `rules` (a YARA rule set). `pip` is reserved for built-in entries.
 - `source`: an `https://` `url`, or `github: {repo, tag, asset}` for a release asset.
 - **Verification is required.** Give `source.sha256` (the archive's SHA-256, checked before
-  anything is extracted) or `authenticode` (the accepted signer names; every `.exe` must carry a
-  valid signature from one of them). An entry with neither is rejected.
-- `install.dir` is relative to the tools root, with no `..`; `install.exe` is a bare file name,
-  found anywhere under the install folder.
+  anything is extracted) or, for `cli`/`gui` tools, `authenticode` (the accepted signer names;
+  every `.exe` must carry a valid signature from one of them). An entry with neither is rejected,
+  and a `rules` entry always needs `sha256`.
+- `install.dir` is relative to the tools root, with no `..`; `install.exe` is a bare `<name>.exe`
+  file name (no `.bat`, `.cmd`, scripts or wildcards), found anywhere under the install folder.
 - `run.args` is a list of strings. The only placeholders are `{input}`, `{input_dir}`,
   `{out_dir}`, `{out_file}`, `{name}` and `{exe_dir}`. No shell is ever used, and the characters
   `& | < > ^ % !` and backticks are refused.

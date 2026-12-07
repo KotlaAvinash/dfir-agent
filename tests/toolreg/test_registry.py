@@ -14,6 +14,7 @@ PINNED = {
     "floss": "c0c73bb99d043fedd8e913038b65d1591fd6308cd938d8a91df87b733b369af5",
     "yara-forge-core": "edcf7089d95c724bd878dd67f8465989ef081757ccf521e7138db6ec0fabd871",
     "yara-forge-extended": "ed514270a34a3f17185de6a3df59ea53a5ea813b93b19a368996db5c1bb75c0b",
+    "signature-base": "dfe831d61e328347485ce1aff923c1a6caf9f222dfd86dcf129443ae1ff79ccf",
 }
 SHA = "a" * 64
 
@@ -37,7 +38,13 @@ def test_builtins_load_and_cover_scope():
         assert reg.get(name).authenticode == ()
     assert reg.get("yara-forge-core").optional is False
     assert reg.get("yara-forge-extended").optional is True
-    assert {e.name for e in reg.of_kind("rules")} >= {"yara-forge-core", "yara-forge-extended"}
+    sb = reg.get("signature-base")
+    assert sb.optional is True and sb.install.rules_glob == "**/yara/*.yar"
+    assert sb.archive_url() == ("https://github.com/Neo23x0/signature-base/archive/"
+                                "06a9af77fab17c5492b27f7b921fa4907721a1ca.zip")
+    assert sb.source.offline_name == "signature-base-06a9af77.zip"
+    assert {e.name for e in reg.of_kind("rules")} == {"yara-forge-core", "yara-forge-extended",
+                                                      "signature-base"}
     assert {e.name for e in reg.of_kind("gui")} == set(GUIS) | {"hasher"}
     agent = {e.name for e in reg.agent_tools()}
     assert agent >= set(EZ_STEP_TOOLS) | {"bstrings", "rla", "capa", "floss"}
@@ -151,14 +158,52 @@ def test_user_entry_rejects_path_tricks_and_reserved_blocks(tmp_path):
         " install: {exe: x.exe}}\n"
         f"  - {{name: piperun, {base}, install: {{exe: x.exe}}, pipeline: true}}\n"
         f"  - {{name: mytool, {base}, install: {{exe: x.exe}}}}\n"
-        f"  - {{name: mytool, {base}, install: {{exe: y.exe}}}}\n",
+        f"  - {{name: mytool, {base}, install: {{exe: y.exe}}}}\n"
+        f"  - {{name: batexe, {base}, install: {{exe: run.bat}}}}\n"
+        f"  - {{name: cmdexe, {base}, install: {{exe: run.CMD}}}}\n"
+        f"  - {{name: ps1exe, {base}, install: {{exe: run.ps1}}}}\n"
+        f"  - {{name: starexe, {base}, install: {{exe: '*.exe'}}}}\n"
+        f"  - {{name: devexe, {base}, install: {{exe: nul.exe}}}}\n"
+        f"  - {{name: upperexe, {base}, install: {{exe: TOOL.EXE}}}}\n"
+        "  - {name: signedrules, kind: rules, authenticode: [Some Signer],"
+        " source: {url: 'https://example.invalid/r.zip'}, install: {rules_glob: '*.yar'}}\n"
+        "  - {name: userpip, kind: pip, package: 'volatility3>=2.26,<3', module: volatility3}\n",
         encoding="utf-8")
     reg = load_registry(user_dir=user)
     assert reg.get("mytool").install.exe == "x.exe"  # the first one wins
-    for n in ("updir", "absdir", "subexe", "ezblock", "typo", "plainhttp", "piperun"):
+    assert reg.get("upperexe").install.exe == "TOOL.EXE"  # .exe is case-insensitive
+    for n in ("updir", "absdir", "subexe", "ezblock", "typo", "plainhttp", "piperun", "batexe",
+              "cmdexe", "ps1exe", "starexe", "devexe", "signedrules", "userpip"):
         assert reg.get(n) is None, n
-    assert len(reg.problems) == 9, reg.problems
-    assert any("name already used" in p for p in reg.problems if p.startswith("user:t.yaml: mytool: "))
+    assert len(reg.problems) == 16, reg.problems
+
+    def problem(name):
+        return next(p for p in reg.problems if p.startswith(f"user:t.yaml: {name}: "))
+    assert "name already used" in problem("mytool")
+    for n in ("batexe", "cmdexe", "ps1exe", "starexe", "devexe"):
+        assert "<name>.exe" in problem(n), n
+    assert "kind rules needs source.sha256" in problem("signedrules")
+    assert "kind pip is reserved for built-in entries" in problem("userpip")
+
+
+def test_builtin_pip_entry_validated():
+    from dfir.toolreg.registry import check_entry
+
+    def pip(package, module="volatility3"):
+        return check_entry({"name": "vol", "kind": "pip", "package": package, "module": module},
+                           "builtin:x.yaml")
+    e = pip("volatility3>=2.26,<3")
+    assert e.package == "volatility3>=2.26,<3" and e.module == "volatility3"
+    assert pip("dpkt[extra]==1.9.8", "dpkt").package == "dpkt[extra]==1.9.8"
+    assert pip("scapy ~= 2.6", "scapy.all").module == "scapy.all"
+    for bad in ("volatility3", "git+https://github.com/x/y", "vol @ https://example.invalid/v.whl",
+                "-e volatility3>=2", "--index-url=https://x volatility3>=2", "vol>=2; os_name=='nt'",
+                "vol>=2 && calc"):
+        with pytest.raises(ValueError, match="kind pip needs package"):
+            pip(bad)
+    for bad in ("vol-3", "vol.", ".vol", "vol 3", "vol/x"):
+        with pytest.raises(ValueError, match="kind pip needs module"):
+            pip("volatility3>=2.26,<3", bad)
 
 
 def test_shipped_user_example_loads_when_enabled(tmp_path):

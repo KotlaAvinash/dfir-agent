@@ -76,6 +76,20 @@ def _name(cls) -> str:
     return f"{cls.__module__}.{cls.__name__}"
 
 
+@pytest.fixture(autouse=True)
+def _volatility_globals(tmp_path, monkeypatch):
+    """run_plugin changes process-wide Volatility state: restore it after each test, and keep
+    Volatility's cache in the test's tmp_path instead of the user's cache folder."""
+    import volatility3.symbols
+    from volatility3.framework import constants
+
+    monkeypatch.setattr(volatility3.symbols, "__path__", list(volatility3.symbols.__path__))
+    monkeypatch.setattr(constants, "OFFLINE", constants.OFFLINE)
+    cache = tmp_path / "volatility_cache"
+    cache.mkdir()
+    monkeypatch.setattr(constants, "CACHE_PATH", str(cache))
+
+
 @pytest.fixture
 def img(tmp_path):
     p = tmp_path / "small.mem"
@@ -202,6 +216,38 @@ def test_exception_in_plugin_thread_is_plugin_error(img):
         next(gen)
     assert ei.value.reason == "plugin"
     assert "synthetic page fault" in str(ei.value)
+
+
+def test_os_stackers_chosen_only_for_volatility_plugins(img, monkeypatch):
+    """choose_os_stackers reads the OS from "volatility3.plugins.<os>...": a plugin from another
+    package (even with a dotted module path of 3+ parts) must not be filtered by it."""
+    from volatility3.framework.automagic import stacker
+
+    called = []
+    orig = stacker.choose_os_stackers
+    monkeypatch.setattr(stacker, "choose_os_stackers", lambda cls: called.append(cls) or orig(cls))
+    outside = type("FakeOutside", (FakeRows,), {"__module__": "dfirtest.windows.outside"})
+    assert len(list(run_plugin(img, _name(outside), symbol_dirs=[], offline=True,
+                               log_path=None))) == 3
+    assert called == []
+    with pytest.raises(VolError):
+        list(run_plugin(img, "windows.info.Info", symbol_dirs=[], offline=True, log_path=None))
+    assert [c.__name__ for c in called] == ["Info"]
+
+
+def test_convert_value_layer_data_is_spaced_hex():
+    class _Layer:
+        def read(self, offset, length, pad=False):
+            return (b"MZ\x90\x00" + b"\x00" * 10_000)[offset:offset + length]
+
+    class _Ctx:
+        layers = {"mem": _Layer()}
+
+    v = renderers.LayerData(context=_Ctx(), layer_name="mem", offset=0, length=4)
+    assert convert_value(v) == "4d 5a 90 00"
+    big = convert_value(renderers.LayerData(context=_Ctx(), layer_name="mem", offset=0,
+                                            length=10_000))
+    assert big.startswith("4d 5a 90 00 00") and len(big) <= vb.MAX_STR + 1
 
 
 def test_missing_image_is_vol_error(tmp_path):

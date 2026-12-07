@@ -9,3 +9,4 @@ from dfir.parsers import evtx_files  # noqa: F401
 from dfir.parsers import media_hash  # noqa: F401
 from dfir.parsers import listing_check  # noqa: F401
 from dfir.parsers import pcap_parse  # noqa: F401
+from dfir.parsers import memory  # noqa: F401

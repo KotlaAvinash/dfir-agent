@@ -67,6 +67,7 @@ def classify_unsatisfied(paths: list[str]) -> str:
 
 
 _absent_cls: type | None = None
+_layer_data_cls: type | None = None
 
 
 def _absent() -> type:
@@ -78,14 +79,39 @@ def _absent() -> type:
     return _absent_cls
 
 
+def _layer_data() -> type:
+    global _layer_data_cls
+    if _layer_data_cls is None:
+        from volatility3.framework import renderers
+
+        _layer_data_cls = renderers.LayerData
+    return _layer_data_cls
+
+
+def _layer_hex(v) -> str | None:
+    """LayerData (e.g. malfind's Hexdump) -> its bytes as space-separated hex ("4d 5a 90 00"),
+    at most MAX_STR characters' worth read; None when the layer cannot be read."""
+    length = min(int(v.length), MAX_STR // 3 + 1)
+    try:
+        data = bytes(v.context.layers[v.layer_name].read(v.offset, length, True))
+    except Exception:
+        return None
+    return " ".join(f"{b:02x}" for b in data)
+
+
 def convert_value(v: object) -> object:
     """One TreeGrid cell -> a JSON-friendly value (datetimes stay datetimes, UTC-aware).
 
     bool and float pass through unchanged (JSON-native); other int subclasses (Hex, Bin)
-    become plain int.
+    become plain int; LayerData becomes space-separated hex bytes.
     """
     if v is None or isinstance(v, _absent()):
         return None
+    if isinstance(v, _layer_data()):
+        s = _layer_hex(v)
+        if s is None:
+            return None
+        return s[:MAX_STR] + "…" if len(s) > MAX_STR else s
     if isinstance(v, datetime):
         if v.tzinfo is None or v.tzinfo.utcoffset(v) is None:
             return v.replace(tzinfo=timezone.utc)
@@ -218,9 +244,10 @@ def run_plugin(
             ctx.config["automagic.LayerStacker.single_location"] = location
 
             automagics = automagic.choose_automagic(automagic.available(ctx), plugin_cls)
-            # choose_os_stackers reads the OS from "volatility3.plugins.<os>..." (it raises
-            # IndexError for a plugin outside that package); without it every stacker is tried
-            if len(plugin_cls.__module__.split(".")) > 2:
+            # choose_os_stackers reads the OS from "volatility3.plugins.<os>..." (a plugin from
+            # another package would be filtered by an unrelated module name, or raise
+            # IndexError); without it every stacker is tried
+            if plugin_cls.__module__.startswith("volatility3.plugins."):
                 ctx.config["automagic.LayerStacker.stackers"] = stacker.choose_os_stackers(plugin_cls)
 
             constructed = plugins.construct_plugin(

@@ -1,0 +1,16 @@
+name: memory
+steps:
+  - id: hash
+    parser: hash
+    needs: []
+    timeout_s: null
+  # finds the kernel and fetches its symbols once (cached) before the parallel plugin steps
+  - id: memory_info
+    parser: memory_info
+    needs: []
+  # one step per settings.memory_plugin_groups entry: volatility_<group>, run in parallel
+  - id: volatility
+    parser: volatility
+    needs: [memory_info]
+    expand: memory_plugin_groups
+    expand_id: "volatility_{group}"

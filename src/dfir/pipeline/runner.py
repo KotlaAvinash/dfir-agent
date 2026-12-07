@@ -609,20 +609,36 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                                           watch=_watch_abs(prev.get("watch"), case.dir))
                 settled[key] = prev["status"]
                 arts[key] = art_state.get(item.evidence_id, {}).get(st.id, {})
-                if activity is not None:  # the new run's view shows every step, reused ones too
-                    activity.event("preservation" if st.parser == "hash" else "examination",
-                                   "step_finished", f"tool:{st.parser}", st.id, status=prev["status"],
-                                   evidence_id=item.evidence_id, message="reused from earlier run")
             else:
                 todo[key] = (item, st)
 
-    for key in [k for k in order if k in records and planned[k][1].parser == "listing_check"]:
-        # the comparison reads what the steps it comes after wrote: it is redone when they run again
-        if any((key[0], n) in todo for n in planned[key][1].after):
+    # A reused step whose input is produced again is stale: a step whose ``needs`` (transitively)
+    # include a step re-run for a reason (its output was removed, its pending rows changed) ran on
+    # that step's earlier, incomplete output; listing_check compares what the steps it comes
+    # ``after`` wrote, so it is redone whenever one of them runs. Plain ``after`` is ordering only.
+    moved = True
+    while moved:
+        moved = False
+        for key in [k for k in order if k in records]:
+            item, st = planned[key]
+            src = next((n for n in st.needs if (key[0], n) in rerun_why), None)
+            redo_listing = st.parser == "listing_check" and any((key[0], n) in todo for n in st.after)
+            if src is None and not redo_listing:
+                continue
             records.pop(key)
             settled.pop(key, None)
             arts.pop(key, None)
-            todo[key] = planned[key]
+            if src is not None:
+                rerun(key, item, st, f"run again: input step {src} was re-run")
+            else:
+                todo[key] = (item, st)
+            moved = True
+    if activity is not None:  # the new run's view shows every step, reused ones too
+        for key in [k for k in order if k in records]:
+            item, st = planned[key]
+            activity.event("preservation" if st.parser == "hash" else "examination",
+                           "step_finished", f"tool:{st.parser}", st.id, status=records[key].status,
+                           evidence_id=item.evidence_id, message="reused from earlier run")
 
     def state_entry(key, status: str, notes: list[str]) -> dict:
         eid, sid = key
@@ -634,9 +650,9 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             entry["expanded_from"] = origin
         return entry
 
-    def persist(key, rec: StepRecord, artifacts: dict | None) -> None:
+    def persist(key, rec: StepRecord, artifacts: dict | None, notes: list[str] | None = None) -> None:
         eid, sid = key
-        entry = state_entry(key, rec.status, rec.notes)
+        entry = state_entry(key, rec.status, rec.notes if notes is None else notes)
         if rec.status in _OK and watch_all.get(key):  # paths relative to the case: it may be moved
             entry["watch"] = [[_case_rel(p, case.dir), n, s] for p, n, s in watch_all[key]]
         case.save_state("steps", steps_state)
@@ -645,8 +661,8 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             case.save_state("artifacts", art_state)
 
     def finish(key, status, notes, artifacts=None) -> None:
-        notes = [*rerun_why.pop(key, []), *notes]
-        rec = StepRecord(key[0], key[1], status, notes)
+        why = rerun_why.pop(key, [])  # this run's record says why it ran again; the state does not,
+        rec = StepRecord(key[0], key[1], status, [*why, *notes])  # (a later reuse would repeat it)
         records[key] = rec
         # a step handed to the loader keeps its process outcome here even if the load fails, so
         # whether its dependants run never depends on how fast the load went
@@ -659,7 +675,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 loader.submit(key, None, object())  # (its result has no awaiting entry: ignored)
             else:  # its slot in the load order is free (a no-op after a submit)
                 loader.release(key)
-        persist(key, rec, artifacts if status in _OK else None)
+        persist(key, rec, artifacts if status in _OK else None, notes)
 
     def phase_of(st) -> str:
         return "preservation" if st.parser == "hash" else "examination"

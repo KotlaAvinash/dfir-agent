@@ -182,6 +182,36 @@ def test_step_whose_output_vanished_between_runs_runs_again(env):
     assert recs["l"].watch  # reused or not, the end-of-run re-check has its files
 
 
+def test_dependants_of_a_rerun_step_run_again_but_after_only_steps_do_not(env):
+    """dissect_evtx_extract lost an output (antivirus): hayabusa needs it and h2 needs hayabusa, so
+    both ran on its incomplete output and run again too; m only comes after it (ordering) and is
+    reused."""
+    case, manifest, settings, con, pbdir, _ = env
+    x, h = "dissect_evtx_extract", "hayabusa"
+    (pbdir / "t.yaml").write_text(
+        "name: t\nsteps:\n"
+        f"  - {{id: {x}, parser: logging_parser}}\n"
+        f"  - {{id: {h}, parser: ok_parser, needs: [{x}]}}\n"
+        f"  - {{id: h2, parser: ok_parser, needs: [{h}]}}\n"
+        f"  - {{id: m, parser: ok_parser, after: [{x}]}}\n", encoding="utf-8")
+    run_pipeline(case, manifest, settings, con)
+    (case.work_dir / "E001" / x / "tool.log").unlink()
+    act = ActivityLog(case.dir, "r2")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con, activity=act)}
+    assert {s: _parse_runs(case, s) for s in (x, h, "h2", "m")} == {x: 2, h: 2, "h2": 2, "m": 1}
+    assert f"run again: input step {x} was re-run" in recs[h].notes
+    assert f"run again: input step {h} was re-run" in recs["h2"].notes
+    assert recs["m"].status == "done"
+    reused = {r["action"] for r in load_activity(case.dir)
+              if r.get("run_id") == "r2" and r.get("message") == "reused from earlier run"}
+    assert reused == {"m"}  # a step moved back to run is not also shown as reused
+    # the note is on this run's record, not kept in the state: a later reuse does not repeat it
+    state = case.load_state("steps")["E001"]
+    assert not any("run again" in n for s in (x, h, "h2") for n in state[s]["notes"])
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert _parse_runs(case, x) == 2 and not any("run again" in n for n in recs[h].notes)
+
+
 def test_end_of_run_recheck_marks_the_step_to_run_again(env):
     """A removal found by the end-of-run re-check is not forgotten: the state entry is marked, so
     the next run runs the step again (even if the file came back meanwhile)."""

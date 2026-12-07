@@ -247,11 +247,13 @@ def linux_env(tmp_path, monkeypatch):
     _clear_ro(tmp_path)
 
 
-def _run_linux(tmp_path, files, osname="linux"):
+def _run_linux(tmp_path, files, osname="linux", targets=None):
     from dfir.parsers.extract_triage import ExtractTriageLinux
     _LinuxTarget.os = osname
     _LinuxTarget.root = _tree(files)
     st = Settings(workers=1, tools={})
+    if targets is not None:
+        st.linux_triage_targets = targets
     ex = tmp_path / "02_extracted" / "E001_linhost"
     ctx = StepContext(case_dir=tmp_path, work_dir=tmp_path / "work", settings=st, extract_dir=ex)
     item = EvidenceItem(evidence_id="E001", path=tmp_path / "x.E01")
@@ -276,6 +278,29 @@ def test_linux_triage_extracts_logs_and_configs(linux_env):
     assert r["step"] == "extract_triage" and r["status"] == "done"
     assert not any("UsnJrnl" in n for n in out.notes)
     assert out.artifacts["host"] == "linhost"
+
+
+def test_linux_case_variant_is_indexed_as_skipped_not_dropped(linux_env):
+    files = {"home/bob/.bash_history": b"real", "home/Bob/.bash_history": b"other",
+             "root/.bash_history": b"r", "root/.BASH_HISTORY": b"decoy"}
+    # the second and third patterns overlap the first: the same exact file is deduped silently
+    targets = ["{root,home/*}/.bash_history", "home/bob/.bash_history", "root/**"]
+    out, ctx, ex = _run_linux(linux_env, files, targets=targets)
+    assert out.status == "done" and out.artifacts["count"] == 2
+    assert out.artifacts["skipped"] == 2
+    rows = _part(ctx)
+    assert len(rows) == 4  # one row per distinct file, none silently dropped
+    by_path = {r["path_in_image"]: r for r in rows}
+    assert by_path["/home/bob/.bash_history"]["status"] == "done"
+    assert by_path["/root/.bash_history"]["status"] == "done"
+    for variant, first in [("/home/Bob/.bash_history", "/home/bob/.bash_history"),
+                           ("/root/.BASH_HISTORY", "/root/.bash_history")]:
+        r = by_path[variant]
+        assert r["status"] == "skipped" and not r["extracted_path"]
+        assert f"name differs only in case from {first}" in r["reason"]
+        assert "case-insensitive case folder" in r["reason"]
+    assert (ex / "rootfs/home/bob/.bash_history").read_bytes() == b"real"
+    assert any("2 file(s) skipped" in n for n in out.notes)
 
 
 def test_linux_triage_refuses_windows_target(linux_env):

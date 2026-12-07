@@ -149,7 +149,8 @@ class ExtractTriage:
         notes: list[str] = list(self.start_notes)
         rows: list[dict] = []
         written: list[Path] = []
-        seen: set[str] = set()
+        matched: set[str] = set()  # exact paths already handled
+        seen: dict[str, list[str]] = {}  # lowercased path -> rel of the copy that owns it
         counts = {"done": 0, "skipped": 0, "failed": 0}
 
         def add(row: dict) -> None:
@@ -171,10 +172,18 @@ class ExtractTriage:
                     notes.append(f"{self._in_image(drive, [pat])} not searched: {e}")
                     continue
                 for node, rel in hits:
-                    key = f"{drive}/{'/'.join(rel)}".lower()
-                    if key in seen:
+                    exact = f"{drive}/{'/'.join(rel)}"
+                    if exact in matched:  # same file matched by overlapping patterns
                         continue
-                    seen.add(key)
+                    matched.add(exact)
+                    first = seen.get(exact.lower())
+                    if first is not None:  # a case variant (distinct on a case-sensitive fs)
+                        add({"path_in_image": self._in_image(drive, rel), "status": "skipped",
+                             "reason": f"name differs only in case from "
+                                       f"{self._in_image(drive, first)}; would collide on the "
+                                       f"case-insensitive case folder", **stat_times(node)})
+                        continue
+                    seen[exact.lower()] = rel
                     self._copy(node, rel, drive, extract_dir, caps, ctx, add, written)
         part = ctx.work_dir / "index_part.csv"
         write_index_part(part, rows)

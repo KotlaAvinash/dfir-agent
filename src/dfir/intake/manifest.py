@@ -222,18 +222,28 @@ def match_moved(pool: list[EvidenceItem], path: Path, kind: str, size: int,
 
 
 def apply_os_routing(item: EvidenceItem) -> bool:
-    """A probed disk whose OS is known and is not Windows has no playbook yet: unsupported, with
-    the reason. An unknown OS (empty: probe failed; "default": dissect did not recognise it) keeps
-    today's behaviour; a missing item stays missing. True if changed."""
+    """Route a probed disk by its OS: Linux/unix (``LINUX_OSES``) -> the ``linux_disk`` playbook;
+    any other known non-Windows OS has no playbook yet: unsupported, with the reason. An unknown
+    OS (empty: probe failed; "default": dissect did not recognise it) and Windows keep the default
+    (windows_disk); a missing or encrypted item is left alone. An old "OS <os>: no playbook yet..."
+    note (earlier versions said "(Linux playbook planned)") is dropped or replaced, never doubled.
+    True if anything changed."""
     os_ = (item.os or "").strip()
     if (not os_ or os_.lower() in ("windows", "default") or item.kind not in DISK_KINDS
             or item.status in ("encrypted", "missing") or item.encrypted):
         return False
-    note = f"OS {os_}: no playbook yet (Linux playbook planned)"
-    item.playbook, item.status = None, "unsupported"
-    if note not in item.notes:
-        item.notes.append(note)
-    return True
+    before = (item.playbook, item.status, list(item.notes))
+    old = f"OS {os_}: no playbook yet"
+    notes = [n for n in item.notes if not n.startswith(old)]
+    if os_.lower() in LINUX_OSES:
+        item.playbook = "linux_disk"
+        if item.status == "unsupported":  # only the old OS routing marks a disk unsupported
+            item.status = "pending"
+    else:
+        item.playbook, item.status = None, "unsupported"
+        notes.append(old)
+    item.notes = notes
+    return (item.playbook, item.status, item.notes) != before
 
 
 def build_manifest(inputs: list[Path], existing: Manifest | None = None,

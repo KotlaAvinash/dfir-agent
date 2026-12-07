@@ -1,0 +1,34 @@
+name: linux_disk
+# Linux / unix disk images (intake routes an image here when the probe says linux, unix, proxmox
+# or vyos). No EVTX / Hayabusa steps: those are Windows event logs.
+steps:
+  - id: hash
+    parser: hash
+    needs: []
+    timeout_s: null   # hashing a multi-TB image may take hours; never kill it
+  # logs, configs and shell histories copied to 02_extracted/<label>/rootfs/<original path>
+  # (settings.linux_triage_targets); index rows keep the step id `extract_triage`
+  - id: extract_triage
+    parser: extract_triage_linux
+    needs: []
+  # one step per settings.linux_plugin_groups entry: dissect_<group>, all needs: [] so they run
+  # in parallel (each opens the image itself). `dissect_linux` in a needs/after means all of them.
+  - id: dissect_linux
+    parser: dissect_linux
+    needs: []
+    expand: linux_plugin_groups
+    expand_id: "dissect_{group}"
+  # hash of the image content, compared with the acquisition log (only when one is attached).
+  # `after` is ordering only: it runs (and verifies the image) even when a parse step failed.
+  - id: media_hash
+    parser: media_hash
+    needs: [hash]
+    after: [dissect_linux, extract_triage]
+    when: acquisition_log
+    timeout_s: null   # a multi-TB image may take hours; never kill it
+  # extracted files against the image's FTK listing (only when one is attached)
+  - id: listing_check
+    parser: listing_check
+    needs: []
+    after: [extract_triage]
+    when: acquisition_listing

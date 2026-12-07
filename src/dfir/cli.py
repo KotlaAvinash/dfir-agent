@@ -515,7 +515,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             if apply_os_routing(it):
                 activity.event("identification", "step_finished", "system:intake", "os_routing",
                                evidence_id=it.evidence_id, status="done",
-                               message=f"{it.path.name}: OS {it.os}: no playbook yet",
+                               message=f"{it.path.name}: OS {it.os}: "
+                               + (f"routed to {it.playbook}" if it.playbook else "no playbook yet"),
                                details={"os": it.os, "status": it.status})
         assign_labels(manifest)
         for it in manifest.items:  # matched by content this run (a note exists only on that run)

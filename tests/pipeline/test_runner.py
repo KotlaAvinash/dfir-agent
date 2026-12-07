@@ -150,6 +150,84 @@ def test_dissect_step_expands_per_plugin_group():
     assert steps["media_hash"].after == ["dissect_a", "dissect_b", "extract_triage"]
 
 
+def test_linux_disk_playbook_expands():
+    from dfir.settings import DEFAULT_LINUX_PLUGIN_GROUPS
+    pb = load_playbook("linux_disk")
+    groups = [f"dissect_{g}" for g in DEFAULT_LINUX_PLUGIN_GROUPS]
+    assert [s.id for s in pb.steps] == ["hash", "extract_triage", *groups, "media_hash", "listing_check"]
+    steps = {s.id: s for s in pb.steps}
+    assert "hayabusa" not in steps and not any("evtx" in s.parser for s in pb.steps)
+    assert steps["hash"].timeout_s is None and steps["hash"].needs == []
+    assert steps["extract_triage"].parser == "extract_triage_linux"
+    for g, gid in zip(DEFAULT_LINUX_PLUGIN_GROUPS, groups):
+        s = steps[gid]
+        assert (s.parser, s.needs, s.after, s.expanded_from) == ("dissect_linux", [], [], "dissect_linux")
+        assert s.params == {"group": g, "plugins": DEFAULT_LINUX_PLUGIN_GROUPS[g]}
+    mh = steps["media_hash"]
+    assert (mh.needs, mh.after, mh.when, mh.timeout_s) == (
+        ["hash"], [*groups, "extract_triage"], "acquisition_log", None)
+    lc = steps["listing_check"]
+    assert (lc.needs, lc.after, lc.when) == ([], ["extract_triage"], "acquisition_listing")
+    assert pb.expanded == {"dissect_linux": groups}
+    import dfir.parsers  # noqa: F401
+    for s in pb.steps:
+        assert get_parser(s.parser).name == s.parser
+    # the groups come from settings.linux_plugin_groups
+    st = Settings(workers=1, tools={}, linux_plugin_groups={"auth": ["authlog"]})
+    assert [s.id for s in load_playbook("linux_disk", settings=st).steps] == [
+        "hash", "extract_triage", "dissect_auth", "media_hash", "listing_check"]
+
+
+def test_linux_disk_pipeline_end_to_end(tmp_path, monkeypatch):
+    """The real linux_disk playbook and the real Linux steps on a fake Linux image. The steps run in
+    spawned workers, so the fake target comes with the parser's module (fake_linux_target)."""
+    import os
+    import stat
+    from dfir.pipeline import base
+    for name in ("dissect_linux", "extract_triage_linux"):  # restored after the test
+        monkeypatch.setitem(base._REGISTRY, name, base._REGISTRY[name])
+    import fake_linux_target as flt
+    monkeypatch.setitem(base._REGISTRY, "dissect_linux", flt.FakeTargetDissectLinux)
+    monkeypatch.setitem(base._REGISTRY, "extract_triage_linux", flt.FakeTargetExtractTriageLinux)
+
+    case = Case.open(tmp_path / "case", "C1")
+    ev = tmp_path / "ev" / "lin.dd"
+    ev.parent.mkdir()
+    ev.write_bytes(b"linux image bytes" * 64)
+    item = EvidenceItem("E001", ev, kind="raw_disk", playbook="linux_disk", size=ev.stat().st_size,
+                        os="linux", label="E001_linhost")
+    manifest = Manifest([item])
+    manifest.save(case.manifest_path)
+    settings = Settings(workers=2, tools={}, step_timeout_s=120,
+                        linux_plugin_groups={"auth": ["authlog"]})
+    con = open_store(case.db_path)
+    try:
+        recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+        assert set(recs) == {"hash", "extract_triage", "dissect_auth", "media_hash", "listing_check"}
+        assert recs["hash"].status == "done"
+        assert recs["dissect_auth"].status == "done", recs["dissect_auth"].notes
+        assert recs["extract_triage"].status == "done", recs["extract_triage"].notes
+        assert recs["media_hash"].status == "skipped" and recs["listing_check"].status == "skipped"
+        data = ev.read_bytes()
+        assert item.sha256 == hashlib.sha256(data).hexdigest() and item.md5 == hashlib.md5(data).hexdigest()
+        rows = con.execute("select artifact, category, parser, host, message from events").fetchall()
+        assert len(rows) == 1
+        artifact, category, parser, host, message = rows[0]
+        assert (artifact, category, parser, host.lower()) == ("authlog", "auth", "dissect_auth", "linhost")
+        assert "Accepted publickey for bob" in message
+        extracted = case.extracted_dir / "E001_linhost" / "rootfs" / "var" / "log" / "auth.log"
+        assert extracted.read_bytes() == flt.AUTH_LOG
+        arts = con.execute("select path, extracted_path from artifacts where evidence_id='E001'").fetchall()
+        assert [a[0] for a in arts] == ["/var/log/auth.log"]
+        parse = {r["args"][0]: r for r in _custody(case) if r["action"] == "parse"}
+        assert parse["dissect_auth"]["command"][-1] == "plugins=authlog"
+    finally:
+        con.close()
+        for dp, _, fns in os.walk(tmp_path):  # extracted copies are read-only
+            for f in fns:
+                os.chmod(os.path.join(dp, f), stat.S_IWRITE | stat.S_IREAD)
+
+
 def test_expanded_step_needs_and_after_resolve_to_every_group(tmp_path):
     (tmp_path / "x.yaml").write_text(
         "name: x\nsteps:\n"

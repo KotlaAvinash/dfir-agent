@@ -115,6 +115,11 @@ def case_entities(con: Any, manifest: Manifest | None = None) -> CaseEntities:
     e = CaseEntities()
     for (h,) in con.execute("SELECT DISTINCT host FROM events WHERE host IS NOT NULL").fetchall():
         _add_host(e, h)
+    # the loader stores `host` as the short upper-case name and keeps the original (e.g. an FQDN)
+    # in extra.host_raw; both must be blocked from external lookups
+    for (h,) in con.execute("SELECT DISTINCT json_extract_string(extra, '$.host_raw') FROM events "
+                            "WHERE json_extract_string(extra, '$.host_raw') IS NOT NULL").fetchall():
+        _add_host(e, h)
     for (u,) in con.execute("SELECT DISTINCT user FROM events WHERE user IS NOT NULL").fetchall():
         _add_user(e, u)
     for kind, value in con.execute("SELECT DISTINCT kind, value FROM entities "

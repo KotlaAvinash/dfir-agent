@@ -143,6 +143,15 @@ def test_documented_values_in_the_yaml_equal_the_defaults(tmp_path):
     d = Settings(workers=s.workers, tools=s.tools, log_profiles_dir=tmp_path / "config" / "log_profiles")
     d.cases_root = s.cases_root  # the one documented example path (no default to compare with)
     assert s.cases_root is not None
+    # `team` is a raw mapping parsed by TeamSettings: compare the parsed values instead (skills_dir is
+    # a documented example path with no default)
+    import dataclasses as dc
+    from dfir.team.config import TeamSettings
+    assert s.team, "the documented team block should have been uncommented"
+    ts, td = TeamSettings.from_settings(s), TeamSettings.from_settings(d)
+    assert ts.skills_dir is not None
+    assert dc.replace(ts, skills_dir=None) == td
+    s.team = d.team
     assert s == d
 
 

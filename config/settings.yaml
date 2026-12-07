@@ -64,6 +64,19 @@ tools:
 #   - Users/*/AppData/Roaming/Mozilla/Firefox/Profiles/*/places.sqlite
 #   - Users/*/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt
 #   - Windows/System32/wbem/Repository/*
+# Same for Linux images (extract_triage_linux); copied under rootfs/. Paths are relative to /.
+# linux_triage_targets:
+#   - "var/log/{auth.log,secure,syslog,messages,kern.log,wtmp,btmp,lastlog}*"
+#   - var/log/audit/audit.log*
+#   - var/log/journal/**
+#   - "etc/{passwd,group,shadow,sudoers,crontab,hosts,hostname,fstab,os-release}"
+#   - etc/sudoers.d/*
+#   - "etc/cron.{d,daily,hourly,weekly,monthly}/*"
+#   - var/spool/cron/**
+#   - etc/systemd/system/**
+#   - etc/ssh/sshd_config
+#   - "{root,home/*}/.{bash_history,zsh_history}"
+#   - "{root,home/*}/.ssh/{authorized_keys,known_hosts}"
 # extract_max_bytes:
 #   "$MFT": 4294967296
 #   "*": 2147483648

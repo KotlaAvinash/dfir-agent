@@ -1,5 +1,7 @@
 """Copy the forensic triage files (registry hives, prefetch, MFT, browser DBs ...) out of a
 Windows image into ``02_extracted/<label>/<drive>/<original path>``, hashed, read-only, indexed.
+``ExtractTriageLinux`` does the same for Linux images (logs, configs, shell histories) under
+``02_extracted/<label>/rootfs/<original path>``.
 
 Only the evidence is read. Every file written is declared as an output; the index rows go to
 ``<work_dir>/index_part.csv`` and the runner merges them into ``_index.csv``.
@@ -11,8 +13,9 @@ import re
 from pathlib import Path
 
 from dfir.activity import declare_file
-from dfir.intake.manifest import EvidenceItem
-from dfir.parsers.dissect_windows import _close_all, _open_windows, _rel, _version
+from dfir.intake.manifest import LINUX_OSES, EvidenceItem
+from dfir.parsers.dissect_windows import (
+    _close_all, _open_target, _open_windows, _rel, _version)
 from dfir.pathsafe import bad_path
 from dfir.pipeline.base import StepContext, StepOutput, register
 from dfir.store.artifacts import copy_hashed, stat_times, write_index_part
@@ -113,23 +116,37 @@ def _bad_path(dest, rel):
 class ExtractTriage:
     name = "extract_triage"
     emits_rows = False  # never writes rows.jsonl: takes no slot in the loader's order
+    targets_setting = "triage_targets"
+    start_notes: list[str] = [_NOTE_USN]
+    root_what = "system volume"
+
+    def _open(self, item, holder, command):
+        return _open_windows(item, holder, command)
+
+    def _roots(self, target) -> list[tuple[str, object]]:
+        return _roots(target)
+
+    @staticmethod
+    def _in_image(drive: str, rel: list[str]) -> str:
+        return f"{drive}:/" + "/".join(rel)
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         holder: list = []
-        command = ["dissect.target", "Target.open", str(item.path), "copy", "triage_targets"]
+        command = ["dissect.target", "Target.open", str(item.path), "copy", self.targets_setting]
         try:
             return self._run(item, ctx, holder, command)
         finally:
             _close_all(holder)
 
     def _run(self, item, ctx, holder, command) -> StepOutput:
-        target, host, failure = _open_windows(item, holder, command)
+        target, host, failure = self._open(item, holder, command)
         if failure is not None:
             return failure
         extract_dir = ctx.extract_dir or ctx.work_dir / "extracted"
         caps = ctx.settings.extract_max_bytes
-        patterns = [p for t in ctx.settings.triage_targets for p in expand_braces(t)]
-        notes: list[str] = [_NOTE_USN]
+        patterns = [p for t in getattr(ctx.settings, self.targets_setting)
+                    for p in expand_braces(t)]
+        notes: list[str] = list(self.start_notes)
         rows: list[dict] = []
         written: list[Path] = []
         seen: set[str] = set()
@@ -141,9 +158,9 @@ class ExtractTriage:
             counts[row["status"]] += 1
 
         try:
-            roots = _roots(target)
+            roots = self._roots(target)
         except Exception as e:  # noqa: BLE001
-            return StepOutput("failed", notes=notes + [f"system volume unreadable: {e}"],
+            return StepOutput("failed", notes=notes + [f"{self.root_what} unreadable: {e}"],
                               tool="dissect.target", tool_version=_version(), command=command)
         for drive, root in roots:
             for pat in patterns:
@@ -151,7 +168,7 @@ class ExtractTriage:
                 try:
                     hits = list(_walk(root, segs, []))
                 except Exception as e:  # noqa: BLE001
-                    notes.append(f"{drive}:/{pat} not searched: {e}")
+                    notes.append(f"{self._in_image(drive, [pat])} not searched: {e}")
                     continue
                 for node, rel in hits:
                     key = f"{drive}/{'/'.join(rel)}".lower()
@@ -177,10 +194,9 @@ class ExtractTriage:
             notes, tool="dissect.target", tool_version=_version(), command=command,
             outputs=[declare_file(p, _fmt(p.name)) for p in written] + [declare_file(part, "csv")])
 
-    @staticmethod
-    def _copy(node, rel, drive, extract_dir, caps, ctx, add, written) -> None:
+    def _copy(self, node, rel, drive, extract_dir, caps, ctx, add, written) -> None:
         name = rel[-1]
-        in_image = f"{drive}:/" + "/".join(rel)
+        in_image = self._in_image(drive, rel)
         dest = extract_dir.joinpath(drive, *rel)
         times = stat_times(node)
         reason = _bad_path(dest, rel)
@@ -205,3 +221,23 @@ class ExtractTriage:
         written.append(dest)
         add({"path_in_image": in_image, "extracted_path": _rel(dest, ctx.case_dir),
              "size_bytes": n, "sha256": sha, "md5": md5, "status": "done", **times})
+
+
+@register
+class ExtractTriageLinux(ExtractTriage):
+    """Key Linux logs and configs, copied to ``02_extracted/<label>/rootfs/<original path>``."""
+
+    name = "extract_triage_linux"
+    targets_setting = "linux_triage_targets"
+    start_notes: list[str] = []
+    root_what = "root file system"
+
+    def _open(self, item, holder, command):
+        return _open_target(item, holder, command, LINUX_OSES, "linux/unix")
+
+    def _roots(self, target) -> list[tuple[str, object]]:
+        return [("rootfs", target.fs.path("/"))]
+
+    @staticmethod
+    def _in_image(drive: str, rel: list[str]) -> str:
+        return "/" + "/".join(rel)

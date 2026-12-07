@@ -25,6 +25,20 @@ DEFAULT_TRIAGE_TARGETS = [
     "Windows/System32/wbem/Repository/*",
 ]
 
+DEFAULT_LINUX_TRIAGE_TARGETS = [
+    "var/log/{auth.log,secure,syslog,messages,kern.log,wtmp,btmp,lastlog}*",
+    "var/log/audit/audit.log*",
+    "var/log/journal/**",
+    "etc/{passwd,group,shadow,sudoers,crontab,hosts,hostname,fstab,os-release}",
+    "etc/sudoers.d/*",
+    "etc/cron.{d,daily,hourly,weekly,monthly}/*",
+    "var/spool/cron/**",
+    "etc/systemd/system/**",
+    "etc/ssh/sshd_config",
+    "{root,home/*}/.{bash_history,zsh_history}",
+    "{root,home/*}/.ssh/{authorized_keys,known_hosts}",
+]
+
 # Dissect record plugins, one pipeline step per group (`dissect_<group>`, all run in parallel).
 # A new plugin is just a new entry; a new group is a new step.
 DEFAULT_DISSECT_PLUGIN_GROUPS = {
@@ -162,6 +176,8 @@ class Settings:
     cases_root: Path | None = None
     probe_timeout_s: int = 120
     triage_targets: list[str] = field(default_factory=lambda: list(DEFAULT_TRIAGE_TARGETS))
+    linux_triage_targets: list[str] = field(
+        default_factory=lambda: list(DEFAULT_LINUX_TRIAGE_TARGETS))
     extract_max_bytes: dict[str, int] = field(
         default_factory=lambda: {"$MFT": 4294967296, "*": 2147483648})
     log_json_array_max_bytes: int = 268435456

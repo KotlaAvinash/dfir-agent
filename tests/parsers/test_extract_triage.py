@@ -228,6 +228,71 @@ def test_bad_path_skips_reserved_names_and_deep_folders(tmp_path):
     assert "folder path longer than 247" in bad_path(deep / "f", ["f"])  # the plain rule is unchanged
 
 
+class _LinuxTarget:
+    os = "linux"
+    hostname = "linhost"
+    root = None
+
+    @classmethod
+    def open(cls, path):
+        t = cls()
+        t.fs = SimpleNamespace(path=lambda p: cls.root)
+        return t
+
+
+@pytest.fixture
+def linux_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(dw, "Target", _LinuxTarget)
+    yield tmp_path
+    _clear_ro(tmp_path)
+
+
+def _run_linux(tmp_path, files, osname="linux"):
+    from dfir.parsers.extract_triage import ExtractTriageLinux
+    _LinuxTarget.os = osname
+    _LinuxTarget.root = _tree(files)
+    st = Settings(workers=1, tools={})
+    ex = tmp_path / "02_extracted" / "E001_linhost"
+    ctx = StepContext(case_dir=tmp_path, work_dir=tmp_path / "work", settings=st, extract_dir=ex)
+    item = EvidenceItem(evidence_id="E001", path=tmp_path / "x.E01")
+    return ExtractTriageLinux().run(item, ctx), ctx, ex
+
+
+def test_linux_triage_extracts_logs_and_configs(linux_env):
+    files = {"var/log/auth.log": b"a", "var/log/auth.log.1": b"b", "etc/passwd": b"p",
+             "home/bob/.bash_history": b"h", "home/bob/.ssh/authorized_keys": b"k",
+             "etc/unrelated.conf": b"u"}
+    out, ctx, ex = _run_linux(linux_env, files)
+    assert out.status == "done" and out.artifacts["count"] == 5
+    for path in files:
+        assert (ex / "rootfs" / path).exists() == (path != "etc/unrelated.conf")
+    assert (ex / "rootfs/var/log/auth.log").read_bytes() == b"a"
+    rows = {r["path_in_image"]: r for r in _part(ctx)}
+    assert set(rows) == {"/var/log/auth.log", "/var/log/auth.log.1", "/etc/passwd",
+                         "/home/bob/.bash_history", "/home/bob/.ssh/authorized_keys"}
+    r = rows["/var/log/auth.log"]
+    assert r["sha256"] == hashlib.sha256(b"a").hexdigest()
+    assert r["md5"] == hashlib.md5(b"a").hexdigest()
+    assert r["step"] == "extract_triage" and r["status"] == "done"
+    assert not any("UsnJrnl" in n for n in out.notes)
+    assert out.artifacts["host"] == "linhost"
+
+
+def test_linux_triage_refuses_windows_target(linux_env):
+    out, ctx, ex = _run_linux(linux_env, {"etc/passwd": b"p"}, osname="windows")
+    assert out.status == "failed"
+    assert any("supports linux/unix only" in n for n in out.notes)
+    assert not ex.exists()
+
+
+def test_linux_step_is_registered_with_default_targets():
+    from dfir.parsers.extract_triage import ExtractTriageLinux
+    from dfir.pipeline.base import get_parser
+    from dfir.settings import DEFAULT_LINUX_TRIAGE_TARGETS
+    assert isinstance(get_parser("extract_triage_linux"), ExtractTriageLinux)
+    assert Settings(workers=1, tools={}).linux_triage_targets == DEFAULT_LINUX_TRIAGE_TARGETS
+
+
 @pytest.mark.skipif(os.name != "nt", reason="\\\\?\\ long paths are a Windows feature")
 def test_destination_between_260_and_32k_is_extracted_via_long_path(env):
     import shutil

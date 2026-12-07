@@ -5,6 +5,8 @@ from pathlib import Path
 
 import yaml
 
+from dfir.eztools.catalog import DEFAULT_ARTIFACT_ENGINE, check_artifact_engine
+
 
 DEFAULT_TRIAGE_TARGETS = [
     "Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}",
@@ -99,6 +101,8 @@ DEFAULT_ARTIFACT_CATEGORIES = {
     "mft": "filesystem", "usnjrnl": "filesystem", "lnk": "filesystem", "jumplist": "filesystem",
     "recyclebin": "filesystem",
     "browser": "browser", "registry": "registry",
+    "windows_timeline": "execution", "sqlite": "browser", "recentfilecache": "execution",
+    "shellbags": "filesystem", "sru": "execution", "yara": "edr", "capa": "edr",
 }
 DEFAULT_CATEGORY_FAMILIES = {
     "eventlogs": "eventlogs",
@@ -147,11 +151,26 @@ class Settings:
     reverify_evidence: str = "auto"  # auto: re-hash all evidence at the end of the run; off: skip
     agent_mode: str = "single"  # single: one lead agent; team: debating team of roles (dfir.team)
     team: dict = field(default_factory=dict)  # raw team settings, parsed by dfir.team.config.TeamSettings
+    tools_dir: Path | None = None  # registry tool installs; None = tools/ in the dfir checkout
+    user_tools_dir: Path | None = None  # user tool entries (config/tools); None = built-ins only
+    artifact_engine: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_ARTIFACT_ENGINE))
+    ez_recmd_batch: str = "DFIRBatch.reb"  # file name in RECmd's BatchExamples folder
+    tool_run_timeout_s: int = 600  # per agent tool_run call
+    yara_rule_sets: list[str] = field(default_factory=lambda: ["yara-forge-core"])  # registry rules entries
+    yara_max_file_bytes: int = 268435456  # larger files are not YARA-scanned
 
     def __post_init__(self) -> None:
         self.dissect_plugin_groups = check_plugin_groups(self.dissect_plugin_groups)
         self.agent_db_memory_limit = check_memory_limit(self.agent_db_memory_limit, "agent_db_memory_limit")
         self.loader_memory_limit = check_memory_limit(self.loader_memory_limit, "loader_memory_limit")
+        self.artifact_engine = check_artifact_engine(self.artifact_engine)
+        b = self.ez_recmd_batch
+        if not isinstance(b, str) or b in ("", ".", "..") or any(c in b for c in "/\\:\0"):
+            raise ValueError(f"settings: ez_recmd_batch must be a bare file name (a batch file in RECmd's "
+                             f"BatchExamples folder), not {b!r}")
+        if not isinstance(self.yara_rule_sets, list) or not all(
+                isinstance(n, str) and n.strip() for n in self.yara_rule_sets):
+            raise ValueError("settings: yara_rule_sets must be a list of rule-set names")
 
     def llm_model_defaults(self) -> dict:
         """Per-model config defaults handed to the model factories (entries in models.yaml win)."""
@@ -178,6 +197,13 @@ def load_settings(path: Path) -> Settings:
         data["log_profiles_dir"] = Path(str(data["log_profiles_dir"])).expanduser()
     else:
         data["log_profiles_dir"] = path.parent / "log_profiles"
+    if data.get("tools_dir"):
+        p = Path(str(data["tools_dir"])).expanduser()
+        data["tools_dir"] = p if p.is_absolute() else root / p
+    if data.get("user_tools_dir"):
+        data["user_tools_dir"] = Path(str(data["user_tools_dir"])).expanduser()
+    else:
+        data["user_tools_dir"] = path.parent / "tools"
     mh = data.get("media_hash", "auto")
     mh = {False: "off", True: "auto"}.get(mh, mh)  # YAML reads a bare `off` as false
     if mh not in ("auto", "off"):
@@ -204,4 +230,10 @@ def load_settings(path: Path) -> Settings:
     check_playbooks(settings)
     from dfir.team.config import TeamSettings  # lazy: dfir.team.config imports this module
     TeamSettings.from_settings(settings)  # a typo in the team block fails at load time
+    from dfir.toolreg.registry import load_registry  # user rule sets live in user_tools_dir
+    rule_sets = {e.name for e in load_registry(settings).of_kind("rules")}
+    unknown = [n for n in settings.yara_rule_sets if n not in rule_sets]
+    if unknown:
+        raise ValueError(f"settings: yara_rule_sets names {', '.join(unknown)}: not a rules entry of the "
+                         f"tool registry (known: {', '.join(sorted(rule_sets))})")
     return settings

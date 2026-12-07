@@ -2,6 +2,11 @@
 cases/
 tools/
 eztools/
+# ...but the tool registry's code, tests and user folder are source (user tool entries stay local)
+!src/dfir/eztools/
+!tests/eztools/
+!config/tools/
+config/tools/*.yaml
 __pycache__/
 *.duckdb
 *.duckdb.wal

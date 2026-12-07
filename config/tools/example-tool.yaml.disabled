@@ -1,0 +1,36 @@
+# Example user tool. Copy this file to <something>.yaml in this folder and edit it; see README.md.
+# This example is a CSV-producing command-line tool that runs on every case and that agents may call.
+tools:
+  - name: my-csv-tool                  # unique, A-Z a-z 0-9 _ . - (max 64)
+    version: "1.0.0"
+    kind: cli                          # cli | gui | rules | pip
+    description: Example parser that writes one CSV
+    source:
+      url: https://example.com/downloads/my-csv-tool-1.0.0.zip
+      # the archive's SHA-256 (required unless `authenticode` lists the accepted signers)
+      sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    # authenticode: [Example Signer Ltd]
+    install:
+      exe: my-csv-tool.exe             # found anywhere under tools/<install dir>
+      # dir: my-csv-tool                # relative to the tools root; default: the name
+    family: execution                  # console grouping
+    pipeline: true                     # the generic registry-tool step runs it on every case
+    agent: true                        # agents may run it through tool_run
+    agent_options:                     # extra options an agent may pass (int|token|text|bool)
+      since: {flag: --since, kind: token}
+    run:
+      # one argv item per list item; placeholders: {input} {input_dir} {out_dir} {out_file} {name} {exe_dir}
+      args: ["--in", "{input}", "--csv", "{out_dir}/{name}.csv"]
+      input_flag_mode: each_file       # dir | file | each_file
+      inputs: ["Windows/Prefetch/*.pf"]  # globs relative to a drive root in 02_extracted
+      timeout_s: 600
+    output:
+      format: csv                      # csv | json | jsonl | raw
+      glob: "*.csv"
+      artifact: my_csv_tool            # artifact name of the rows
+      ts: [Timestamp]                  # timestamp columns, the first non-empty one wins
+      fields:                          # row field -> column name or a {Column} template
+        process: ExecutableName
+        object_path: SourceFile
+        user: null
+        message: "{ExecutableName} ran"

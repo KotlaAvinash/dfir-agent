@@ -1,0 +1,27 @@
+# YARA rule sets for the yara_scan step (settings.yara_rule_sets names which ones are used).
+# YARA Forge packages carry the licence of each source repository inline in the rule comments.
+tools:
+  - name: yara-forge-core
+    version: "20261206"
+    kind: rules
+    description: YARA Forge core rule package (high accuracy, low false positives)
+    source:
+      github: {repo: YARAHQ/yara-forge, tag: "20261206", asset: yara-forge-rules-core.zip}
+      sha256: "edcf7089d95c724bd878dd67f8465989ef081757ccf521e7138db6ec0fabd871"
+    install: {dir: yara/yara-forge-core, rules_glob: "**/*.yar"}
+    family: malware
+
+  - name: yara-forge-extended
+    version: "20261206"
+    kind: rules
+    description: YARA Forge extended rule package (more rules, more false positives)
+    source:
+      github: {repo: YARAHQ/yara-forge, tag: "20261206", asset: yara-forge-rules-extended.zip}
+      sha256: "ed514270a34a3f17185de6a3df59ea53a5ea813b93b19a368996db5c1bb75c0b"
+    install: {dir: yara/yara-forge-extended, rules_glob: "**/*.yar"}
+    optional: true
+    family: malware
+
+  # signature-base (Neo23x0, optional) is pinned to commit 06a9af77fab17c5492b27f7b921fa4907721a1ca
+  # (master, 2026-12-07); the entry is added once the archive's sha256 has been recorded:
+  # https://github.com/Neo23x0/signature-base/archive/06a9af77fab17c5492b27f7b921fa4907721a1ca.zip

@@ -83,6 +83,13 @@ tools:
 #   recyclebin: filesystem
 #   browser: browser
 #   registry: registry
+#   windows_timeline: execution
+#   sqlite: browser
+#   recentfilecache: execution
+#   shellbags: filesystem
+#   sru: execution
+#   yara: edr
+#   capa: edr
 # Category -> family (the group an examiner picks a specialist for)
 # category_families:
 #   eventlogs: eventlogs
@@ -100,3 +107,29 @@ tools:
 #   cloud: cloud
 #   network: other
 #   other: other
+# Analysis tool registry (see config/tools/README.md). Empty tools_dir = tools/ in the dfir checkout;
+# empty user_tools_dir = the tools folder next to this file (your own tool entries).
+# tools_dir:
+# user_tools_dir:
+# Which engine parses each artifact: ez (the EZ tool; Dissect runs instead when the tool or its input
+# is missing), dissect (Dissect only) or both.
+# artifact_engine:
+#   evtx: ez
+#   mft: ez
+#   usnjrnl: ez
+#   prefetch: ez
+#   amcache: ez
+#   shimcache: ez
+#   registry: ez
+#   lnk: ez
+#   jumplist: ez
+#   shellbags: ez
+#   recyclebin: ez
+#   sru: ez
+#   browser: ez
+#   windows_timeline: ez
+#   recentfilecache: ez
+# ez_recmd_batch: DFIRBatch.reb   # batch file name in RECmd's BatchExamples folder
+# tool_run_timeout_s: 600         # timeout of one agent tool_run call
+# yara_rule_sets: [yara-forge-core]   # registry rules entries the yara_scan step uses
+# yara_max_file_bytes: 268435456      # larger files are not YARA-scanned

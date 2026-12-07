@@ -47,6 +47,19 @@ def test_dissect_plugin_groups_default_and_validation(tmp_path):
         Settings(workers=1, tools={}, dissect_plugin_groups={"a b": ["evtx"]})
 
 
+def test_plugin_group_whose_step_id_collides_fails_at_settings_load(tmp_path):
+    # group evtx_extract -> step dissect_evtx_extract, already a windows_disk step: a startup error
+    # naming the group, not a mid-run "duplicate step id" abort of the pipeline stage
+    (tmp_path / "config").mkdir()
+    f = tmp_path / "config/settings.yaml"
+    f.write_text("workers: 1\ndissect_plugin_groups:\n  evtx_extract: [evtx]\n  ok: [lnk]\n")
+    with pytest.raises(ValueError, match="evtx_extract") as e:
+        load_settings(f)
+    assert "dissect_evtx_extract" in str(e.value) and "windows_disk" in str(e.value)
+    f.write_text("workers: 1\ndissect_plugin_groups:\n  ok: [lnk]\n")
+    assert load_settings(f).dissect_plugin_groups == {"ok": ["lnk"]}
+
+
 def test_agent_db_limits_defaults_and_repo_config():
     from dfir.settings import Settings
     s = Settings(workers=1, tools={})

@@ -78,7 +78,10 @@ def _covered(path, exclusions: list[str]) -> bool:
 
 def defender_lines(settings: Settings, query=None) -> list[str]:
     """The Defender check: warns when real-time protection is on and the cases root / tools folder
-    are not excluded. Reads only; never changes a setting and never raises."""
+    are not excluded. Reads only; never changes a setting and never raises. Off Windows (with the
+    real query) there is no Defender: the check is skipped, not warned about."""
+    if query is None and sys.platform != "win32":
+        return ["[OK] defender: Defender check skipped (not Windows)"]
     try:
         realtime, exclusions = (query or query_defender)()
     except Exception:  # noqa: BLE001

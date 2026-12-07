@@ -313,7 +313,9 @@ Add-MpPreference -ExclusionPath 'F:\dfir-cases', 'F:\dfir agent\tools'
 ```
 
 `dfir doctor` checks this: when real-time protection is on and the cases root or tools folder is
-not excluded, it prints a warning with this command filled in with your real paths. It only reads
+not excluded, it prints a warning with this command filled in with your real paths. For the tools
+it names the common parent folder of the configured tools (by default `<repo>\tools\hayabusa`);
+excluding `<repo>\tools` covers it. Off Windows the check is skipped. It only reads
 the Defender settings (reading exclusions needs an administrator PowerShell, otherwise the check
 says it could not read them); it never changes them. If you keep a case folder elsewhere (`--case-dir`),
 exclude that folder too.
@@ -353,7 +355,9 @@ exclude that folder too.
 `07_reports` escape cells that start with `=`, `+`, `-` or `@` so a spreadsheet does not run them
 as formulas. Treat any such cell in `03_parsed` as text. The super-timeline leaves out events that
 `04_detections` already shows. Host names are normalised to an uppercase short name (the original
-is kept in the row's `extra.host_raw`). Paths longer than 260 characters are handled.
+is kept in the row's `extra.host_raw`). Extraction and the hashes of the extracted copies handle
+paths longer than 260 characters; some tools that read those copies may still need Windows long
+paths enabled (`LongPathsEnabled`).
 
 Every evidence item gets a stable label used in folder names (`E001_<hostname>` for disk images,
 then letter prefixes by kind); a label is fixed once written to the evidence register.
@@ -363,7 +367,11 @@ then letter prefixes by kind); a label is fixed once written to the evidence reg
 Running `dfir run` again with the same `--case-dir` (or `--case`) resumes: **done and partial
 steps are reused (not repeated) and failed steps are retried.** A step that timed out keeps the
 complete rows it had written and is `partial`; a step that finished but whose rows were not yet
-loaded is loaded from its `rows.jsonl` instead of being run again. Dissect now runs as parallel
+loaded is loaded from its `rows.jsonl` instead of being run again (only if that file still has the
+SHA-256 recorded when the step finished; otherwise the step runs again). A reused step whose
+output file has gone missing or changed size since it was written (antivirus quarantine, see
+[Windows Defender exclusions](#windows-defender-exclusions)) runs again, so after adding the
+exclusions just run `dfir run` again. Dissect now runs as parallel
 plugin-group steps (`dissect_plugin_groups` in settings); a case from before that change runs
 Dissect once more, because the step ids changed from `dissect_windows` to `dissect_<group>`, and its
 old rows are removed.
@@ -373,8 +381,10 @@ same case exits 2. A lock left by a dead process is taken over. A lock written b
 counts as stale, so a case folder on a network share used from two machines at once is **not
 protected**: do not do that. Manifest saves are atomic.
 
-**Evidence that moved.** Evidence keeps its id and label when moved or renamed, but only if its
-sha256 still matches; otherwise the old item is marked `missing` and the file is treated as new.
+**Evidence that moved.** Evidence keeps its id and label when moved (same file name and content):
+the file at the new path must have the same name and size, and the same sha256 when it was hashed.
+A renamed file, or one whose sha256 no longer matches, is treated as new and the old item is
+marked `missing`.
 
 If an evidence file changed (size or modification time), its hashes
 are cleared, a custody `evidence_changed` record is written and it is re-hashed and re-parsed.

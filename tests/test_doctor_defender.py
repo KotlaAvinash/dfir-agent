@@ -34,6 +34,12 @@ def test_non_admin_na_line_is_unreadable(tmp_path, monkeypatch):
     assert defender_lines(_settings(tmp_path)) == ["[WARN] defender: could not read Defender exclusions"]
 
 
+def test_off_windows_the_check_is_skipped_not_warned(tmp_path, monkeypatch):
+    monkeypatch.setattr(doctor.sys, "platform", "linux")
+    monkeypatch.setattr(doctor, "_powershell", lambda cmd: (_ for _ in ()).throw(AssertionError(cmd)))
+    assert defender_lines(_settings(tmp_path)) == ["[OK] defender: Defender check skipped (not Windows)"]
+
+
 def test_parent_exclusion_counts_case_insensitively(tmp_path):
     ex = [str(tmp_path).upper()]
     lines = defender_lines(_settings(tmp_path), lambda: (True, ex))

@@ -242,6 +242,22 @@ def test_timeline(toolbox):
         assert "(1 rows)" in r.content, spelling
 
 
+def test_timeline_matches_raw_hosts_loaded_before_normalisation(tmp_path):
+    """Rows loaded before host normalisation keep their raw host (e.g. an FQDN): the filter
+    normalises the stored side too, so every spelling still finds them."""
+    con = open_store(tmp_path / "old.duckdb")
+    con.execute("INSERT INTO events(id, ts_utc, evidence_id, host, artifact, parser, message) VALUES "
+                "(1, TIMESTAMPTZ '2024-03-01 10:00:00+00', 'E001', 'WS03.corp.local', 'evtx', 'old', 'a'), "
+                "(2, TIMESTAMPTZ '2024-03-01 10:01:00+00', 'E001', 'WS03', 'evtx', 'new', 'b'), "
+                "(3, TIMESTAMPTZ '2024-03-01 10:02:00+00', 'E001', 'WS04.corp.local', 'evtx', 'old', 'c')")
+    con.close()
+    tb = ToolBox(open_agent_store(tmp_path / "old.duckdb"), _settings(), "triage")
+    for spelling in ("WS03.corp.local", "ws03", "WS03"):
+        r = tb.call(tc("timeline", around="2024-03-01T10:01:00Z", minutes=30, host=spelling))
+        assert not r.is_error, r.content
+        assert "(2 rows)" in r.content, (spelling, r.content)
+
+
 def test_normalise_host_mirrors_the_loader_sql():
     import duckdb
     from dfir.hostnorm import host_norm_sql, normalise_host

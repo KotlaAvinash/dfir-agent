@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 import duckdb
 
-from dfir.hostnorm import normalise_host
+from dfir.hostnorm import host_norm_sql, normalise_host
 from dfir.llm.types import ToolCall, ToolResult, ToolSpec
 from dfir.settings import Settings
 from dfir.verify.claims import check_finding
@@ -327,8 +327,9 @@ class ToolBox:
                "WHERE ts_utc BETWEEN ? AND ?")
         params: list = [lo, hi]
         if host is not None:
-            # stored hosts are normalised (first label, upper case): compare on that form
-            sql += " AND host = ?"
+            # compare on the normalised form (first label, upper case) of both sides: rows loaded
+            # before host normalisation still hold the raw name (e.g. an FQDN)
+            sql += f" AND {host_norm_sql('host')} = ?"
             params.append(normalise_host(host))
         sql += " ORDER BY ts_utc, id LIMIT ?"
         params.append(limit)

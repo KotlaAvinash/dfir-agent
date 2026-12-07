@@ -186,4 +186,9 @@ def load_settings(path: Path) -> Settings:
     if rv not in ("auto", "off"):
         raise ValueError(f"settings: reverify_evidence must be auto or off, not {data['reverify_evidence']!r}")
     data["reverify_evidence"] = rv
-    return Settings(tools=tools, **data)
+    settings = Settings(tools=tools, **data)
+    # a plugin group whose step id collides with a playbook step is a startup error here, not a
+    # "duplicate step id" abort of the pipeline stage mid-run
+    from dfir.pipeline.playbooks import check_playbooks
+    check_playbooks(settings)
+    return settings

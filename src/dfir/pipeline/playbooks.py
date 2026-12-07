@@ -91,6 +91,28 @@ def _groups(name: str, s: dict, settings) -> dict[str, list[str]]:
     return check_plugin_groups(groups, setting)
 
 
+def _check_group_ids(name: str, steps: list[PlaybookStep]) -> None:
+    """A group step id that is also another step's id (e.g. group ``evtx_extract`` gives
+    ``dissect_evtx_extract``): raise naming the group, so the user knows what to rename."""
+    seen: dict[str, int] = {}
+    for st in steps:
+        seen[st.id] = seen.get(st.id, 0) + 1
+    for st in steps:
+        if st.expanded_from and seen[st.id] > 1:
+            raise ValueError(
+                f"playbook {name}: duplicate step id {st.id}: plugin group {st.params.get('group')!r} of "
+                f"step {st.expanded_from} gives step id {st.id}, which the playbook already uses; "
+                f"rename the group")
+
+
+def check_playbooks(settings, dirs: list[Path] | None = None) -> None:
+    """Load every playbook in ``dirs`` (default: the built-in ones) with ``settings``: a settings
+    value that breaks one (a plugin group whose step id collides) fails here, at startup."""
+    for d in dirs if dirs is not None else [DEFAULT_DIR]:
+        for path in sorted(Path(d).glob("*.yaml")):
+            load_playbook(path.stem, dirs=[d], settings=settings)
+
+
 def _expand(name: str, raw: list[dict], settings) -> tuple[list[PlaybookStep], dict[str, list[str]]]:
     """Build the steps; an ``expand`` step becomes one step per settings group and every
     ``needs`` / ``after`` naming it is rewritten to all of them. Also returns original id -> group ids."""
@@ -115,6 +137,7 @@ def _expand(name: str, raw: list[dict], settings) -> tuple[list[PlaybookStep], d
                                       params={"group": group, "plugins": list(plugins)},
                                       expanded_from=s["id"]))
         aliases[s["id"]] = ids
+    _check_group_ids(name, steps)
     if aliases:
         def resolve(refs: list[str]) -> list[str]:
             return list(dict.fromkeys(r for ref in refs for r in aliases.get(ref, [ref])))

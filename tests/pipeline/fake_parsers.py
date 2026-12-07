@@ -162,6 +162,40 @@ class WaitNoRowsParser:
 
 
 @register
+class FailSecondParser:
+    """Like ok_parser the first time it runs in a work dir; after that it writes its rows file
+    again and then raises (a parser that crashes after writing output)."""
+    name = "fail_second_parser"
+
+    def run(self, item, ctx):
+        marker = ctx.work_dir / "ran_once"
+        out = OkParser().run(item, ctx)
+        if marker.exists():
+            raise RuntimeError("second run fails")
+        marker.write_text("x", encoding="utf-8")
+        return out
+
+
+@register
+class WaitFailedRowsParser:
+    """Holds its place in the load order until step ``b`` of its item is recorded as failed in the
+    step state (a condition; the deadline is only a backstop), then writes rows like ok_parser."""
+    name = "wait_failed_rows_parser"
+
+    def run(self, item, ctx):
+        state = ctx.case_dir / "_system" / "state" / "steps.json"
+        end = time.monotonic() + 120
+        while time.monotonic() < end:
+            try:
+                if json.loads(state.read_text(encoding="utf-8"))[item.evidence_id]["b"]["status"] == "failed":
+                    break
+            except (OSError, ValueError, KeyError):
+                pass
+            time.sleep(0.05)
+        return OkParser().run(item, ctx)
+
+
+@register
 class MarkerParser:
     """Writes ``marker`` in its work dir when it runs (proves the step started)."""
     name = "marker_parser"

@@ -16,6 +16,7 @@ store), so a slow load never holds up the steps after it. A load that fails make
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import multiprocessing as mp
@@ -55,10 +56,76 @@ _ROWS = "rows.jsonl"  # the conventional rows file in a step's work dir (partial
 _PENDING = "pending_load"
 
 
+# the top-level folders of a case (layout 2): where an old absolute path is re-based after a move
+_CASE_TOP = frozenset({"_system", "00_brief", "01_evidence", "02_extracted", "03_parsed", "04_detections",
+                       "05_timeline", "06_analysis", "07_reports", "logs"})
+
+
+def _norm(p) -> str:
+    return os.path.normcase(os.path.abspath(str(p)))
+
+
+def _case_rel(path, case_dir) -> str:
+    """``path`` relative to the case folder (POSIX separators) when it is inside it, else as given:
+    the case folder may be moved between runs."""
+    if case_dir is None:
+        return str(path)
+    try:
+        return Path(path).resolve().relative_to(Path(case_dir).resolve()).as_posix()
+    except (ValueError, OSError):
+        return str(path)
+
+
+def _in_case(value, case_dir) -> Path:
+    """The path ``_case_rel`` stored. An absolute path outside ``case_dir`` (written before paths were
+    stored relative, by a case folder that has since moved) is re-based under ``case_dir`` from its
+    first case-layout folder (``_system``, ``02_extracted``, ...) when the file is there."""
+    p = Path(value)
+    if case_dir is None:
+        return p
+    base = Path(case_dir)
+    if not p.is_absolute():
+        return base / p
+    root = _norm(base)
+    if _norm(p) == root or _norm(p).startswith(root.rstrip("\\/") + os.sep):
+        return p
+    parts = p.parts
+    cands = [base.joinpath(*parts[i:]) for i in range(1, len(parts)) if parts[i] in _CASE_TOP]
+    for c in cands:
+        if c.exists():
+            return c
+    if p.exists() or not cands:
+        return p
+    return cands[-1]  # gone from both places: where it would be now
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with long_path(Path(path)).open("rb") as fh:
+        while chunk := fh.read(8 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _declared_sha(outputs, rows_value) -> str | None:
+    """SHA-256 the step declared for its rows file (``outputs`` as objects or payload dicts)."""
+    want = _norm(rows_value)
+    for o in outputs or []:
+        path = o.get("path") if isinstance(o, dict) else getattr(o, "path", None)
+        sha = o.get("sha256") if isinstance(o, dict) else getattr(o, "sha256", None)
+        if path and sha and _norm(path) == want:
+            return sha
+    return None
+
+
 def _pending_payload(out: StepOutput, rows: Path | None, started: str, timed_out, status: str,
-                     notes: list[str]) -> dict:
-    """What recording a finished step needs once its rows are in (JSON for the step state)."""
-    return {"status": status, "notes": list(notes), "rows_file": str(rows) if rows else None,
+                     notes: list[str], case_dir=None) -> dict:
+    """What recording a finished step needs once its rows are in (JSON for the step state). The rows
+    file is stored relative to ``case_dir`` (the folder may move) with its declared SHA-256 (it is
+    checked before the rows are loaded on a later run)."""
+    return {"status": status, "notes": list(notes),
+            "rows_file": _case_rel(rows, case_dir) if rows else None,
+            "rows_sha256": _declared_sha(getattr(out, "outputs", None), rows) if rows else None,
             "artifacts": out.artifacts, "tool": out.tool, "tool_version": out.tool_version,
             "command": [str(c) for c in out.command],
             "outputs": [o.to_dict() if isinstance(o, OutputFile) else str(o)
@@ -67,18 +134,46 @@ def _pending_payload(out: StepOutput, rows: Path | None, started: str, timed_out
             "started": started, "timed_out": timed_out}
 
 
-def _restore_output(p: dict) -> StepOutput:
+def _pending_problem(p: dict, case_dir) -> str | None:
+    """Why the rows file of a pending payload must not be loaded (None: it is the file the step
+    wrote: present, with the SHA-256 recorded when the step finished)."""
+    if not p.get("rows_file"):
+        return None
+    path = _in_case(p["rows_file"], case_dir)
+    if not path.is_file():
+        return f"its rows file {path.name} is missing"
+    want = p.get("rows_sha256") or _declared_sha(p.get("outputs"), p["rows_file"])
+    if not want:
+        return f"no SHA-256 was recorded for its rows file {path.name}"
+    try:
+        got = _sha256(path)
+    except OSError as e:
+        return f"its rows file {path.name} cannot be read ({type(e).__name__}: {e})"
+    if got.lower() != str(want).lower():
+        return (f"its rows file {path.name} changed since the step finished (SHA-256 {got}, "
+                f"recorded {want})")
+    return None
+
+
+def _restore_output(p: dict, case_dir=None) -> StepOutput:
+    """The StepOutput of a pending payload; its paths re-based under ``case_dir`` (moved case)."""
     outputs = []
     for o in p.get("outputs") or []:
         try:
-            outputs.append(OutputFile(**o) if isinstance(o, dict) else o)
+            if isinstance(o, dict):
+                o = OutputFile(**o)
+                if case_dir is not None and o.path:
+                    moved = _in_case(o.path, case_dir)
+                    o.path, o.folder = str(moved), str(moved.parent)
+            outputs.append(o)
         except TypeError:
             outputs.append(str(o))
-    return StepOutput(p.get("status", "done"), Path(p["rows_file"]) if p.get("rows_file") else None,
+    return StepOutput(p.get("status", "done"),
+                      _in_case(p["rows_file"], case_dir) if p.get("rows_file") else None,
                       dict(p.get("artifacts") or {}), list(p.get("notes") or []),
                       tool=p.get("tool") or "", tool_version=p.get("tool_version") or "",
                       command=list(p.get("command") or []), outputs=outputs,
-                      log_file=Path(p["log_file"]) if p.get("log_file") else None)
+                      log_file=_in_case(p["log_file"], case_dir) if p.get("log_file") else None)
 
 
 @dataclass
@@ -255,11 +350,38 @@ def _is_removed(path: str, size: int) -> bool:
         return True
 
 
-def recheck_outputs(records: list, activity=None) -> list[str]:
+def _lost(watch, case_dir) -> list[str]:
+    """Names of the watched outputs (state form: path relative to the case folder) now removed."""
+    out = []
+    for w in watch or []:
+        try:
+            path, name, size = w
+            if _is_removed(str(_in_case(path, case_dir)), int(size)):
+                out.append(str(name))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _watch_abs(watch, case_dir) -> list[tuple[str, str, int]]:
+    """The state form of a watch list (paths relative to the case folder) as StepRecord.watch."""
+    out = []
+    for w in watch or []:
+        try:
+            path, name, size = w
+            out.append((str(_in_case(path, case_dir)), str(name), int(size)))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def recheck_outputs(records: list, activity=None, case=None) -> list[str]:
     """End-of-run check (before the exports): Defender often removes a file a little after the step
     ended. Returns the limitation text for each watched output now gone; logs ``output_removed``.
-    Never raises."""
+    With ``case``, the step's state entry is marked (``partial``, the note, ``rerun``) so the next run
+    runs the step again instead of reusing it. Never raises."""
     found: list[str] = []
+    lost: dict[tuple[str, str], list[str]] = {}
     for rec in records or []:
         for path, name, size in getattr(rec, "watch", None) or []:
             try:
@@ -267,12 +389,30 @@ def recheck_outputs(records: list, activity=None) -> list[str]:
                     continue
                 msg = QUARANTINE_NOTE.format(file=name)
                 found.append(msg)
+                lost.setdefault((rec.evidence_id, rec.step_id), []).append(name)
                 if activity is not None:
                     activity.event("examination", "output_removed", "system:pipeline", rec.step_id,
                                    status="failed", evidence_id=rec.evidence_id, message=msg,
                                    details={"path": path, "expected_size": size})
             except Exception:  # noqa: BLE001 - logging must never abort a run
                 pass
+    if case is not None and lost:
+        try:
+            state = case.load_state("steps")
+            for (eid, sid), names in lost.items():
+                entry = state.get(eid, {}).get(sid)
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("status") == "done":
+                    entry["status"] = "partial"
+                notes = entry.setdefault("notes", [])
+                for n in names:
+                    if QUARANTINE_NOTE.format(file=n) not in notes:
+                        notes.append(QUARANTINE_NOTE.format(file=n))
+                entry["rerun"] = sorted(set(entry.get("rerun") or []) | set(names))
+            case.save_state("steps", state)
+        except Exception:  # noqa: BLE001 - the limitation is reported either way
+            pass
     return found
 
 
@@ -414,6 +554,26 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 except Exception as e:  # noqa: BLE001 - logging must never abort a run
                     activity.report_failure(e)
 
+    # why a step an earlier run finished is run again: noted on its record when it finishes
+    rerun_why: dict[tuple[str, str], list[str]] = {}
+    # every declared output of a finished step (path, name, size), intact or not: saved in its state
+    # entry so a later run can see one antivirus took, and run the step again
+    watch_all: dict[tuple[str, str], list] = {}
+    submitted: set = set()  # keys handed to the loader in this run
+    # keys re-queued by an answer after their load was handed over: when the rerun ends without a
+    # load of its own, the old one must be superseded (else it would land for a failed step)
+    superseded: set = set()
+
+    def rerun(key, item, st, note: str) -> None:
+        rerun_why.setdefault(key, []).append(note)
+        todo[key] = (item, st)
+        if activity is not None:
+            try:
+                activity.event("preservation" if st.parser == "hash" else "examination", "step_rerun",
+                               "system:pipeline", st.id, evidence_id=item.evidence_id, message=note)
+            except Exception as e:  # noqa: BLE001 - logging must never abort a run
+                activity.report_failure(e)
+
     for item in manifest.items:
         if not item.playbook:
             continue
@@ -429,15 +589,24 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             if want:
                 step_keys[key] = want
             pend = prev.get("pending") if prev and prev.get("status") == _PENDING else None
-            if (isinstance(pend, dict) and (not want or prev.get("key") == want)
-                    and (not pend.get("rows_file") or Path(pend["rows_file"]).is_file())):
-                # finished in an earlier run, rows not yet in the store: load them, do not rerun
-                resumed[key] = (item, st, pend)
-                settled[key] = pend.get("status", "done")
-                arts[key] = dict(pend.get("artifacts") or {})
+            if isinstance(pend, dict) and (not want or prev.get("key") == want):
+                why = _pending_problem(pend, case.dir)
+                if why is None:
+                    # finished in an earlier run, rows not yet in the store: load them, do not rerun
+                    resumed[key] = (item, st, pend)
+                    settled[key] = pend.get("status", "done")
+                    arts[key] = dict(pend.get("artifacts") or {})
+                else:
+                    rerun(key, item, st, f"the earlier run's rows were not loaded: {why}; run again")
             elif prev and prev.get("status") in _OK and (not want or prev.get("key") == want):
+                gone = sorted(set(_lost(prev.get("watch"), case.dir)) | set(prev.get("rerun") or []))
+                if gone:  # e.g. antivirus took it; the exclusions may have been added since
+                    rerun(key, item, st, f"run again: {', '.join(gone)} removed or changed after the "
+                                         f"earlier run wrote it (antivirus quarantine likely)")
+                    continue
                 records[key] = StepRecord(item.evidence_id, st.id, prev["status"],
-                                          list(prev.get("notes", [])))
+                                          list(prev.get("notes", [])),
+                                          watch=_watch_abs(prev.get("watch"), case.dir))
                 settled[key] = prev["status"]
                 arts[key] = art_state.get(item.evidence_id, {}).get(st.id, {})
                 if activity is not None:  # the new run's view shows every step, reused ones too
@@ -467,13 +636,16 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
 
     def persist(key, rec: StepRecord, artifacts: dict | None) -> None:
         eid, sid = key
-        state_entry(key, rec.status, rec.notes)
+        entry = state_entry(key, rec.status, rec.notes)
+        if rec.status in _OK and watch_all.get(key):  # paths relative to the case: it may be moved
+            entry["watch"] = [[_case_rel(p, case.dir), n, s] for p, n, s in watch_all[key]]
         case.save_state("steps", steps_state)
         if artifacts is not None:
             art_state.setdefault(eid, {})[sid] = artifacts
             case.save_state("artifacts", art_state)
 
     def finish(key, status, notes, artifacts=None) -> None:
+        notes = [*rerun_why.pop(key, []), *notes]
         rec = StepRecord(key[0], key[1], status, notes)
         records[key] = rec
         # a step handed to the loader keeps its process outcome here even if the load fails, so
@@ -481,8 +653,12 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         settled.setdefault(key, status)
         if artifacts is not None:
             arts[key] = artifacts
-        if loader is not None:  # its slot in the load order is free (a no-op after a submit)
-            loader.release(key)
+        if loader is not None:
+            if key in superseded:  # re-queued, no load of its own: drop the old one still waiting
+                superseded.discard(key)
+                loader.submit(key, None, object())  # (its result has no awaiting entry: ignored)
+            else:  # its slot in the load order is free (a no-op after a submit)
+                loader.release(key)
         persist(key, rec, artifacts if status in _OK else None)
 
     def phase_of(st) -> str:
@@ -556,16 +732,13 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             # steps, which share a parser): one group's reload never drops a sibling's rows
             rows = Path(out.rows_file) if out.rows_file and Path(out.rows_file).exists() else None
             if rows is not None or emits_rows(st):  # no rows file: the loader only removes old rows
-                payload = _pending_payload(out, rows, started, timed_out, status, notes)
+                payload = _pending_payload(out, rows, started, timed_out, status, notes, case.dir)
                 state_entry(key, _PENDING, list(notes))["pending"] = payload
                 case.save_state("steps", steps_state)  # a crash from here on loads, not reruns
                 queue_load(key, item, st, out, rows, started, timed_out, status, notes)
                 return
-            try:
-                delete_rows(con, item.evidence_id, st.id)  # rows an earlier run of the step loaded
-            except Exception as e:  # noqa: BLE001
-                status = "failed"
-                notes.append(f"row load failed: {type(e).__name__}: {e}")
+            # a parser that never writes rows has none in the store: nothing to delete (a delete on
+            # this connection while the loader thread writes could only conflict)
         settle(key, item, st, out, started, timed_out, status, notes, 0)
 
     def emits_rows(st) -> bool:
@@ -581,6 +754,8 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         awaiting[key] = (token, (item, st, out, started, timed_out, status, notes))
         settled[key] = status  # dependants may start; the record waits for the rows
         arts[key] = out.artifacts
+        superseded.discard(key)  # this load replaces any older one of the key
+        submitted.add(key)
         loader.submit(key, rows, token)
 
     def loaded(res: LoadResult) -> None:
@@ -614,7 +789,8 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 status = "failed"
                 notes.append(f"timeout after {timed_out}s")
         keep = []
-        for path, name, size in _watched(out):  # antivirus may have taken a file since it was written
+        watch_all[key] = _watched(out)
+        for path, name, size in watch_all[key]:  # antivirus may have taken a file since it was written
             if not _is_removed(path, size):
                 keep.append((path, name, size))
                 continue
@@ -779,6 +955,9 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                     pass
             records.pop(key, None)
             watched.pop(key, None)  # its files are rewritten by the rerun; the new run re-registers them
+            watch_all.pop(key, None)
+            if key in submitted:  # its load may still be waiting: superseded unless the rerun loads
+                superseded.add(key)
             settled.pop(key, None)
             awaiting.pop(key, None)  # a load still in flight is applied, then replaced by the rerun's
             arts.pop(key, None)
@@ -826,7 +1005,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             except Exception as e:  # noqa: BLE001 - logging must never abort a run
                 activity.report_failure(e)
         for key, (item, st, pend) in resumed.items():
-            out = _restore_output(pend)
+            out = _restore_output(pend, case.dir)
             queue_load(key, item, st, out, out.rows_file, pend.get("started") or "",
                        pend.get("timed_out"), pend.get("status", "done"), list(pend.get("notes") or []))
         while True:

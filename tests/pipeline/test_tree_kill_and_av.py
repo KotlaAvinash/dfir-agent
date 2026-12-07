@@ -148,6 +148,70 @@ def test_resumed_pending_load_has_no_false_output_removed(env):
     assert recheck_outputs(recs, act) == []
 
 
+def _parse_runs(case, step):
+    import json
+    return sum(1 for ln in case.custody_path.read_text(encoding="utf-8").splitlines()
+               if json.loads(ln).get("action") == "parse" and json.loads(ln).get("step") == step)
+
+
+def test_step_whose_output_was_removed_at_finish_runs_again(env):
+    """A quarantine seen when the step finished makes it partial; the next run does not reuse it
+    (the user may have added the exclusions since), it runs it again with a note."""
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("q", "quarantined_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    entry = case.load_state("steps")["E001"]["q"]
+    assert entry["status"] == "partial" and [w[1] for w in entry["watch"]] == ["tool.csv"]
+    _write_pb(pbdir, "t", [("q", "logging_parser", [])])  # this time its output survives
+    act = ActivityLog(case.dir, "r2")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con, activity=act)}
+    assert recs["q"].status == "done" and _parse_runs(case, "q") == 2
+    assert any("tool.csv" in n and "run again" in n for n in recs["q"].notes), recs["q"].notes
+    assert any(r["kind"] == "step_rerun" and r["action"] == "q" for r in load_activity(case.dir))
+
+
+def test_step_whose_output_vanished_between_runs_runs_again(env):
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("l", "logging_parser", []), ("k", "ok_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    assert run_pipeline(case, manifest, settings, con) and _parse_runs(case, "l") == 1  # intact: reused
+    (case.work_dir / "E001" / "l" / "tool.log").unlink()
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["l"].status == "done" and _parse_runs(case, "l") == 2
+    assert _parse_runs(case, "k") == 1  # only the step that lost a file
+    assert recs["l"].watch  # reused or not, the end-of-run re-check has its files
+
+
+def test_end_of_run_recheck_marks_the_step_to_run_again(env):
+    """A removal found by the end-of-run re-check is not forgotten: the state entry is marked, so
+    the next run runs the step again (even if the file came back meanwhile)."""
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("l", "logging_parser", [])])
+    act = ActivityLog(case.dir, "r1")
+    recs = run_pipeline(case, manifest, settings, con, activity=act)
+    log = case.work_dir / "E001" / "l" / "tool.log"
+    data = log.read_bytes()
+    log.unlink()
+    assert recheck_outputs(recs, act, case=case) == [QUARANTINE_NOTE.format(file="tool.log")]
+    entry = case.load_state("steps")["E001"]["l"]
+    assert entry["status"] == "partial" and entry.get("rerun")
+    assert QUARANTINE_NOTE.format(file="tool.log") in entry["notes"]
+    log.write_bytes(data)  # restored from quarantine: still re-run, its result was reported partial
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["l"].status == "done" and _parse_runs(case, "l") == 2
+    assert "rerun" not in case.load_state("steps")["E001"]["l"]
+
+
+def test_reused_records_carry_their_watch_for_the_recheck(env):
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("l", "logging_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    recs = run_pipeline(case, manifest, settings, con)  # reused
+    assert _parse_runs(case, "l") == 1 and recs[0].watch
+    (case.work_dir / "E001" / "l" / "tool.log").unlink()
+    assert recheck_outputs(recs) == [QUARANTINE_NOTE.format(file="tool.log")]
+
+
 def test_pipeline_owned_index_files_are_not_watched():
     from dfir.activity import OutputFile
     from dfir.pipeline.base import StepOutput

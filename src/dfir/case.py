@@ -22,14 +22,26 @@ _TORN_LOCK_GRACE_S = 5.0  # an unreadable lock younger than this is still being 
 
 
 def atomic_write_text(path: Path, text: str) -> None:
-    """Write ``path`` atomically: tmp file in the same folder, fsync, then os.replace."""
+    """Write ``path`` atomically: tmp file in the same folder, fsync, then os.replace. On Windows the
+    replace fails while another process has the target open for a moment (a reader of the step
+    state, an antivirus scan): it is retried for about a second before the error is raised."""
     path = Path(path)
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    for attempt in range(_REPLACE_TRIES):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == _REPLACE_TRIES - 1:
+                raise
+            time.sleep(0.05)
+
+
+_REPLACE_TRIES = 20
 
 
 class CaseBusy(RuntimeError):

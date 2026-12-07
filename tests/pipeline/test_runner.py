@@ -166,8 +166,15 @@ def test_expanded_step_needs_and_after_resolve_to_every_group(tmp_path):
     (tmp_path / "y.yaml").write_text(
         "name: y\nsteps:\n  - {id: scan, parser: p, expand: dissect_plugin_groups, expand_id: 'scan_{group}'}\n"
         "  - {id: scan_x, parser: q}\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="duplicate step id"):
+    with pytest.raises(ValueError, match="duplicate step id") as e:
         load_playbook("y", dirs=[tmp_path], settings=st2)
+    assert "group 'x'" in str(e.value) and "scan_x" in str(e.value)  # names the group to rename
+    (tmp_path / "w.yaml").write_text(  # also when the colliding step comes before the expand step
+        "name: w\nsteps:\n  - {id: scan_x, parser: q}\n"
+        "  - {id: scan, parser: p, expand: dissect_plugin_groups, expand_id: 'scan_{group}'}\n",
+        encoding="utf-8")
+    with pytest.raises(ValueError, match="group 'x'"):
+        load_playbook("w", dirs=[tmp_path], settings=st2)
     (tmp_path / "z.yaml").write_text(
         "name: z\nsteps:\n  - {id: scan, parser: p, expand: not_a_setting}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="expand"):
@@ -1121,6 +1128,109 @@ def test_requeue_style_delete_only_goes_through_the_loader(env, monkeypatch):
     case.save_state("steps", {})
     recs = {r.step_id: r.status for r in run_pipeline(case, manifest, settings, con)}
     assert recs == {"a": "done"} and calls == [("a", None)] and _count(con) == 0
+
+
+def test_rowless_step_never_deletes_on_the_scheduler_connection(env, monkeypatch):
+    """A parser that never writes rows (hash) does no row delete at all: a delete on the main
+    connection while the loader writes could conflict and fail the step."""
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("hash", "hash", []), ("a", "ok_parser", [])])
+    monkeypatch.setattr(runner, "delete_rows", lambda *a: (_ for _ in ()).throw(RuntimeError("conflict")))
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["hash"].status == "done" and not recs["hash"].notes, recs["hash"].notes
+    assert recs["a"].status == "done"
+
+
+def _to_pending(case, sid, rel: bool = True) -> dict:
+    """Turn the done step ``sid`` (an ok_parser step) back into "finished, rows not loaded yet"."""
+    from dfir.activity import describe_file
+    from dfir.pipeline.base import StepOutput
+    work = case.work_dir / "E001" / sid
+    rows = work / "rows.jsonl"
+    out = StepOutput("done", rows, {"n": 3}, ["ok"], tool="fake",
+                     outputs=[describe_file(rows, "jsonl", 3)])
+    pend = runner._pending_payload(out, rows, "", None, "done", ["ok"],
+                                   case_dir=case.dir if rel else None)
+    if not rel:  # a payload written before the rows file's hash and relative path were kept
+        pend.pop("rows_sha256", None)
+    state = case.load_state("steps")
+    state["E001"][sid] = {"status": "pending_load", "notes": ["ok"], "pending": pend}
+    case.save_state("steps", state)
+    return pend
+
+
+def test_pending_rows_file_is_stored_relative_to_the_case(env):
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("a", "ok_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    pend = _to_pending(case, "a")
+    assert not pend["rows_file"].startswith(str(case.dir)) and pend["rows_file"].endswith("rows.jsonl")
+    assert pend["rows_sha256"] == hashlib.sha256((case.work_dir / "E001" / "a" / "rows.jsonl").read_bytes()).hexdigest()
+
+
+def test_tampered_pending_rows_are_not_loaded_the_step_runs_again(env):
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("a", "ok_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    _to_pending(case, "a")
+    rows = case.work_dir / "E001" / "a" / "rows.jsonl"
+    with rows.open("a", encoding="utf-8") as f:  # altered between the runs
+        f.write(json.dumps({"kind": "event", "ts_utc": "2024-01-01T00:00:09Z", "artifact": "test",
+                            "message": "planted"}) + "\n")
+    _write_pb(pbdir, "t", [("a", "marker_parser", [])])
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert (case.work_dir / "E001" / "a" / "marker").is_file()  # it ran again
+    assert recs["a"].status == "done" and any("SHA-256" in n for n in recs["a"].notes), recs["a"].notes
+    assert con.execute("SELECT count(*) FROM events WHERE message = 'planted'").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("rel", [True, False])
+def test_pending_rows_still_load_after_the_case_folder_moved(env, rel):
+    import os
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("a", "ok_parser", [])])
+    run_pipeline(case, manifest, settings, con)
+    _to_pending(case, "a", rel=rel)
+    con.close()
+    new = case.dir.with_name("moved case")
+    os.replace(case.dir, new)
+    case2 = Case.at(new)
+    con2 = open_store(case2.db_path)
+    try:
+        _write_pb(pbdir, "t", [("a", "boom_parser", [])])  # a rerun would fail
+        recs = {r.step_id: r for r in run_pipeline(case2, manifest, settings, con2)}
+        assert recs["a"].status == "done" and recs["a"].notes == ["ok"], recs["a"].notes
+        assert _count(con2) == 3
+    finally:
+        con2.close()
+
+
+def test_requeued_step_whose_rerun_fails_leaves_no_superseded_rows(env, monkeypatch):
+    """b finished and its load waits behind a (key order); an answer re-queues b and the rerun
+    fails: the superseded load must not land later (b would be failed with rows in the store)."""
+    case, manifest, settings, con, pbdir, _ = env
+    settings.workers = 2
+    _write_pb(pbdir, "t", [("a", "wait_failed_rows_parser", []), ("b", "fail_second_parser", [])])
+    monkeypatch.setattr(runner, "_ANSWER_STEPS", ("fail_second_parser",))
+
+    class Answers:
+        fired = False
+
+        def poll(self):
+            if self.fired:
+                return []
+            st = case.load_state("steps").get("E001", {}).get("b") or {}
+            if st.get("status") == "pending_load":  # b finished, its load waits for a
+                self.fired = True
+                return ["E001"]
+            return []
+
+    answers = Answers()
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con, answers=answers)}
+    assert answers.fired
+    assert recs["a"].status == "done" and recs["b"].status == "failed"
+    assert con.execute("SELECT count(*) FROM events WHERE parser = 'b'").fetchone()[0] == 0
+    assert con.execute("SELECT count(*) FROM events WHERE parser = 'a'").fetchone()[0] == 3
 
 
 def test_loader_spills_under_case_tmp_with_configured_limit(env):

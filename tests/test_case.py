@@ -99,3 +99,23 @@ def test_meta_roundtrip(tmp_path):
     c.write_meta({"layout": 2, "case_id": "x"})
     assert c.meta() == {"layout": 2, "case_id": "x"}
     assert Case.at(tmp_path).meta()["case_id"] == "x"  # layout 2 reopens fine
+
+
+def test_atomic_write_retries_a_briefly_open_target(tmp_path, monkeypatch):
+    """On Windows os.replace fails while another process has the target open for a moment (a
+    reader of the step state): retried, not raised."""
+    import dfir.case as case_mod
+    real = case_mod.os.replace
+    fails = {"n": 2}
+
+    def flaky(a, b):
+        if fails["n"]:
+            fails["n"] -= 1
+            raise PermissionError(5, "Access is denied")
+        return real(a, b)
+    monkeypatch.setattr(case_mod.os, "replace", flaky)
+    case_mod.atomic_write_text(tmp_path / "s.json", "{}")
+    assert (tmp_path / "s.json").read_text(encoding="utf-8") == "{}" and fails["n"] == 0
+    fails["n"] = 10**6  # a target that stays locked still raises
+    with pytest.raises(PermissionError):
+        case_mod.atomic_write_text(tmp_path / "s.json", "{}")

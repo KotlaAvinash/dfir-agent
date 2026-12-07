@@ -145,6 +145,8 @@ class Settings:
     log_profiles_dir: Path | None = None  # user log profiles (config/log_profiles); None = built-ins only
     media_hash: str = "auto"  # auto: hash the image content when an acquisition log is attached; off: skip
     reverify_evidence: str = "auto"  # auto: re-hash all evidence at the end of the run; off: skip
+    agent_mode: str = "single"  # single: one lead agent; team: debating team of roles (dfir.team)
+    team: dict = field(default_factory=dict)  # raw team settings, parsed by dfir.team.config.TeamSettings
 
     def __post_init__(self) -> None:
         self.dissect_plugin_groups = check_plugin_groups(self.dissect_plugin_groups)
@@ -186,9 +188,20 @@ def load_settings(path: Path) -> Settings:
     if rv not in ("auto", "off"):
         raise ValueError(f"settings: reverify_evidence must be auto or off, not {data['reverify_evidence']!r}")
     data["reverify_evidence"] = rv
+    if data.get("agent_mode", "single") not in ("single", "team"):
+        raise ValueError(f"settings: agent_mode must be single or team, not {data['agent_mode']!r}")
+    team = data.get("team")
+    if team is None:
+        data["team"] = team = {}
+    if not isinstance(team, dict):
+        raise ValueError("settings: team must be a mapping")
+    if team.get("research_policy", "A") not in ("A", "B", "C"):
+        raise ValueError(f"settings: team.research_policy must be A, B or C, not {team['research_policy']!r}")
     settings = Settings(tools=tools, **data)
     # a plugin group whose step id collides with a playbook step is a startup error here, not a
     # "duplicate step id" abort of the pipeline stage mid-run
     from dfir.pipeline.playbooks import check_playbooks
     check_playbooks(settings)
+    from dfir.team.config import TeamSettings  # lazy: dfir.team.config imports this module
+    TeamSettings.from_settings(settings)  # a typo in the team block fails at load time
     return settings

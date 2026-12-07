@@ -27,6 +27,17 @@ tools:
 # agent_db_memory_limit: "4GB"   # DuckDB memory cap for the agent's SQL connection
 # agent_db_threads: 4
 # loader_memory_limit: "8GB"     # DuckDB memory cap while loading parser rows; bigger loads spill to _system/tmp
+# agent_mode: single   # single | team
+# team:                 # used only with agent_mode: team (defaults shown)
+#   max_rounds: 3
+#   max_debate_rounds: 2
+#   votes: 3
+#   max_agents_parallel: 1
+#   cost_limit_usd: 25
+#   token_limit: 5000000
+#   research_policy: A  # A | B | C
+#   max_witnesses: 2
+#   skills_dir: ~/dfir-skills   # extra user skills (folders with SKILL.md)
 # cases_root: D:/dfir-cases   # default: dfir-cases next to the dfir checkout
 # Files copied out of Windows images into 02_extracted (globs relative to the system volume;
 # {a,b} sets are expanded by the parser). Over-cap files are skipped and noted in _index.csv.

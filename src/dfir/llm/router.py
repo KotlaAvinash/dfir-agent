@@ -168,6 +168,7 @@ class Router:
                  model_defaults: dict | None = None):
         data = yaml.safe_load(Path(models_yaml).read_text(encoding="utf-8")) or {}
         self.roles: dict[str, list[dict]] = data.get("roles", {})
+        self.voters: list[dict] = data.get("voters") or []
         self.factories = dict(DEFAULT_FACTORIES) if factories is None else factories
         self.max_retries = max_retries
         self.model_defaults = model_defaults
@@ -176,3 +177,22 @@ class Router:
         if role not in self.roles:
             raise ModelError(f"no models configured for role {role!r}")
         return FallbackModel(role, self.roles[role], self.factories, self.max_retries, self.model_defaults)
+
+    def prices(self) -> dict[str, tuple[float, float]]:
+        """(price_in, price_out) per 1M tokens for every role/voter entry that states both,
+        keyed by the entry's literal model string."""
+        out: dict[str, tuple[float, float]] = {}
+        entries = [e for es in self.roles.values() for e in es] + list(self.voters)
+        for e in entries:
+            if e.get("price_in") is not None and e.get("price_out") is not None and e.get("model"):
+                out[str(e["model"])] = (float(e["price_in"]), float(e["price_out"]))
+        return out
+
+    def voter_models(self, role: str) -> list[FallbackModel]:
+        """One model per configured voter, each trying its own entry first (round-robin
+        rotation of the fallback order); without a `voters:` list, just the role's model."""
+        if not self.voters:
+            return [self.for_role(role)]
+        n = len(self.voters)
+        return [FallbackModel(f"voter{i}", self.voters[i:] + self.voters[:i], self.factories,
+                              self.max_retries, self.model_defaults) for i in range(n)]

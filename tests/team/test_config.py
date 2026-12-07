@@ -69,6 +69,21 @@ def test_team_settings_invalid_values_raise(team):
         TeamSettings.from_settings(Settings(workers=1, tools={}, team=team))
 
 
+@pytest.mark.parametrize("n", [1, 2])
+def test_team_settings_votes_at_least_three(n):
+    with pytest.raises(ValueError, match="team.votes must be an integer >= 3"):
+        TeamSettings.from_settings(Settings(workers=1, tools={}, team={"votes": n}))
+    assert TeamSettings.from_settings(Settings(workers=1, tools={}, team={"votes": 3})).votes == 3
+
+
+@pytest.mark.parametrize("text, match", [("team:\n  max_rond: 3\n", "max_rond"),
+                                          ("team:\n  votes: 2\n", "votes"),
+                                          ("team:\n  steps:\n    lead: 0\n", "steps.lead")])
+def test_load_settings_validates_team_block(tmp_path, text, match):
+    with pytest.raises(ValueError, match=match):
+        load_settings(_write(tmp_path, "workers: 1\n" + text))
+
+
 def test_team_settings_skills_dir():
     t = TeamSettings.from_settings(Settings(workers=1, tools={}, team={"skills_dir": "skills"}))
     assert t.skills_dir == Path("skills")

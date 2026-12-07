@@ -116,4 +116,7 @@ def load_settings(path: Path) -> Settings:
         raise ValueError("settings: team must be a mapping")
     if team.get("research_policy", "A") not in ("A", "B", "C"):
         raise ValueError(f"settings: team.research_policy must be A, B or C, not {team['research_policy']!r}")
-    return Settings(tools=tools, **data)
+    settings = Settings(tools=tools, **data)
+    from dfir.team.config import TeamSettings  # lazy: dfir.team.config imports this module
+    TeamSettings.from_settings(settings)  # a typo in the team block fails at load time
+    return settings

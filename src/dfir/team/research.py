@@ -3,7 +3,7 @@
 Policy A (default): public, non-identifying lookups only. B also allows public IPs and
 non-case domains. C is offline. Case hosts, users and domains never leave the machine.
 The filter is a leak-prevention control, so it fails closed: it normalises the query
-(NFKC, zero-width characters, percent-encoding) before matching and accepts false positives.
+(NFKC, zero-width characters, percent-encoding, ideographic full stops) before matching and accepts false positives.
 """
 from __future__ import annotations
 
@@ -44,6 +44,9 @@ _PATH_RE = re.compile(
     r"|(?<![\w.])/(?:etc|home|usr|var|tmp|opt|root|mnt|bin|proc|users)\b)", re.I)
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _SEPARATORS = re.compile(r"[_\-.\s]")
+# ideographic, fullwidth and halfwidth ideographic full stops: label separators in IDNA
+_DOTS = str.maketrans({"。": ".", "．": ".", "｡": "."})
+_HEX_LABEL = re.compile(r"0x[0-9a-f]*")
 
 
 @dataclass
@@ -135,7 +138,7 @@ def _normalise(query: str) -> str:
         q = unquote(q)
     q = unicodedata.normalize("NFKC", q)
     q = "".join(c for c in q if unicodedata.category(c) != "Cf")  # zero-width and other format chars
-    return q.lower()
+    return q.translate(_DOTS).lower()
 
 
 def _has_control(text: str) -> bool:
@@ -179,6 +182,9 @@ def _ip_findings(q: str) -> tuple[list[Any], bool]:
             ips.append(ipaddress.ip_address(m.group(0)))
         except ValueError:
             malformed = True  # short forms (10.1), leading zeros (010.0.0.5), out-of-range octets
+    for m in _DOTTED_RE.finditer(q):  # hex octets (0x0a.0.0.5) resolve as IPs in many resolvers
+        if any(_HEX_LABEL.fullmatch(label) for label in m.group(0).split(".")):
+            malformed = True
     for m in _IPV6_RE.finditer(q):
         try:
             ips.append(ipaddress.ip_address(m.group(0)))

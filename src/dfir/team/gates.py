@@ -17,7 +17,7 @@ from dfir.team.deliberation import DebateOutcome
 from dfir.team.env import TeamEnv
 from dfir.team.parse import parse_json_object
 from dfir.team.records import Task
-from dfir.team.roles import ROLES
+from dfir.team.roles import OTHER, ROLES, family_of
 
 PHASES = ("identification", "preservation", "examination", "analysis", "reporting")
 
@@ -137,7 +137,8 @@ def _unexamined_evidence(env: TeamEnv, inp: GateInput) -> list[Issue]:
     seen = {s.evidence_id for s in inp.step_records}
     return [Issue("unexamined_evidence", "high", f"{i.evidence_id}: no processing step ran")
             for i in inp.manifest.items
-            if i.status not in ("unsupported", "encrypted", "merged") and i.evidence_id not in seen]
+            if i.status not in ("unsupported", "encrypted", "merged", "attached", "listed", "unpacked")
+            and i.evidence_id not in seen]
 
 
 def _no_events(env: TeamEnv, inp: GateInput) -> list[Issue]:
@@ -167,14 +168,15 @@ def _untested_hypotheses(env: TeamEnv, inp: GateInput) -> list[Issue]:
 
 
 def _families_without_work(env: TeamEnv, inp: GateInput) -> list[Issue]:
-    fams = [r[0] for r in env.con.execute(
-        "SELECT DISTINCT family FROM events WHERE family IS NOT NULL ORDER BY family").fetchall()]
+    # NULL, 'other' and unknown families are all analysed by the catch-all specialist-other
+    fams = sorted({family_of(r[0]) for r in env.con.execute("SELECT DISTINCT family FROM events").fetchall()})
     issues = []
     for fam in fams:
         role = f"specialist-{fam}"
         if not env.board.list(status="done", role=role):
+            what = "uncategorised or unknown-family data" if fam == OTHER else f"family {fam}"
             issues.append(Issue("families_without_work", "medium",
-                                f"family {fam} has events but {role} completed no task"))
+                                f"{what} has events but {role} completed no task"))
     return issues
 
 

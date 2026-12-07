@@ -82,6 +82,28 @@ def test_specialist_search_family_scoped(con, ctx):
     assert "(6 rows)" in _call(lead, "search", text="WS01").content
 
 
+def test_proposal_without_debate_is_never_verified(con, ctx):
+    """A hard-killed run leaves its proposals 'unreviewed': the verifier promotes none of them."""
+    from dfir.verify.deterministic import verify_findings
+    box = _box(con, ctx, specialist("eventlogs"), "specialist-eventlogs-1")
+    _call(box, "propose_finding", title="Odd event", severity="low", confidence="low",
+          narrative="Something happened.", event_ids=[1])
+    assert con.execute("SELECT count(*) FROM findings WHERE status = 'draft'").fetchone()[0] == 0
+    assert verify_findings(con).verified == 0
+    assert con.execute("SELECT status FROM findings").fetchone()[0] == "unreviewed"
+
+
+def test_specialist_other_scoped_to_uncategorised(con, ctx):
+    con.execute("UPDATE events SET family = NULL WHERE id = 1")
+    con.execute("UPDATE events SET family = 'mystery' WHERE id = 4")
+    box = _box(con, ctx, specialist("other"), "specialist-other-1")
+    r = _call(box, "search", text="WS01").content
+    assert "(2 rows)" in r and "event 0 on WS01" in r and "event 3 on WS01" in r
+    t = _call(box, "timeline", around="2024-03-01T10:03:00Z", minutes=60).content
+    assert "(2 rows)" in t and "event 1 on WS01" not in t
+    assert "(0 rows)" in _call(box, "search", text="nothing like this").content
+
+
 def test_outputs_wrapped_except_skills(con, ctx):
     box = _box(con, ctx, specialist("eventlogs"), "specialist-eventlogs-1")
     assert _call(box, "sql", query="SELECT 1 AS x").content.startswith("<evidence_data")
@@ -108,8 +130,9 @@ def test_propose_finding_records_instance_and_skills(con, ctx):
     r = _call(box, "propose_finding", title="Odd event", severity="low", confidence="low",
               narrative="Something happened.", event_ids=[1])
     assert not r.is_error
-    row = con.execute("SELECT id, agent, status FROM findings").fetchone()
-    assert row[1:] == ("specialist-eventlogs-1", "draft")
+    row = con.execute("SELECT id, agent, status, verify_note FROM findings").fetchone()
+    # fail closed: a proposal is never a draft until a debate supports it
+    assert row[1:] == ("specialist-eventlogs-1", "unreviewed", "awaiting team debate")
     assert box.proposed_findings == [row[0]]
     note = ctx.records.notes("finding_proposed")[0]
     assert note["finding_id"] == row[0] and note["skills_used"] == ["writing-findings"]

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from dfir.activity import describe_file, new_run_id
-from dfir.agents.lead import PREFACE, _c, _evidence, _fence, _overview, _processing
+from dfir.agents.lead import PREFACE, _c, _evidence, _existing_findings, _fence, _overview, _processing
 from dfir.agents.loop import AgentResult
 from dfir.agents.tools import _table, _wrap
 from dfir.case import Case
@@ -23,17 +23,17 @@ from dfir.settings import Settings
 from dfir.team.board import BoardError, TaskBoard
 from dfir.team.budget import Budget
 from dfir.team.config import TeamSettings
-from dfir.team.deliberation import (DebateOutcome, _outcomes_table, case_conference, planning_meeting,
-                                    proposal_from_db, run_debate)
+from dfir.team.deliberation import (DebateOutcome, _outcomes_table, case_conference, existing_findings_block,
+                                    planning_meeting, proposal_from_db, run_debate)
 from dfir.team.env import RoleRun, TeamEnv
 from dfir.team.gates import GateInput, GateResult, _one, _parse_decisions, _tail, run_gate
 from dfir.team.models import TeamModels
 from dfir.team.parse import parse_json_object
 from dfir.team.records import Task, TeamRecords
 from dfir.team.research import ResearchGate, case_entities
-from dfir.team.roles import plan_roster
+from dfir.team.roles import OTHER, family_of, plan_roster
 from dfir.team.skills import SkillLibrary
-from dfir.team.toolbox import TeamContext
+from dfir.team.toolbox import AWAITING_DEBATE, TeamContext
 
 UNAVAILABLE = "not available in this version"
 COST = "cost limit reached"
@@ -92,22 +92,28 @@ class _LeadWatch:
 
 # ------------------------------------------------------------ orchestrator
 
-def _task_text(t: Task, brief: str, hypotheses: list[str]) -> str:
+def _task_text(t: Task, brief: str, hypotheses: list[str], existing: str) -> str:
+    """A dispatched task's first message. The title and detail may come from any role (a proposal
+    the Lead accepted, an Auditor rework task), so they are wrapped as untrusted text."""
     hyp = "\n".join(hypotheses) or "(none)"
-    return (f"Task {t.id} from the Lead: {t.title}\n\n{t.detail}\n\n"
-            "## Case brief\n" + (_fence(brief) if brief.strip() else "(no brief)")
+    return (f"Task {t.id} from {_c(t.created_by)}:\n"
+            + _wrap("task", f"{t.title}\n\n{t.detail}")
+            + "\n\n## Case brief\n" + (_fence(brief) if brief.strip() else "(no brief)")
             + "\n\n## Hypotheses\n" + _fence(hyp)
+            + "\n\n" + PREFACE + "\n\n" + existing_findings_block(existing)
             + "\n\nWork through your tools. Propose findings with propose_finding (cite only event ids "
-              "from tool output) and follow-up work with propose_task. End with a short summary of "
-              "what you did and found.")
+              "from tool output) and follow-up work with propose_task. Do not propose a finding that "
+              "repeats an existing one. End with a short summary of what you did and found.")
 
 
 class _Run:
     def __init__(self, env: TeamEnv, manifest: Manifest, step_records: list[StepRecord], brief: str,
-                 lessons_dir: Path | None, first_new_finding: int):
+                 lessons_dir: Path | None, first_new_finding: int, existing: str = "(none yet)"):
         self.env, self.manifest = env, manifest
         self.first_new_finding = first_new_finding  # findings with id >= this were created by this run
         self.step_records, self.brief, self.lessons_dir = step_records, brief, lessons_dir
+        self.existing = existing  # earlier runs' non-rejected findings, shown so they are not re-proposed
+        self.story = ""
         self.hypotheses: list[str] = []
         self.outcomes: list[DebateOutcome] = []
         self.proposed: list[int] = []
@@ -159,7 +165,7 @@ class _Run:
             return
         env.board.start(task.id)
         self.round_tasks.append(task.id)
-        run = env.run_role(role, _task_text(task, self.brief, self.hypotheses))
+        run = env.run_role(role, _task_text(task, self.brief, self.hypotheses, self.existing))
         try:
             self.debate_proposals(run)
         finally:
@@ -201,7 +207,7 @@ class _Run:
         if not env.budget_ok():
             env.records.note("planning_skipped", reason=COST)
             return
-        plan = planning_meeting(env, self.brief, env.ctx.overview)
+        plan = planning_meeting(env, self.brief, env.ctx.overview, self.existing)
         self.hypotheses = list(plan.hypotheses)
 
     def lead_review(self, n: int) -> bool:
@@ -269,7 +275,8 @@ class _Run:
     def correlation(self) -> None:
         env = self.env
         ca = env.role("correlation_analyst")
-        fams = {o.family for o in self.outcomes if o.outcome == "supported" and o.family}
+        # specialist-other's findings have no reliable family: they never make a correlation (see plan_roster)
+        fams = {o.family for o in self.outcomes if o.outcome == "supported" and o.family and o.family != OTHER}
         if ca is None or len(fams) < 2 or not env.budget_ok():
             return
         supported = [o for o in self.outcomes if o.outcome == "supported"]
@@ -284,42 +291,41 @@ class _Run:
         if not self.env.budget_ok():
             self.env.records.note("conference_skipped", reason=COST)
             return
-        case_conference(self.env, self.outcomes)
+        self.story = case_conference(self.env, self.outcomes).story
 
     def executive_summary(self) -> str:
+        """Design §11.5: contested findings are never in the executive summary; the Lead sees only
+        the supported ones (contested findings have their own summary section)."""
         env = self.env
         lead = env.role("lead")
         if lead is None or not env.budget_ok():
             return ""
         sup = [(f"F{o.finding_id}", o.title, o.confidence, o.basis) for o in self.outcomes
                if o.outcome == "supported"]
-        con = [(f"F{o.finding_id}", o.title, o.basis) for o in self.outcomes if o.outcome == "contested"]
-        refuted = sum(1 for o in self.outcomes if o.outcome in ("refuted", "rejected"))
         prompt = "\n\n".join([
             "Executive summary: write the executive summary of the case for the report, from the team's "
-            "decided findings below only. State what happened, how confident the team is, and what stays "
-            "contested. Plain prose, no JSON.",
+            "supported findings below only. State what happened and how confident the team is. Findings "
+            "that were contested, refuted or rejected are reported elsewhere: do not mention them. "
+            "Plain prose, no JSON.",
             "## Case brief\n" + (_fence(self.brief) if self.brief.strip() else "(no brief)"),
             PREFACE,
             "## Supported findings\n" + _wrap("supported", _table(["finding", "title", "confidence", "basis"],
                                                                   sup)),
-            "## Contested findings\n" + _wrap("contested", _table(["finding", "title", "basis"], con)),
-            f"Refuted or rejected findings: {refuted}",
         ])
         _, text = env.ask(lead, prompt)
         return text.strip()
 
     # ---------------------------------------------------------------- end
     def sweep_undebated(self) -> None:
-        """Every draft this run created that no debate supported becomes 'unreviewed', so the
-        deterministic verifier cannot promote it into the report. This includes drafts proposed
+        """Proposals are written 'unreviewed' ("awaiting team debate") and only a supporting debate
+        makes them 'draft', so the verifier never promotes an undebated proposal even when this
+        sweep does not run (a killed run). The sweep gives each of this run's proposals that no
+        debate decided its reason, for the summary and the records. This includes proposals made
         outside a dispatched task (a witness or proposer-answer run inside a debate)."""
-        supported = {o.finding_id for o in self.outcomes if o.outcome == "supported"}
-        rows = self.env.con.execute("SELECT id, title FROM findings WHERE status = 'draft' AND id >= ? "
-                                    "ORDER BY id", [self.first_new_finding]).fetchall()
+        rows = self.env.con.execute("SELECT id, title FROM findings WHERE status = 'unreviewed' "
+                                    "AND verify_note = ? AND id >= ? ORDER BY id",
+                                    [AWAITING_DEBATE, self.first_new_finding]).fetchall()
         for fid, title in rows:
-            if fid in supported:
-                continue
             if fid in self.undebated:
                 reason = self.undebated[fid]
             elif fid in self.proposed:
@@ -330,6 +336,17 @@ class _Run:
                                  [f"not debated: {reason}", fid])
             self.env.records.note("finding_unreviewed", finding_id=fid, reason=reason)
             self.unreviewed.append((fid, title or "", reason))
+
+    def undecided_tasks(self) -> None:
+        """Proposed tasks no one decided (the loop ended before a Lead review saw them)."""
+        left = self.env.board.list(status="proposed")
+        if left:
+            self.env.notes.append(f"{len(left)} proposed task(s) never decided: " + "; ".join(
+                f"{t.id} (for {t.assigned_role}, by {t.created_by}): {_one(t.title, 120)}" for t in left))
+
+    def spend(self) -> None:
+        self.env.records.note("spend", per_instance=self.env.budget.per_instance(),
+                              totals=self.env.budget.totals())
 
     def role_failures(self) -> None:
         for n in self.env.records.notes("role_run"):
@@ -362,10 +379,25 @@ def _rel(case: Case, p: Path) -> str:
         return _c(p)
 
 
+def _spend_by_role(per_instance: dict[str, dict]) -> dict[str, tuple[int, int, float, bool]]:
+    """role -> (calls, tokens, usd, priced), from instance ids like ``specialist-edr-2``."""
+    out: dict[str, list] = {}
+    for inst, rec in sorted(per_instance.items()):
+        role = inst.rsplit("-", 1)[0] if re.search(r"-\d+$", inst) else inst
+        agg = out.setdefault(role, [0, 0, 0.0, False])
+        agg[0] += 1
+        agg[1] += int(rec.get("tokens") or 0)
+        agg[2] += float(rec.get("usd") or 0.0)
+        agg[3] = agg[3] or bool(rec.get("priced"))
+    return {k: (v[0], v[1], v[2], v[3]) for k, v in out.items()}
+
+
 def _render(r: _Run, exec_text: str) -> str:
     env = r.env
     out = ["# Team summary", "", "## Executive summary", ""]
     out += [_fence(exec_text) if exec_text else "_No executive summary was produced by the Lead._", ""]
+    out += ["## Case story", "", "The Lead's cross-family story from the case conference.", ""]
+    out += [_fence(r.story.strip()) if r.story.strip() else "_No case story was produced._", ""]
 
     out += ["## Team", "", "Roster: " + ", ".join(x.name for x in env.roster), ""]
     runs = env.records.notes("role_run")
@@ -417,6 +449,12 @@ def _render(r: _Run, exec_text: str) -> str:
     usd = f"${t['usd']:.2f}" if t["priced"] else "not priced (no model prices configured)"
     out += ["## Spend", "", f"- Tokens: {t['tokens']} (limit {env.team.token_limit})",
             f"- Cost: {usd} (limit ${env.team.cost_limit_usd:.2f})", ""]
+    per_role = _spend_by_role(env.budget.per_instance())
+    if per_role:
+        out += ["| role | calls | tokens | cost |", "|---|---|---|---|"]
+        out += [f"| {_c(role)} | {n} | {tok} | {f'${usd_:.2f}' if priced else '-'} |"
+                for role, (n, tok, usd_, priced) in per_role.items()]
+        out.append("")
 
     out += ["## Limitations", ""]
     out += [_fence("\n".join(f"- {n}" for n in env.notes)) if env.notes else "None.", ""]
@@ -433,8 +471,11 @@ def run_team(case: Case, manifest: Manifest, step_records: list[StepRecord], con
     team_dir = case.agents_dir / "team" / run_id
     records = TeamRecords(team_dir / "records", activity)
     first_new = 1 + (con.execute("SELECT coalesce(max(id), 0) FROM findings").fetchone()[0] or 0)
-    counts = {f: n for f, n in con.execute(
-        "SELECT family, count(*) FROM events GROUP BY family").fetchall() if f}
+    existing = _existing_findings(con)  # before this run proposes anything
+    counts: dict[str, int] = {}
+    for f, n in con.execute("SELECT family, count(*) FROM events GROUP BY family").fetchall():
+        key = family_of(f)  # NULL, 'other' and unknown families: specialist-other
+        counts[key] = counts.get(key, 0) + int(n)
     roster = plan_roster(counts)
     records.note("roster", run_id=run_id, roles=[r.name for r in roster], family_counts=counts)
     skills = SkillLibrary.load(team.skills_dir)
@@ -452,7 +493,7 @@ def run_team(case: Case, manifest: Manifest, step_records: list[StepRecord], con
         records.note("skill_problem", problem=p)
         env.notes.append(f"skill problem: {p}")
 
-    r = _Run(env, manifest, step_records, case.brief(), lessons_dir, first_new)
+    r = _Run(env, manifest, step_records, case.brief(), lessons_dir, first_new, existing)
     exec_text = ""
     try:
         r.phase("identification", r.identification)
@@ -468,6 +509,8 @@ def run_team(case: Case, manifest: Manifest, step_records: list[StepRecord], con
     finally:  # no draft of this run may stay undebated, whatever happened above
         r.phase("unreviewed sweep", r.sweep_undebated)
     r.role_failures()
+    r.undecided_tasks()
+    r.phase("spend record", r.spend)
     if env.budget.exhausted():
         env.budget_ok()  # records the "cost limit reached" limitation
 

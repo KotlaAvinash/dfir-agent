@@ -200,6 +200,20 @@ def test_fix4_obfuscated_ips(ents):
     assert ok("T1059.001 and 4624", "A", ents)
 
 
+def test_ideographic_and_fullwidth_dots_are_dots(ents):
+    for dot in ("。", "．", "｡"):
+        assert not ok(f"WS01{dot}corp{dot}example", "B", ents), repr(dot)  # case host
+        assert not ok(f"evil{dot}example{dot}org", "A", ents), repr(dot)   # a domain under A
+        assert not ok(f"10{dot}0{dot}0{dot}5", "B", ents), repr(dot)       # a private IP
+
+
+def test_hex_label_in_dotted_token_is_malformed_ip(ents):
+    for q in ("0x0a.0.0.5", "10.0x0.0.5", "0xc0.0xa8.1.1", "0x0A.0.0.5 malware"):
+        v = check_query(q, "B", ents)
+        assert not v.allowed and "malformed" in v.reason, q
+    assert ok("T1059.001 and 4624", "B", ents)
+
+
 def test_fix5_ip_stored_as_host_has_no_suffixes(con):
     con.execute("INSERT INTO entities(kind, value) VALUES ('host','10.20.30.40')")
     e = case_entities(con)

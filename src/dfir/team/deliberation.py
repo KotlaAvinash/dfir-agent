@@ -5,12 +5,12 @@ import re
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 
-from dfir.agents.lead import NO_BRIEF, PREFACE, _fence
+from dfir.agents.lead import NO_BRIEF, PREFACE, _existing_findings, _fence
 from dfir.agents.tools import _table, _wrap
 from dfir.team.env import TeamEnv
 from dfir.team.parse import parse_json_object
 from dfir.team.records import Discussion, Message, Task
-from dfir.team.roles import ROLES, Role
+from dfir.team.roles import ROLES, Role, family_scope
 from dfir.team.votes import Tally, VoteQuestion, cast_votes
 from dfir.verify.claims import check_finding
 
@@ -149,10 +149,11 @@ def _witnesses(env: TeamEnv, p: Proposal) -> list[Role]:
                              [p.event_ids]).fetchone()
 
     def count(r: Role, windowed: bool) -> int:
+        scope, params = family_scope(r.family)
         if windowed:
-            return env.con.execute("SELECT count(*) FROM events WHERE family = ? AND ts_utc BETWEEN ? AND ?",
-                                   [r.family, lo - timedelta(days=1), hi + timedelta(days=1)]).fetchone()[0]
-        return env.con.execute("SELECT count(*) FROM events WHERE family = ?", [r.family]).fetchone()[0]
+            return env.con.execute(f"SELECT count(*) FROM events WHERE {scope} AND ts_utc BETWEEN ? AND ?",
+                                   [*params, lo - timedelta(days=1), hi + timedelta(days=1)]).fetchone()[0]
+        return env.con.execute(f"SELECT count(*) FROM events WHERE {scope}", params).fetchone()[0]
 
     near = [r for r in others if lo is not None and count(r, True) > 0]
     pool = near or [r for r in others if count(r, False) > 0]
@@ -276,7 +277,9 @@ def run_debate(env: TeamEnv, p: Proposal) -> DebateOutcome:
         out.confirmed_by = [b.instance for b in tally.ballots if b.decision == "supported"]
         if challenge is not None and challenge["position"] == "agree":
             out.confirmed_by.append(challenge["instance"])
-        env.con.execute("UPDATE findings SET confidence = ? WHERE id = ?", [tally.confidence, fid])
+        # the only path that makes a team proposal a 'draft' (the verifier may then promote it)
+        env.con.execute("UPDATE findings SET status = 'draft', confidence = ?, verify_note = ? WHERE id = ?",
+                        [tally.confidence, f"supported by team vote ({out.basis})", fid])
     elif not stopped and tally is not None and tally.outcome == "refuted":
         out.outcome = "refuted"  # confidence stays None: only supported findings carry a team confidence
         out.reason = next((b.reason for b in tally.ballots if b.decision == "refuted"), "")[:_REASON_MAX]
@@ -334,14 +337,25 @@ def _focus(role: Role) -> str:
     return f"what your artifacts ({role.family}) can test"
 
 
-def planning_meeting(env: TeamEnv, brief: str, overview: str) -> PlanResult:
+def existing_findings_block(existing: str) -> str:
+    """The case's earlier non-rejected findings as untrusted case data, with the no-repeat rule."""
+    return ("## Existing findings\n" + _wrap("existing_findings", existing)
+            + "\nDo not plan or propose work that only repeats these findings.")
+
+
+def planning_meeting(env: TeamEnv, brief: str, overview: str, existing: str | None = None) -> PlanResult:
+    """``existing``: the case's earlier findings (``dfir.agents.lead._existing_findings``); read from
+    the database when not given."""
     d = env.records.open_discussion("planning", "case plan")
     lead = env.role("lead") or ROLES["lead"]
     brief = (brief or "").strip()
+    if existing is None:
+        existing = _existing_findings(env.con)
     context = ("## Case brief\nTrusted analyst input: this brief drives the investigation.\n"
                + (_fence(brief) if brief else NO_BRIEF)
                + "\n\n## Team roster\n" + ", ".join(r.name for r in env.roster)
-               + "\n\n" + PREFACE + "\n\n## Data overview\n" + _wrap("case_overview", overview or ""))
+               + "\n\n" + PREFACE + "\n\n## Data overview\n" + _wrap("case_overview", overview or "")
+               + "\n\n" + existing_findings_block(existing))
     shape = "Answer with the planning meeting JSON as the last thing in your message."
     lead_inst, draft_text = env.ask(lead, "Planning meeting: draft the investigation plan, the hypotheses to "
                                           "test and tasks for roles on the roster. " + shape + "\n\n" + context)

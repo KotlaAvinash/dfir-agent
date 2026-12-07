@@ -21,12 +21,23 @@ from dfir.team.roles import Role, load_prompt
 from dfir.team.toolbox import TeamContext, TeamToolBox
 
 
+NO_TOOLS = "In this message you have no tools: answer in text only."
+
+
+@dataclass
+class _NoToolBox:
+    """Stands in for the toolbox of a role run that failed before its toolbox was built."""
+    skills_used: list[str] = field(default_factory=list)
+    proposed_findings: list[int] = field(default_factory=list)
+    proposed_tasks: list[str] = field(default_factory=list)
+
+
 @dataclass
 class RoleRun:
     instance: str
     role: Role
     result: AgentResult
-    toolbox: TeamToolBox
+    toolbox: TeamToolBox | _NoToolBox
 
 
 @dataclass
@@ -73,12 +84,23 @@ class TeamEnv:
             self.activity.event("analysis", "artifact_written", "system:team", "transcripts", outputs=outs)
         return outs
 
+    def _case_rel(self, p: Path | None) -> str | None:
+        """A written transcript's path relative to the case folder (None when not written)."""
+        if p is None or not p.is_file():
+            return None
+        try:
+            return p.resolve().relative_to(self.case.dir.resolve()).as_posix()
+        except ValueError:
+            return str(p)
+
     def run_role(self, role: Role, task_text: str, *, max_steps: int | None = None) -> RoleRun:
         instance = self.records.next_instance(role.name)
-        toolbox = TeamToolBox(self.con, self.settings, role, instance, self.ctx,
-                              round=self.round, activity=self.activity)
-        transcript = self._transcript(instance)
-        try:
+        toolbox: TeamToolBox | _NoToolBox = _NoToolBox()
+        transcript: Path | None = None
+        try:  # a failure building the toolbox or transcript is a failed run, never an exception
+            toolbox = TeamToolBox(self.con, self.settings, role, instance, self.ctx,
+                                  round=self.round, activity=self.activity)
+            transcript = self._transcript(instance)
             model = MeteredModel(self.models.model(role.name), self.budget, instance)
             system = (load_prompt(role) + "\n\n# Skills you can load\n"
                       + self.ctx.skills.catalog(role.name, role.family) + "\n\n" + _schema(self.con))
@@ -92,25 +114,25 @@ class TeamEnv:
         self.records.note("role_run", instance=instance, role=role.name, status=result.status,
                           steps=result.steps, error=result.error, skills_used=list(toolbox.skills_used),
                           proposed_findings=list(toolbox.proposed_findings),
-                          transcript=str(transcript) if transcript.is_file() else None)
+                          transcript=self._case_rel(transcript))
         return RoleRun(instance, role, result, toolbox)
 
     def ask(self, role: Role, prompt: str, *, system: str | None = None) -> tuple[str, str]:
         instance = self.records.next_instance(role.name)
         path = self._transcript(instance)
 
-        def log(direction: str, text: str) -> None:
+        def log(direction: str, text: str, **extra) -> None:
             with path.open("a", encoding="utf-8", newline="\n") as fh:
-                fh.write(json.dumps({"direction": direction, "text": text}, ensure_ascii=False) + "\n")
+                fh.write(json.dumps({"direction": direction, "text": text, **extra}, ensure_ascii=False) + "\n")
 
         text = ""
         error = ""
         try:
             model = MeteredModel(self.models.model(role.name), self.budget, instance)
-            conv = model.start(system or load_prompt(role), [])
+            conv = model.start((system or load_prompt(role)) + "\n\n" + NO_TOOLS, [])
             log("user", prompt)
             turn = conv.step(user_text=prompt)
-            log("assistant", turn.text)
+            log("assistant", turn.text, model=conv.model_name or model.name, usage=dict(turn.usage or {}))
             if turn.stop == "refusal":
                 error = "model refused the request"
             else:

@@ -40,6 +40,8 @@ class TeamSettings:
         for k in _INT_KEYS:
             if k in raw:
                 raw[k] = _pos_int(f"team.{k}", raw[k])
+        if raw.get("votes", 3) < 3:  # a majority of independent votes needs at least three
+            raise ValueError(f"settings: team.votes must be an integer >= 3, not {raw['votes']!r}")
         if "cost_limit_usd" in raw:
             v = raw["cost_limit_usd"]
             if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:

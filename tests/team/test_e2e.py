@@ -48,7 +48,8 @@ def test_e2e_garbage_everywhere_never_raises(case, con, tmp_path):
     decisions = [d for d in _rec(case, "decisions") if d["subject"] == "F1"]
     assert len(decisions) == 1 and decisions[0]["decision"]["outcome"] == "contested"
     assert _status(con, 1)[0] == "contested"
-    assert all(v["decision"] is None for v in _rec(case, "votes"))
+    votes = _rec(case, "votes")
+    assert votes and all(v["decision"] is None for v in votes)
     assert _summary_path(case).read_text(encoding="utf-8") == res.final_text
     assert "## Contested findings" in res.final_text and "F1" in res.final_text
 
@@ -92,7 +93,8 @@ def test_e2e_research_lookup_blocked_for_case_host(case, con):
     base = _model(lead=lead)
 
     def fn(state):
-        if _first(state).startswith("Role: Researcher") and state.step == 1                 and (state.user_text or "").startswith("Task "):
+        if (_first(state).startswith("Role: Researcher") and state.step == 1
+                and (state.user_text or "").startswith("Task ")):
             return _t("", [ToolCall("w1", "web_lookup", {"query": "ws01 malware"})])
         return base.fn(state)
     models = _models(FunctionModel(fn))
@@ -130,15 +132,21 @@ def test_e2e_records_reconstruct_the_run(case, con, tmp_path):
             assert len([v for v in votes if v["discussion_id"] == did]) >= n_votes
         else:
             assert body["outcome"] == "rejected" and body["reason"]
-    for n in (x for x in _lines(rec / "events.jsonl") if x["kind"] == "role_run"):
-        assert n["transcript"] and Path(n["transcript"]).is_file()
-        assert Path(n["transcript"]).parent == run
+    role_runs = [x for x in _lines(rec / "events.jsonl") if x["kind"] == "role_run"]
+    assert role_runs
+    for n in role_runs:
+        assert n["transcript"] and not Path(n["transcript"]).is_absolute()  # relative to the case folder
+        assert (case.dir / n["transcript"]).is_file()
+        assert (case.dir / n["transcript"]).parent == run
     voters = {v["instance"] for v in votes}
     assert voters and all((run / f"{i}.jsonl").is_file() for i in voters)
 
 
 def test_e2e_no_network(case, con, tmp_path, monkeypatch):
+    attempts = []
+
     def refuse(*a, **k):
+        attempts.append(a[1:])
         raise OSError("network access is not allowed in tests")
     monkeypatch.setattr(socket.socket, "connect", refuse)
     monkeypatch.setattr(socket.socket, "connect_ex", refuse)
@@ -146,3 +154,4 @@ def test_e2e_no_network(case, con, tmp_path, monkeypatch):
                    lessons_dir=tmp_path / "lessons")
     assert res.status == "done", res
     assert _status(con, 1)[:2] == ("draft", "high")
+    assert attempts == []

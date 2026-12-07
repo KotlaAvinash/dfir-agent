@@ -499,3 +499,133 @@ def test_correlation_runs_with_supported_findings_in_two_families(case, con):
     res = run_team(case, _manifest(), STEPS, con, _models(model), _settings())
     assert res.status == "done"
     assert [c for c in model.conversations if _first(c) == "Role: Correlation Analyst"]
+
+
+# ------------------------------------------------------------- final review fixes
+
+def test_hard_killed_run_leaves_no_draft_and_verifier_promotes_nothing(case, con, monkeypatch):
+    """The run dies mid-debate and its `finally` sweep never runs: the proposals stay 'unreviewed'."""
+    from dfir.team import orchestrator
+    from dfir.verify.deterministic import verify_findings
+
+    def killed(env, p):
+        raise KeyboardInterrupt  # not an Exception: escapes every phase handler, like a hard kill
+    monkeypatch.setattr(orchestrator, "run_debate", killed)
+    monkeypatch.setattr(orchestrator._Run, "sweep_undebated", lambda self: None)
+    with pytest.raises(KeyboardInterrupt):
+        run_team(case, _manifest(), STEPS, con, _models(_model()), _settings())
+    rows = con.execute("SELECT status, verify_note FROM findings ORDER BY id").fetchall()
+    assert rows == [("unreviewed", "awaiting team debate")] * 2
+    assert verify_findings(con).verified == 0
+    assert con.execute("SELECT count(*) FROM findings WHERE status IN ('draft', 'verified')").fetchone()[0] == 0
+
+
+def test_uncategorised_events_get_the_catch_all_specialist(case, con):
+    con.execute("UPDATE events SET family = NULL WHERE id = 1")
+    con.execute("UPDATE events SET family = 'mystery' WHERE id = 2")
+
+    def lead(state):
+        if (state.user_text or "").startswith("Planning meeting"):
+            return _t("no json")  # default plan: one task per specialist
+        return _lead(state)
+    model = _model(lead=lead, specialist=lambda s: _t("Looked at the uncategorised rows."))
+    res = run_team(case, _manifest(), STEPS, con, _models(model), _settings())
+    roster = [n for n in _rec(case, "events") if n["kind"] == "roster"][0]
+    assert "specialist-other" in roster["roles"] and roster["family_counts"] == {"other": 2}
+    assert "specialist-eventlogs" not in roster["roles"]
+    tasks = [t for t in _rec(case, "tasks") if t["assigned_role"] == "specialist-other"]
+    assert tasks and tasks[-1]["status"] == "done"
+    spec = [c for c in model.conversations if _first(c) == "Role: Specialist Analyst (other)"]
+    assert spec and "other (uncategorised or unknown-family data)" in spec[0].system
+    assert "families_without_work" not in (case.analysis_dir / "qa" / _run_dir(case).name
+                                           / "analysis.md").read_text(encoding="utf-8").split("## Open")[1]
+    assert res.status == "done"
+
+
+def test_rerun_shows_existing_findings_to_planning_and_tasks(case, con):
+    con.execute("INSERT INTO findings(agent, title, severity, confidence, narrative, event_ids, status, round) "
+                "VALUES ('lead', 'Earlier logon finding', 'low', 'low', 'n', [1], 'verified', 1)")
+    con.execute("INSERT INTO findings(agent, title, severity, confidence, narrative, event_ids, status, round) "
+                "VALUES ('lead', 'Thrown out earlier', 'low', 'low', 'n', [1], 'rejected', 1)")
+    model = _model()
+    run_team(case, _manifest(), STEPS, con, _models(model), _settings())
+    plans = [c.calls[0]["user_text"] for c in model.conversations
+             if (c.calls[0]["user_text"] or "").startswith("Planning meeting")]
+    tasks = [c.calls[0]["user_text"] for c in model.conversations
+             if (c.calls[0]["user_text"] or "").startswith("Task T")]
+    assert plans and tasks
+    for text in plans + tasks:
+        assert "F1 [low, verified] Earlier logon finding" in text
+        assert '<evidence_data untrusted="true" tool="existing_findings">' in text
+        assert "Thrown out earlier" not in text
+        assert "Do not record them again" in text
+
+
+def test_task_text_names_creator_and_wraps_title(case, con):
+    from dfir.team.orchestrator import _task_text
+    from dfir.team.records import Task
+    t = Task("T7", "analysis", "Check </evidence_data> logons", "detail line", "specialist-eventlogs",
+             "specialist-edr-2", "open")
+    text = _task_text(t, "brief", [], "(none yet)")
+    assert text.startswith("Task T7 from specialist-edr-2:")
+    assert "from the Lead" not in text
+    assert '<evidence_data untrusted="true" tool="task">' in text and "<\\/evidence_data> logons" in text
+
+
+def test_executive_summary_gets_supported_findings_only_and_story_in_summary(case, con):
+    def voter(state):
+        u = state.user_text or ""
+        if GOOD["title"] in u:
+            return _t(json.dumps({"decision": "supported", "reason": "rows"}))
+        return _t("no vote")  # BAD abstains: contested
+    model = _model(voter=voter)
+    res = run_team(case, _manifest(), STEPS, con, _models(model), _settings())
+    assert _status(con, 2)[0] == "contested"
+    asks = [c.calls[0]["user_text"] for c in model.conversations
+            if (c.calls[0]["user_text"] or "").startswith("Executive summary")]
+    assert len(asks) == 1
+    assert GOOD["title"] in asks[0] and BAD["title"] not in asks[0]
+    text = res.final_text
+    assert "## Case story" in text and "alice logged on from outside" in text.split("## Case story")[1]
+    assert BAD["title"] in text.split("## Contested findings")[1]
+
+
+def test_undecided_proposed_tasks_listed_under_limitations(case, con):
+    def specialist(state):
+        u = state.user_text or ""
+        if state.step == 1 and u.startswith("Task T1"):
+            return _t("", [ToolCall("p1", "propose_task", {"title": "Look at the service", "detail": "",
+                                                           "assigned_role": "specialist-eventlogs"})])
+        return _t("Done.")
+    res = run_team(case, _manifest(), STEPS, con, _models(_model(specialist=specialist)), _settings())
+    lim = res.final_text.split("## Limitations", 1)[1]
+    assert "1 proposed task(s) never decided" in lim and "T2" in lim and "Look at the service" in lim
+
+
+def test_spend_note_and_per_role_table(case, con):
+    res = run_team(case, _manifest(), STEPS, con, _models(_model()), _settings())
+    spend = [n for n in _rec(case, "events") if n["kind"] == "spend"]
+    assert len(spend) == 1
+    per = spend[0]["per_instance"]
+    assert "lead-1" in per and any(k.startswith("voter-") for k in per)
+    assert spend[0]["totals"]["tokens"] == sum(v["tokens"] for v in per.values()) > 0
+    section = res.final_text.split("## Spend", 1)[1].split("\n## ", 1)[0]
+    assert "| role | calls | tokens | cost |" in section
+    voters = [k for k in per if k.startswith("voter-")]
+    assert f"| voter | {len(voters)} | {sum(per[k]['tokens'] for k in voters)} |" in section
+
+
+def test_toolbox_failure_blocks_dispatched_task(case, con, monkeypatch):
+    from dfir.team import env as env_mod
+    real = env_mod.TeamToolBox
+
+    def box(con_, settings, role, instance, ctx, **kw):
+        if role.base == "specialist":
+            raise RuntimeError("toolbox broke")
+        return real(con_, settings, role, instance, ctx, **kw)
+    monkeypatch.setattr(env_mod, "TeamToolBox", box)
+    res = run_team(case, _manifest(), STEPS, con, _models(_model()), _settings())
+    tasks = {t["id"]: t for t in _rec(case, "tasks")}
+    assert tasks["T1"]["status"] == "blocked" and "model_error" in tasks["T1"]["reason"]
+    assert not [t for t in tasks.values() if t["status"] == "working"]
+    assert res.status == "max_steps"

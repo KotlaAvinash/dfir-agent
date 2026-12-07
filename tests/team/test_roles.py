@@ -5,7 +5,8 @@ import re
 import pytest
 
 from dfir.team.roles import (
-    FAMILIES, ROLES, load_prompt, load_voter_prompt, plan_roster, role_by_name, specialist,
+    FAMILIES, OTHER, ROLES, family_scope, load_prompt, load_voter_prompt, plan_roster, role_by_name,
+    specialist,
 )
 
 ALWAYS = {"lead", "evidence_officer", "examiner", "researcher", "reviewer",
@@ -21,8 +22,13 @@ def test_ten_roles_defined():
 
 
 def test_plan_roster_from_families():
-    names = {r.name for r in plan_roster({"eventlogs": 5, "browser": 0, "other": 9})}
+    names = {r.name for r in plan_roster({"eventlogs": 5, "browser": 0, "other": 0})}
     assert names == ALWAYS | {"specialist-eventlogs"}
+    # uncategorised data gets the catch-all specialist; it does not count toward correlation
+    names = {r.name for r in plan_roster({"eventlogs": 5, "browser": 0, "other": 9})}
+    assert names == ALWAYS | {"specialist-eventlogs", "specialist-other"}
+    names = {r.name for r in plan_roster({"other": 9})}
+    assert names == ALWAYS | {"specialist-other"}
     names = {r.name for r in plan_roster({"eventlogs": 5, "browser": 2, None: 3, "x": 1})}
     assert names == ALWAYS | {"specialist-eventlogs", "specialist-browser", "correlation_analyst"}
     assert "malware_analyst" not in names
@@ -34,13 +40,24 @@ def test_plan_roster_from_families():
 
 def test_specialist_unknown_family_raises():
     with pytest.raises(ValueError):
-        specialist("other")
+        specialist("mystery")
     with pytest.raises(ValueError):
         role_by_name("nobody")
 
 
+def test_specialist_other_catch_all():
+    r = role_by_name("specialist-other")
+    assert r == specialist(OTHER) and r.base == "specialist" and r.family == "other"
+    text = load_prompt(r)
+    assert "other (uncategorised or unknown-family data)" in text
+    sql, params = family_scope("other")
+    assert sql == "(family IS NULL OR family NOT IN (" + ", ".join("?" for _ in FAMILIES) + "))"
+    assert params == list(FAMILIES)
+    assert family_scope("edr") == ("family = ?", ["edr"])
+
+
 def test_every_role_has_prompt_with_common_section():
-    roles = list(ROLES.values()) + [specialist(f) for f in FAMILIES]
+    roles = list(ROLES.values()) + [specialist(f) for f in (*FAMILIES, OTHER)]
     for role in roles:
         text = load_prompt(role)
         assert text.startswith(f"Role: {role.title}")
@@ -61,8 +78,14 @@ def test_prompt_json_contracts_present():
     assert '"for" | "against" | "neutral"' in spec
 
 
+def test_lead_prompt_decides_tasks_not_findings():
+    lead = load_prompt(ROLES["lead"])
+    assert "task or finding" not in lead and "propose tasks and findings; you decide" not in lead
+    assert "Findings are decided by debate and independent votes" in lead
+
+
 def test_role_names_path_safe():
-    for role in list(ROLES.values()) + [specialist(f) for f in FAMILIES]:
+    for role in list(ROLES.values()) + [specialist(f) for f in (*FAMILIES, OTHER)]:
         assert re.fullmatch(r"[a-z0-9_-]+", role.name)
 
 

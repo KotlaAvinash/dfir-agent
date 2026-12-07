@@ -70,9 +70,17 @@ def test_cli_team_mode_calls_run_team(env, monkeypatch):
     case_dir = tmp_path / "cases" / "t 1"
     st = next(case_dir.rglob("team.json"))
     data = json.loads(st.read_text(encoding="utf-8"))
-    # every fake reply is plain text: default plan, no specialist (the fake rows have no family), no failure
+    # every fake reply is plain text: default plan; the fake rows have no family, so the catch-all
+    # specialist-other analyses them (uncategorised data is never left unanalysed)
     assert data["status"] == "done", data
     assert "default plan used" in data["final_text"]
+    assert "specialist-other" in data["final_text"]
+    team_dir = case_dir / "06_analysis" / "agents" / "team"
+    tasks = [json.loads(x) for p in team_dir.glob("*/records/tasks.jsonl")
+             for x in p.read_text(encoding="utf-8").splitlines()]
+    other = [t for t in tasks if t["assigned_role"] == "specialist-other"]
+    assert other and other[-1]["status"] == "done"
+    assert list(team_dir.glob("*/specialist-other-*.jsonl"))
     assert not list(case_dir.rglob("lead.json"))
     summaries = list((case_dir / "06_analysis" / "agents" / "team").glob("*/summary.md"))
     assert len(summaries) == 1 and summaries[0].parent.name == seen["activity"].run_id

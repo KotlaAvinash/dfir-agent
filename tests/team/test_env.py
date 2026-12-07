@@ -72,14 +72,39 @@ def test_run_role_missing_model_returns_model_error(case, con):
     assert env.records.notes("role_run")[0]["status"] == "model_error"
 
 
+def test_run_role_toolbox_failure_returns_model_error(case, con, monkeypatch):
+    from dfir.team import env as env_mod
+
+    def boom(*a, **k):
+        raise RuntimeError("toolbox broke")
+    monkeypatch.setattr(env_mod, "TeamToolBox", boom)
+    env = _env(case, con, StaticModels(default=FakeModel([Turn("done", [], "end", {})])))
+    run = env.run_role(env.role("lead"), "go")
+    assert run.result.status == "model_error" and "toolbox broke" in run.result.error
+    assert run.toolbox.proposed_findings == [] and run.toolbox.proposed_tasks == []
+    assert run.toolbox.skills_used == []
+    note = env.records.notes("role_run")[0]
+    assert note["status"] == "model_error" and note["transcript"] is None
+
+
+def test_run_role_note_transcript_relative_to_case(case, con):
+    env = _env(case, con, StaticModels(default=FakeModel([Turn("done", [], "end", {})])))
+    env.run_role(env.role("lead"), "go")
+    note = env.records.notes("role_run")[0]
+    assert note["transcript"] == "06_analysis/agents/team/lead-1.jsonl"
+    assert (case.dir / note["transcript"]).is_file()
+
+
 def test_ask_returns_text_and_handles_model_error(case, con):
     ok = FakeModel([Turn("answer", [], "end", {"input_tokens": 5, "output_tokens": 1})])
     env = _env(case, con, StaticModels(default=ok))
     inst, text = env.ask(env.role("reviewer"), "question?", system="sys")
     assert (inst, text) == ("reviewer-1", "answer")
-    assert ok.system == "sys" and ok.tools == [] and env.budget.totals()["tokens"] == 6
-    lines = (case.agents_dir / "team" / "reviewer-1.jsonl").read_text().splitlines()
-    assert [json.loads(x)["direction"] for x in lines] == ["user", "assistant"]
+    assert ok.system == "sys\n\nIn this message you have no tools: answer in text only."
+    assert ok.tools == [] and env.budget.totals()["tokens"] == 6
+    lines = [json.loads(x) for x in (case.agents_dir / "team" / "reviewer-1.jsonl").read_text().splitlines()]
+    assert [x["direction"] for x in lines] == ["user", "assistant"]
+    assert lines[1]["model"] and lines[1]["usage"] == {"input_tokens": 5, "output_tokens": 1}
     bad = _env(case, con, StaticModels(default=FakeModel([ModelError("down")])))
     assert bad.ask(bad.role("reviewer"), "q") == ("reviewer-1", "")
     assert bad.records.notes("ask_failed")

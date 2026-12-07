@@ -10,11 +10,12 @@ from dfir.llm.types import ToolCall, ToolResult, ToolSpec
 from dfir.team.board import BoardError, TaskBoard
 from dfir.team.records import TeamRecords
 from dfir.team.research import ResearchGate
-from dfir.team.roles import Role
+from dfir.team.roles import Role, family_scope
 from dfir.team.skills import SkillLibrary
 
 _FINDING_ID = re.compile(r"^recorded finding F(\d+)")
 _STR = {"type": "string"}
+AWAITING_DEBATE = "awaiting team debate"  # verify_note of a proposal no debate has decided yet
 
 
 @dataclass
@@ -182,6 +183,10 @@ class TeamToolBox(ToolBox):
         m = _FINDING_ID.match(msg)
         if m:
             fid = int(m.group(1))
+            # fail closed: only a debate that supports it makes a proposal a 'draft' the verifier
+            # may promote; a run killed before then leaves it out of the report
+            self.con.execute("UPDATE findings SET status = 'unreviewed', verify_note = ? WHERE id = ?",
+                             [AWAITING_DEBATE, fid])
             self.proposed_findings.append(fid)
             self.ctx.records.note("finding_proposed", finding_id=fid, instance=self.instance,
                                   skills_used=list(self.skills_used))
@@ -195,7 +200,8 @@ class TeamToolBox(ToolBox):
 
     # ----------------------------------------------------------- family scope
     # The two overrides below mirror ToolBox._search / ToolBox._timeline
-    # (src/dfir/agents/tools.py) and only add `AND family = ?`; the parity test in
+    # (src/dfir/agents/tools.py) and only add the family condition (`family = ?`, or for
+    # specialist-other `family IS NULL OR family NOT IN (<FAMILIES>)`); the parity test in
     # tests/team/test_toolbox.py keeps them in step with the parent.
     def _search(self, text, artifact=None, limit=50):
         if not self.role.family:
@@ -210,8 +216,9 @@ class TeamToolBox(ToolBox):
         if artifact is not None:
             sql += " AND artifact = ?"
             params.append(artifact)
-        sql += " AND family = ? ORDER BY ts_utc, id LIMIT ?"
-        params += [self.role.family, limit]
+        scope, scope_params = family_scope(self.role.family)
+        sql += f" AND {scope} ORDER BY ts_utc, id LIMIT ?"
+        params += [*scope_params, limit]
         return _table(*self._run(sql, params))
 
     def _timeline(self, around, minutes=30, host=None, limit=100):
@@ -229,6 +236,7 @@ class TeamToolBox(ToolBox):
         if host is not None:
             sql += " AND host = ?"
             params.append(host)
-        sql += " AND family = ? ORDER BY ts_utc, id LIMIT ?"
-        params += [self.role.family, limit]
+        scope, scope_params = family_scope(self.role.family)
+        sql += f" AND {scope} ORDER BY ts_utc, id LIMIT ?"
+        params += [*scope_params, limit]
         return _table(*self._run(sql, params))

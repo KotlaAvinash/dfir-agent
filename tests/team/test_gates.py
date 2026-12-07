@@ -110,7 +110,7 @@ def test_check_table_is_exactly_the_specified_ids():
     ("preservation", "acquisition_mismatch", {"acquisition_match": "mismatch"},
      {"acquisition_match": "match"}),
     ("preservation", "encrypted_items", {"encrypted": True}, {"encrypted": False}),
-    ("examination", "unexamined_evidence", {"status": "listed"}, {"status": "unsupported"}),
+    ("examination", "unexamined_evidence", {"status": "pending"}, {"status": "unsupported"}),
 ])
 def test_item_checks_fire_and_stay_quiet(case, con, phase, check_id, bad, good):
     env = _env(case, con)
@@ -121,9 +121,15 @@ def test_item_checks_fire_and_stay_quiet(case, con, phase, check_id, bad, good):
 
 def test_unexamined_evidence_quiet_when_a_step_ran_and_for_merged(case, con):
     env = _env(case, con)
-    inp = _inp([_item("E001", status="listed"), _item("E002", status="merged")],
+    inp = _inp([_item("E001", status="pending"), _item("E002", status="merged")],
                [StepRecord("E001", "s1", "done")])
     assert _issues(env, "examination", inp, "unexamined_evidence") == []
+
+
+def test_unexamined_evidence_ignores_items_with_nothing_to_process(case, con):
+    env = _env(case, con)
+    items = [_item(f"E00{n}", status=s) for n, s in enumerate(("attached", "listed", "unpacked"), start=1)]
+    assert _issues(env, "examination", _inp(items), "unexamined_evidence") == []
 
 
 def test_no_brief(case, con):
@@ -181,6 +187,22 @@ def test_families_without_work(case):
         t2 = env.board.create("analysis", "t", "d", "specialist-edr", "lead-1")
         env.board.start(t2.id)
         env.board.complete(t2.id, "ok")
+        assert _issues(env, "analysis", _inp(), "families_without_work") == []
+    finally:
+        con.close()
+
+
+def test_families_without_work_maps_uncategorised_to_other(case):
+    con = _load(case, [("2024-03-01T10:00:00Z", None), ("2024-03-01T10:01:00Z", "mystery"),
+                       ("2024-03-01T10:02:00Z", "other")])
+    try:
+        env = _env(case, con)
+        issues = _issues(env, "analysis", _inp(), "families_without_work")
+        assert len(issues) == 1 and "specialist-other" in issues[0].message
+        assert "specialist-mystery" not in issues[0].message and "specialist-None" not in issues[0].message
+        t = env.board.create("analysis", "t", "d", "specialist-other", "lead-1")
+        env.board.start(t.id)
+        env.board.complete(t.id, "ok")
         assert _issues(env, "analysis", _inp(), "families_without_work") == []
     finally:
         con.close()

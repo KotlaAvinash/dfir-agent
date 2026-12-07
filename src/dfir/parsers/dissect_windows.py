@@ -24,7 +24,7 @@ _IP_KEYS = ("remote_ip", "ut_addr", "ut_host")
 # Dissect's MACB aggregation: one row per distinct (path, timestamp) with a macb flag string over
 # $SI/$FN, instead of up to 8 rows per file name.
 PLUGIN_KWARGS: dict[str, dict] = {"mft.records": {"macb": True}}
-_PATH_KEYS = ("path", "target_path", "filename", "source")
+_PATH_KEYS = ("path", "target_path", "filename", "source")  # source: only a file path (_path_source)
 _MSG_SKIP = {"hostname", "domain"}
 _MAX_MSG_FIELDS = 8
 _EVTX_DIRS = ("sysvol/windows/system32/winevt/logs", "c:/windows/system32/winevt/logs")
@@ -63,6 +63,31 @@ def _first(rec: dict, keys):
     return None
 
 
+def _path_source(rec: dict) -> str | None:
+    """``source`` only when it names a file (contains a separator): usnjrnl's ``source`` is a flag
+    string. flow.record path fields are not ``str``, so the value is compared as text."""
+    s = rec.get("source")
+    if s is None:
+        return None
+    s = str(s)
+    return s if ("/" in s or "\\" in s) else None
+
+
+def _object_path(rec: dict):
+    for k in _PATH_KEYS:
+        v = _path_source(rec) if k == "source" else rec.get(k)
+        if v not in (None, ""):
+            return v
+    return None
+
+
+def _source_file(rec: dict):
+    """The artifact file a record came from. Dissect sets ``_source`` to the image path on every
+    record, so it is only the fallback after the record's own file fields."""
+    return (_first(rec, ("source_log", "regf_hive_path")) or _path_source(rec)
+            or _first(rec, ("path", "_source")) or "")
+
+
 def _int_or_none(v):
     try:
         return int(v)
@@ -84,7 +109,7 @@ def record_to_row(rec: dict, plugin: str, evidence_id: str, host: str) -> dict:
     ts_utc, tz = _utc(ts) if ts is not None else (None, None)
 
     user = _first(rec, _USER_KEYS)
-    obj = _first(rec, _PATH_KEYS)
+    obj = _object_path(rec)
     msg_field = rec.get("message")
     if isinstance(msg_field, str) and msg_field:
         svc, spid = _first(rec, ("service", "syslog_identifier")), _first(rec, ("pid", "syslog_pid"))
@@ -99,10 +124,7 @@ def record_to_row(rec: dict, plugin: str, evidence_id: str, host: str) -> dict:
             f"{k}={_json_safe(v)}" for k, v in shown[:_MAX_MSG_FIELDS])
     extra = {k: _json_safe(v) for k, v in rec.items()
              if not k.startswith("_") or k == "_source"}
-    src = _first(rec, ("_source", "source_log", "regf_hive_path")) or ""
-    if not src:
-        s = rec.get("source")
-        src = s if isinstance(s, str) and ("/" in s or "\\" in s) else (rec.get("path") or "")
+    src = _source_file(rec)
     ref = ""
     for k in _REF_KEYS:
         v = rec.get(k)

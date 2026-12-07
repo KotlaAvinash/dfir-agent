@@ -139,12 +139,15 @@ memory…), with host, user and the findings that cite each event.
 
 ## Current scope (milestone 1)
 
-- Windows disk images only (E01/EWF, raw/dd, VMDK, VHD/VHDX): hashing, Dissect artifact
+- Windows disk images (E01/EWF, raw/dd, VMDK, VHD/VHDX): hashing, Dissect artifact
   plugins, EVTX extraction, Hayabusa (Sigma) detections, lead agent, deterministic verifier, report.
+- Linux disk images (detected OS linux, unix, proxmox or vyos), same containers: the `linux_disk`
+  playbook runs Dissect's Linux plugins and copies key logs and configs out of the image
+  (triage extraction); no Hayabusa. Disks of any other non-Windows OS are listed as `unsupported`.
 - Loose logs, and logs inside zip / 7z / tar triage packages, are identified, grouped into log
   sources and parsed (see [Loose logs and log packages](#loose-logs-and-log-packages)).
 - Every other input is still identified, hashed and listed in the report, but marked
-  `unsupported`: Linux disks and memory images come in later milestones.
+  `unsupported`: memory images come in a later milestone.
   Encrypted volumes (BitLocker, LUKS) are flagged `encrypted`.
 
 ## Install (Windows)

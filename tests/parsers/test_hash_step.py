@@ -8,8 +8,8 @@ from dfir.pipeline.base import StepContext
 from dfir.settings import Settings
 
 
-def _ctx(tmp_path):
-    return StepContext(tmp_path, tmp_path / "work", Settings(workers=1, tools={}))
+def _ctx(tmp_path, media_hash="auto"):
+    return StepContext(tmp_path, tmp_path / "work", Settings(workers=1, tools={}, media_hash=media_hash))
 
 
 def test_hash_files_all_matches_hash_files(tmp_path):
@@ -26,7 +26,8 @@ def test_hash_step_raw_adds_sha1_one_pass(tmp_path):
     data = bytes(range(256)) * 300
     p = tmp_path / "disk.dd"
     p.write_bytes(data)
-    it = EvidenceItem("E001", p, kind="raw_disk", playbook="windows_disk")
+    it = EvidenceItem("E001", p, kind="raw_disk", playbook="windows_disk",
+                      acquisition_log=str(tmp_path / "disk.dd.txt"))
     out = HashStep().run(it, _ctx(tmp_path))
     assert out.status == "done"
     assert out.artifacts["sha256"] == hashlib.sha256(data).hexdigest()
@@ -35,6 +36,22 @@ def test_hash_step_raw_adds_sha1_one_pass(tmp_path):
     assert out.artifacts["bytes"] == len(data)
     assert out.artifacts["files"] == [str(p)]
     assert out.command[:2] == ["dfir-hash", "sha256+md5+sha1"]
+
+
+def test_hash_step_raw_without_a_use_for_sha1_keeps_two_hashes(tmp_path):
+    # F6: SHA-1 only when media_hash will run (acquisition log attached and media_hash not off)
+    data = b"raw" * 1000
+    p = tmp_path / "disk.dd"
+    p.write_bytes(data)
+    cases = [(EvidenceItem("E001", p, kind="raw_disk"), "auto"),
+             (EvidenceItem("E001", p, kind="raw_disk", acquisition_log=str(tmp_path / "l.txt")), "off")]
+    for it, mh in cases:
+        out = HashStep().run(it, _ctx(tmp_path, media_hash=mh))
+        assert out.status == "done"
+        assert "sha1" not in out.artifacts and "files" not in out.artifacts, mh
+        assert out.artifacts["sha256"] == hashlib.sha256(data).hexdigest()
+        assert out.artifacts["md5"] == hashlib.md5(data).hexdigest()
+        assert out.command[:2] == ["dfir-hash", "sha256+md5"]
 
 
 def test_hash_step_ewf_no_sha1(tmp_path):

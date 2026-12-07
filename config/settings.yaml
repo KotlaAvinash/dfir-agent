@@ -16,7 +16,7 @@ tools:
 #   mft: [mft.records]
 #   usnjrnl: [usnjrnl]
 #   registry_activity: [shellbags, userassist, bam, recentfilecache, mru.opensave, mru.lastvisited, mru.recentdocs, mru.run, mru.acmru, mru.mstsc, mru.networkdrive, mru.msoffice]
-#   defender: [defender.evtx, defender.quarantine, defender.exclusions, defender.mplog, defender.mpcmdrun]
+#   defender: [defender.quarantine, defender.exclusions, defender.mplog, defender.mpcmdrun]
 #   sru: [sru.application, sru.network_data, sru.network_connectivity]
 # The same for Linux/unix images (step `dissect_<group>` of the linux_disk playbook).
 # linux_plugin_groups:

@@ -23,9 +23,11 @@ class HashStep:
         if item.members:
             return _hash_members(item, ctx)
         paths = [item.path, *item.segments]
-        if item.kind == "raw_disk":
+        if (item.kind == "raw_disk" and item.acquisition_log
+                and getattr(ctx.settings, "media_hash", "auto") != "off"):
             # a raw image's content is its container: SHA-1 and the byte count come from this one
-            # read, so media_hash does not read the image again
+            # read, so media_hash does not read the image again. Only when media_hash will run (a
+            # log attached later: media_hash finds no SHA-1 here and reads the image itself)
             r = hash_files_all(paths)
             return StepOutput(
                 status="done",

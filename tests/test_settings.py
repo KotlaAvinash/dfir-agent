@@ -34,7 +34,8 @@ def test_dissect_plugin_groups_default_and_validation(tmp_path):
         "registry_activity": ["shellbags", "userassist", "bam", "recentfilecache",
                               "mru.opensave", "mru.lastvisited", "mru.recentdocs", "mru.run",
                               "mru.acmru", "mru.mstsc", "mru.networkdrive", "mru.msoffice"],
-        "defender": ["defender.evtx", "defender.quarantine", "defender.exclusions",
+        # no defender.evtx: the evtx group already parses the Defender Operational log (F7)
+        "defender": ["defender.quarantine", "defender.exclusions",
                      "defender.mplog", "defender.mpcmdrun"],
         "sru": ["sru.application", "sru.network_data", "sru.network_connectivity"],
     }

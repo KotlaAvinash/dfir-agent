@@ -25,6 +25,16 @@ _HIVES = {"system", "software", "sam", "security", "default", "amcache.hve", "nt
           "usrclass.dat"}
 _SQLITE = {"history", "cookies", "web data", "login data", "places.sqlite"}
 _NOTE_USN = "$UsnJrnl:$J is not extracted (out of scope); the file system journal was not examined"
+_NOTE_USN_PARSED = ("$UsnJrnl:$J is not copied as a file; its records are parsed by the usnjrnl "
+                    "plugin group")
+
+
+def _usn_note(settings) -> str:
+    """True only if a configured Dissect plugin group parses the USN journal."""
+    groups = getattr(settings, "dissect_plugin_groups", None) or {}
+    parsed = any(str(p).split(".")[0].lower() == "usnjrnl"
+                 for plugins in groups.values() for p in plugins)
+    return _NOTE_USN_PARSED if parsed else _NOTE_USN
 
 
 def expand_braces(pattern: str) -> list[str]:
@@ -112,13 +122,36 @@ def _bad_path(dest, rel):
     return bad_path(dest, rel, long_paths=True)
 
 
+def _unreadable_link(node) -> str | None:
+    """Skip reason for a symlink that does not lead to a regular file in the image (dangling, or
+    to a device: a masked systemd unit -> /dev/null), else None. The link target is the evidence.
+    Never raises: a check that fails leaves the file to the normal copy."""
+    try:
+        if not node.is_symlink():
+            return None
+    except Exception:  # noqa: BLE001 - not a link as far as we can tell
+        return None
+    try:
+        if node.is_file():
+            return None  # a link to a regular file is copied (its content)
+    except Exception:  # noqa: BLE001 - an unresolvable link is not a regular file
+        pass
+    try:
+        link = str(node.readlink())
+    except Exception as e:  # noqa: BLE001
+        link = f"<unreadable link: {type(e).__name__}>"
+    return f"symlink -> {link} (not a regular file in the image)"
+
+
 @register
 class ExtractTriage:
     name = "extract_triage"
     emits_rows = False  # never writes rows.jsonl: takes no slot in the loader's order
     targets_setting = "triage_targets"
-    start_notes: list[str] = [_NOTE_USN]
     root_what = "system volume"
+
+    def _start_notes(self, ctx) -> list[str]:
+        return [_usn_note(ctx.settings)]
 
     def _open(self, item, holder, command):
         return _open_windows(item, holder, command)
@@ -146,7 +179,7 @@ class ExtractTriage:
         caps = ctx.settings.extract_max_bytes
         patterns = [p for t in getattr(ctx.settings, self.targets_setting)
                     for p in expand_braces(t)]
-        notes: list[str] = list(self.start_notes)
+        notes: list[str] = self._start_notes(ctx)
         rows: list[dict] = []
         written: list[Path] = []
         matched: set[str] = set()  # exact paths already handled
@@ -208,7 +241,7 @@ class ExtractTriage:
         in_image = self._in_image(drive, rel)
         dest = extract_dir.joinpath(drive, *rel)
         times = stat_times(node)
-        reason = _bad_path(dest, rel)
+        reason = _bad_path(dest, rel) or _unreadable_link(node)
         if reason:
             add({"path_in_image": in_image, "status": "skipped", "reason": reason, **times})
             return
@@ -238,8 +271,10 @@ class ExtractTriageLinux(ExtractTriage):
 
     name = "extract_triage_linux"
     targets_setting = "linux_triage_targets"
-    start_notes: list[str] = []
     root_what = "root file system"
+
+    def _start_notes(self, ctx) -> list[str]:
+        return []
 
     def _open(self, item, holder, command):
         return _open_target(item, holder, command, LINUX_OSES, "linux/unix")

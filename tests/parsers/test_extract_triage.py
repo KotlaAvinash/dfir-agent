@@ -2,7 +2,7 @@ import csv
 import hashlib
 import os
 import stat
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 import pytest
@@ -82,13 +82,15 @@ def env(tmp_path, monkeypatch):
     _clear_ro(tmp_path)
 
 
-def _run(tmp_path, files, targets=None, caps=None, bad=(), extract_dir=None):
+def _run(tmp_path, files, targets=None, caps=None, bad=(), extract_dir=None, groups=None):
     _Target.root = _tree(files, bad)
     kw = {}
     if targets is not None:
         kw["triage_targets"] = targets
     if caps is not None:
         kw["extract_max_bytes"] = caps
+    if groups is not None:
+        kw["dissect_plugin_groups"] = groups
     st = Settings(workers=1, tools={}, **kw)
     ex = extract_dir or tmp_path / "02_extracted" / "E001_HOST1"
     ctx = StepContext(case_dir=tmp_path, work_dir=tmp_path / "work", settings=st, extract_dir=ex)
@@ -247,10 +249,10 @@ def linux_env(tmp_path, monkeypatch):
     _clear_ro(tmp_path)
 
 
-def _run_linux(tmp_path, files, osname="linux", targets=None):
+def _run_linux(tmp_path, files, osname="linux", targets=None, root=None):
     from dfir.parsers.extract_triage import ExtractTriageLinux
     _LinuxTarget.os = osname
-    _LinuxTarget.root = _tree(files)
+    _LinuxTarget.root = root if root is not None else _tree(files)
     st = Settings(workers=1, tools={})
     if targets is not None:
         st.linux_triage_targets = targets
@@ -308,6 +310,132 @@ def test_linux_triage_refuses_windows_target(linux_env):
     assert out.status == "failed"
     assert any("supports linux/unix only" in n for n in out.notes)
     assert not ex.exists()
+
+
+def _guard_writes(monkeypatch, ex):
+    """Refuse (and record) any copy whose destination lies outside the extract dir ``ex``, so a
+    regression can never write outside the pytest tmp dir."""
+    from dfir.parsers import extract_triage as et
+    real, escaped = et.copy_hashed, []
+
+    def guarded(src, dest):
+        try:
+            Path(os.path.abspath(dest)).relative_to(os.path.abspath(ex))
+        except ValueError:
+            escaped.append(str(dest))
+            raise OSError("test guard: destination outside the extract dir")
+        return real(src, dest)
+
+    monkeypatch.setattr(et, "copy_hashed", guarded)
+    return escaped
+
+
+def _files_under(root: Path) -> set[Path]:
+    return {Path(dp) / f for dp, _, fns in os.walk(root) for f in fns}
+
+
+def test_linux_names_with_backslashes_are_skipped_not_written_elsewhere(linux_env, monkeypatch):
+    # F1: ext4 allows "\" in a file name; on Windows it is a path separator
+    ex = linux_env / "02_extracted" / "E001_linhost"
+    escaped = _guard_writes(monkeypatch, ex)
+    hostile = {"etc/cron.d/..\\..\\x": b"up", "etc/cron.d/\\abs\\x": b"rooted",
+               "etc/cron.d/..\\..\\..\\..\\..\\escape.txt": b"far",
+               "etc/systemd/system/a\\x2db.mount": b"unit", "etc/cron.d/ok": b"fine",
+               "etc/cron.d/ctl\x01name": b"ctl"}
+    out, ctx, ex = _run_linux(linux_env, hostile)
+    assert escaped == []
+    assert out.status == "done" and out.artifacts["count"] == 1 and out.artifacts["skipped"] == 5
+    rows = {r["path_in_image"]: r for r in _part(ctx)}
+    for path in hostile:
+        r = rows["/" + path]  # path_in_image is kept exact
+        if path == "etc/cron.d/ok":
+            assert r["status"] == "done"
+            continue
+        assert r["status"] == "skipped" and not r["extracted_path"], path
+        assert "path separator" in r["reason"] or "control character" in r["reason"], r["reason"]
+    # only the one good copy (plus the work files) exist: nothing anywhere else under tmp_path
+    written = _files_under(linux_env)
+    assert {p for p in written if ctx.work_dir not in p.parents} == {ex / "rootfs/etc/cron.d/ok"}
+
+
+class _Link(_N):
+    """A symlink node: ``target`` is what readlink returns; ``resolved`` the node it reaches in the
+    image (None: dangling, e.g. a masked unit -> /dev/null that is absent from the image)."""
+
+    def __init__(self, name, target, resolved=None):
+        super().__init__(name, None, None if resolved is None else resolved.data)
+        self.target, self.resolved = target, resolved
+
+    def is_symlink(self):
+        return True
+
+    def is_file(self):
+        return self.resolved is not None
+
+    def readlink(self):
+        return PurePosixPath(self.target)
+
+    def open(self, mode="rb"):
+        if self.resolved is None:
+            raise FileNotFoundError(self.target)
+        return self.resolved.open(mode)
+
+    def stat(self):
+        if self.resolved is None:
+            raise FileNotFoundError(self.target)
+        return self.resolved.stat()
+
+
+def test_masked_unit_symlink_is_skipped_not_failed(linux_env):
+    # F5: a masked unit is a symlink to /dev/null, dangling in the image
+    root = _tree({"etc/systemd/system/real.service": b"[Unit]"})
+    units = root.children["etc"].children["systemd"].children["system"]
+    units.children["masked.service"] = _Link("masked.service", "/dev/null")
+    real = units.children["real.service"]
+    units.children["alias.service"] = _Link("alias.service", "real.service", resolved=real)
+    out, ctx, ex = _run_linux(linux_env, {}, root=root)
+    assert out.status == "done", out.notes
+    assert not any("could not be read" in n for n in out.notes)
+    rows = {r["path_in_image"]: r for r in _part(ctx)}
+    m = rows["/etc/systemd/system/masked.service"]
+    assert m["status"] == "skipped" and not m["extracted_path"]
+    assert m["reason"] == "symlink -> /dev/null (not a regular file in the image)"
+    a = rows["/etc/systemd/system/alias.service"]  # a link to a regular file is copied
+    assert a["status"] == "done" and (ex / "rootfs/etc/systemd/system/alias.service").read_bytes() == b"[Unit]"
+    assert out.artifacts["count"] == 2 and out.artifacts["skipped"] == 1
+
+
+def test_symlink_whose_checks_raise_never_stops_the_step(linux_env):
+    class Hostile(_N):
+        def is_symlink(self):
+            raise OSError("broken inode")
+
+        def readlink(self):
+            raise OSError("broken inode")
+
+    root = _tree({"etc/passwd": b"p"})
+    root.children["etc"].children["shadow"] = Hostile("shadow", None, b"s")
+    out, ctx, ex = _run_linux(linux_env, {}, root=root)
+    rows = {r["path_in_image"]: r for r in _part(ctx)}
+    assert rows["/etc/shadow"]["status"] == "done" and rows["/etc/passwd"]["status"] == "done"
+    assert out.status == "done"
+
+
+def test_usnjrnl_note_true_when_the_usnjrnl_group_is_configured(env):
+    # F3: the default plugin groups parse $UsnJrnl:$J, so the note must not say it was not examined
+    out, ctx, ex = _run(env, {"Windows/System32/config/SYSTEM": b"h"})
+    note = next(n for n in out.notes if "UsnJrnl" in n)
+    assert "not examined" not in note
+    assert note == ("$UsnJrnl:$J is not copied as a file; its records are parsed by the usnjrnl "
+                    "plugin group")
+
+
+def test_usnjrnl_note_says_not_examined_without_the_usnjrnl_group(env):
+    from dfir.parsers import extract_triage as et
+    out, ctx, ex = _run(env, {"Windows/System32/config/SYSTEM": b"h"},
+                        groups={"evtx": ["evtx"], "mft": ["mft.records"]})
+    assert et._NOTE_USN in out.notes and "not examined" in et._NOTE_USN
+    assert not any("parsed by the usnjrnl" in n for n in out.notes)
 
 
 def test_linux_step_is_registered_with_default_targets():

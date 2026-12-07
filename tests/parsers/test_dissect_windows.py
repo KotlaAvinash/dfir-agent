@@ -24,7 +24,11 @@ def test_prefetch_row():
     assert r["object_path"].endswith("evil.exe")
     assert "_classification" not in r["extra"] and "_version" not in r["extra"]
     assert r["extra"]["_source"].endswith(".pf")
-    assert r["source_file"] == r["extra"]["_source"]
+    # F2: a record's own path field wins; Dissect's _source (on real records the image path) is
+    # only the fallback for a record that carries no artifact path at all
+    assert r["source_file"] == FIX["prefetch"]["path"]
+    r = record_to_row({k: v for k, v in FIX["prefetch"].items() if k != "path"}, "prefetch", "E1", "H")
+    assert r["source_file"] == FIX["prefetch"]["_source"]
 
 
 def test_evtx_row_tz_converted_and_fields():
@@ -77,25 +81,45 @@ def test_message_truncated_to_8_fields():
     assert len(r["extra"]) == 12 + 1
 
 
+IMG = "F:/ev/disk.E01"  # Dissect sets _source = target.path (the image) on every real record
+
+
 def test_new_windows_records_map():
     dt1, dt2 = datetime(2024, 3, 1, 10), datetime(2024, 3, 2, 11)
     sb = record_to_row({"ts_mtime": None, "ts_atime": dt1, "regf_mtime": dt2, "path": "C:\\x",
-                        "username": "bob", "regf_hive_path": "sysvol/users/bob/ntuser.dat"},
-                       "shellbags", "E1", "H")
+                        "username": "bob", "regf_hive_path": "sysvol/users/bob/ntuser.dat",
+                        "_source": IMG}, "shellbags", "E1", "H")
     assert sb["ts_utc"] == "2024-03-01T10:00:00+00:00" and sb["user"] == "bob"
     assert sb["source_file"] == "sysvol/users/bob/ntuser.dat"
+    assert sb["raw_ref"] == "E1:shellbags:sysvol/users/bob/ntuser.dat#"
     us = record_to_row({"ts": dt1, "usn": 0, "path": "c:/a.txt", "reason": "FILE_CREATE",
-                        "source": "DATA_MANAGEMENT"}, "usnjrnl", "E1", "H")
+                        "source": "DATA_MANAGEMENT", "_source": IMG}, "usnjrnl", "E1", "H")
     assert us["raw_ref"].endswith("#0") and us["source_file"] == "c:/a.txt"
-    mp = record_to_row({"ts": dt1, "source_log": "sysvol/programdata/x/MPLog-1.log", "threat": "x"},
-                       "defender.mplog", "E1", "H")
+    mp = record_to_row({"ts": dt1, "source_log": "sysvol/programdata/x/MPLog-1.log", "threat": "x",
+                        "_source": IMG}, "defender.mplog", "E1", "H")
     assert mp["source_file"] == "sysvol/programdata/x/MPLog-1.log"
+    assert mp["extra"]["_source"] == IMG  # kept, only no longer the source file
+
+
+def test_source_flag_string_is_never_a_path():
+    # usnjrnl's `source` is a flag string: neither the source file nor the object path
+    us = record_to_row({"ts": datetime(2024, 3, 1), "usn": 5, "source": "DATA_MANAGEMENT",
+                        "_source": IMG}, "usnjrnl", "E1", "H")
+    assert us["object_path"] is None
+    assert us["source_file"] == IMG and us["raw_ref"] == f"E1:usnjrnl:{IMG}#5"
+    # a path-typed `source` (flow.record path fields are not str) is used for both
+    r = record_to_row({"ts": datetime(2024, 3, 1), "source": PurePosixPath("/root/.bash_history"),
+                       "_source": IMG}, "commandhistory", "E1", "H")
+    assert r["source_file"] == "/root/.bash_history" and r["object_path"] == "/root/.bash_history"
+    # no artifact path at all: the image (Dissect's _source) is the fallback
+    r = record_to_row({"ts": datetime(2024, 3, 1), "name": "x", "_source": IMG}, "users", "E1", "H")
+    assert r["source_file"] == IMG
 
 
 def test_message_field_record_message():
     r = record_to_row({"ts": datetime(2024, 3, 1), "service": "sshd", "pid": 42,
                        "message": "Accepted password for bob from 192.0.2.7",
-                       "source": "/var/log/auth.log"}, "authlog", "E1", "H")
+                       "source": "/var/log/auth.log", "_source": IMG}, "authlog", "E1", "H")
     assert r["message"] == "authlog: sshd[42]: Accepted password for bob from 192.0.2.7"
     assert r["pid"] == 42 and r["source_file"] == "/var/log/auth.log"
     r = record_to_row({"ts": datetime(2024, 3, 1), "service": "cron", "message": "job ran"},

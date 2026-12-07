@@ -277,3 +277,5 @@ def test_sni_must_be_a_hostname():
     bad = pb.client_hello("a\x01b\x7f.example")
     assert pd.parse_tls_sni(bad)["sni"] is None
     assert pd.parse_tls_sni(pb.client_hello("a" * 300 + ".example"))["sni"] is None
+    # `$` would accept a trailing newline: the whole name must be hostname characters
+    assert pd.parse_tls_sni(pb.client_hello("evil.example\n"))["sni"] is None

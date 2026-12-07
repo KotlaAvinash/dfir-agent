@@ -6,6 +6,10 @@ functions only, because every pipeline step process imports every parser module.
 
 Capture container parsing is done here (not by dpkt) so that a cut-off tail can be
 told apart from a clean end of file.
+
+Limitation: a pcapng file with several interfaces is decoded entirely with the FIRST
+interface's link type (``linktype``); frames of a later interface with another link type
+are decoded wrongly or counted as undecodable.
 """
 from __future__ import annotations
 
@@ -379,7 +383,7 @@ def parse_http_request(payload: bytes) -> dict | None:
 
 
 # --------------------------------------------------------------------------- TLS
-_HOST_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+_HOST_RE = re.compile(r"[A-Za-z0-9._\-]+")  # used with fullmatch (`$` would allow a trailing \n)
 _TLS_VERSIONS = {0x0301: "TLS1.0", 0x0302: "TLS1.1", 0x0303: "TLS1.2", 0x0304: "TLS1.3"}
 
 
@@ -415,7 +419,7 @@ def parse_tls_sni(payload: bytes) -> dict | None:
                     nlen = struct.unpack_from("!H", edata, 3)[0]
                     if edata[2] == 0:
                         cand = edata[5:5 + nlen].decode("ascii", "replace")
-                        if 0 < len(cand) <= 253 and _HOST_RE.match(cand):
+                        if 0 < len(cand) <= 253 and _HOST_RE.fullmatch(cand):
                             sni = cand
                 elif etype == 0x2B and edata:
                     vers = [struct.unpack_from("!H", edata, i)[0]

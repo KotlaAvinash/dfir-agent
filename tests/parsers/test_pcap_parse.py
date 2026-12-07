@@ -259,6 +259,181 @@ def test_outputs_declared(tmp_path):
     assert out.tool == "dpkt" and out.command == d["command"]
 
 
+def _ftp(t, sport, payload, src="10.0.0.1"):
+    return (t, pb.tcp_frame(src, sport, "10.0.0.2", 21, pb.TCP_PSH | pb.TCP_ACK, payload))
+
+
+def _ftp_users(rows):
+    return [d["event"]["extra"]["username"]
+            for d in _detections(rows, "pcap.cleartext_credentials")]
+
+
+def test_ftp_user_dropped_when_flow_evicted(tmp_path):
+    frames = [
+        _ftp(T0, 50020, b"USER alice\r\n"),
+        # 400 s later another packet: the idle FTP flow (300 s) is evicted with its USER
+        (T0 + 400, pb.udp_frame("10.0.0.7", 5000, "10.0.0.8", 5001, b"x")),
+        _ftp(T0 + 401, 50020, b"PASS s3cret\r\n"),
+    ]
+    out, rows = _run(tmp_path, frames)
+    assert _ftp_users(rows) == [None]
+
+
+def test_ftp_user_map_overflow_drops_oldest(tmp_path, monkeypatch):
+    from dfir.parsers import pcap_parse
+
+    monkeypatch.setattr(pcap_parse, "_MAX_USERS", 1)
+    frames = [
+        _ftp(T0, 50030, b"USER alice\r\n"),
+        _ftp(T0 + 1, 50031, b"USER carol\r\n"),  # map full: alice's entry is dropped
+        _ftp(T0 + 2, 50030, b"PASS s3cret\r\n"),
+        _ftp(T0 + 3, 50031, b"PASS s3cret\r\n"),
+    ]
+    out, rows = _run(tmp_path, frames)
+    assert _ftp_users(rows) == [None, "carol"]
+
+
+def test_rare_tld_memory_full_stops_detection(tmp_path, monkeypatch):
+    from dfir.parsers import pcap_parse
+
+    monkeypatch.setattr(pcap_parse, "_MAX_RARE_NAMES", 1)
+    frames = [(T0 + i, pb.udp_frame("10.0.0.1", 53001 + i, "10.0.0.53", 53,
+                                    pb.dns_query(name, txid=i)))
+              for i, name in enumerate(["a.top", "a.top", "b.xyz", "a.top"])]
+    out, rows = _run(tmp_path, frames)
+    dets = _detections(rows, "pcap.dns_rare_tld")
+    assert [d["event"]["object_path"] for d in dets] == ["a.top"]
+    assert "rare-TLD detection stopped after 1 distinct names" in out.notes
+
+
+def test_rows_flushed_while_packets_produce_no_rows(tmp_path, monkeypatch):
+    """A row must reach the file within _FLUSH_S even if no later packet writes a row."""
+    from types import SimpleNamespace
+
+    from dfir.parsers import pcap_decode, pcap_parse
+
+    clock = SimpleNamespace(t=0.0)
+    clock.monotonic = lambda: clock.t
+    monkeypatch.setattr(pcap_parse, "time", clock)
+    seen: list[str] = []
+    rows_file = tmp_path / "w" / "rows.jsonl"
+    dns = pb.udp_frame("10.0.0.1", 53000, "10.0.0.53", 53, pb.dns_query("beacon.example"))
+    bulk = pb.tcp_frame("10.0.0.1", 50000, "10.0.0.2", 443, pb.TCP_ACK)
+
+    def fake_iter(path):
+        yield 1, T0, dns          # writes a dns row (buffered)
+        clock.t = 5.0
+        yield 2, T0 + 1, bulk     # no row: the packet loop itself must flush
+        seen.append(rows_file.read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(pcap_decode, "iter_packets", fake_iter)
+    frames, *_ = _mixed_frames()
+    out, rows = _run(tmp_path, frames)
+    assert out.status == "done"
+    assert "dns query A beacon.example" in seen[0]
+
+
+def test_beacon_start_memory_capped(tmp_path, monkeypatch):
+    from dfir.parsers import pcap_parse
+
+    monkeypatch.setattr(pcap_parse, "_BEACON_MAX_TOTAL_STARTS", 5)
+    out, rows = _run(tmp_path, _beacon_frames([0.0] + [60.0] * 9))
+    assert out.status == "done"
+    assert _detections(rows, "pcap.beacon") == []  # only 5 starts kept: below the minimum
+    assert any("beacon check stopped keeping flow start times after 5" in n for n in out.notes)
+
+
+def test_write_failure_stops_cleanly(tmp_path, monkeypatch):
+    from dfir.parsers import pcap_parse
+
+    real_open = pcap_parse._open_rows
+
+    def opener(ok_writes):
+        def _open(path):
+            fh = real_open(path)
+            state = {"n": 0}
+            real_write = fh.write
+
+            class Wrapped:
+                def write(self, s):
+                    state["n"] += 1
+                    if state["n"] > ok_writes:
+                        raise OSError(28, "No space left on device")
+                    return real_write(s)
+
+                def __getattr__(self, name):
+                    return getattr(fh, name)
+
+            return Wrapped()
+        return _open
+
+    monkeypatch.setattr(pcap_parse, "_open_rows", opener(2))
+    frames, *_ = _mixed_frames()
+    out, rows = _run(tmp_path, frames)  # must not raise
+    assert out.status == "partial"
+    assert any(n.startswith("could not write rows:") and "No space" in n for n in out.notes)
+    assert not any("could not be decoded" in n or "failed" in n for n in out.notes)
+    assert len(rows) == 2  # the rows written before the error are kept
+
+    monkeypatch.setattr(pcap_parse, "_open_rows", opener(0))
+    (tmp_path / "x").mkdir()
+    out, rows = _run(tmp_path / "x", frames)
+    assert out.status == "failed"
+    assert any(n.startswith("could not write rows:") for n in out.notes)
+
+
+def test_write_failure_on_flush_and_close_never_raises(tmp_path, monkeypatch):
+    import io
+
+    from dfir.parsers import pcap_parse
+
+    class Boom(io.StringIO):
+        def flush(self):
+            raise OSError(28, "No space left on device")
+
+        def close(self):
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(pcap_parse, "_open_rows", lambda path: Boom())
+    frames, *_ = _mixed_frames()
+    out, rows = _run(tmp_path, frames)
+    assert out.status in ("partial", "failed")
+    assert any(n.startswith("could not write rows:") for n in out.notes)
+
+
+def test_flow_and_beacon_failures_noted_separately(tmp_path, monkeypatch):
+    from dfir.parsers import pcap_parse
+
+    def bad_flow(self, f):
+        raise ValueError("flow boom")
+
+    def bad_beacon(self, *a):
+        raise ValueError("beacon boom")
+
+    monkeypatch.setattr(pcap_parse._Parse, "_flow", bad_flow)
+    frames, *_ = _mixed_frames()
+    out, rows = _run(tmp_path, frames)
+    assert out.status == "partial"
+    assert any(n.startswith("3 flow row(s) failed") and "flow boom" in n
+               for n in out.notes)
+    assert not any("could not be decoded" in n for n in out.notes)
+
+    monkeypatch.undo()
+    monkeypatch.setattr(pcap_parse._Parse, "_beacon", bad_beacon)
+    (tmp_path / "b").mkdir()
+    out, rows = _run(tmp_path / "b", _beacon_frames([0.0] + [60.0] * 9))
+    assert out.status == "partial"
+    assert any("beacon analysis failed for 1" in n and "beacon boom" in n for n in out.notes)
+
+
+def test_null_linktype_non_ip_family_is_not_a_failure(tmp_path):
+    udp4 = pb.ipv4_packet("10.0.0.1", "10.0.0.2", 17, pb.udp_datagram(5000, 53, b"hi"))
+    frames = [(T0, pb.null_frame(udp4)), (T0 + 1, pb.null_frame(b"\x00" * 30, family=7))]
+    out, rows = _run(tmp_path, frames, linktype=0)
+    assert out.status == "done", out.notes
+    assert any("1 non-IP frame(s)" in n for n in out.notes)
+
+
 def test_playbook_pcap_loads():
     pb_ = load_playbook("pcap")
     assert [s.id for s in pb_.steps] == ["hash", "pcap_parse"]

@@ -2,21 +2,28 @@
 
 One streaming pass over the capture (``dfir.parsers.pcap_decode``): every packet is decoded,
 accounted in a bounded flow table and handed to the DNS / HTTP / TLS / credential extractors.
-Event rows are written to ``rows.jsonl`` as they are produced and flushed at least every
-``_FLUSH_S`` seconds, so a step killed on timeout keeps them. Flow rows are written when the
-flow table evicts a flow (idle or full) and for every remaining flow at the end of the capture;
-flows still in the table when the step is killed are lost, and so are the beacon detections,
-which are computed from the flow start times after the last packet.
+Event rows are written to ``rows.jsonl`` as they are produced; the packet loop flushes the file
+at least every ``_FLUSH_S`` seconds whenever rows are buffered (also while packets produce no
+row), so a step killed on timeout keeps them. Flow rows are written when the flow table evicts
+a flow (idle or full) and for every remaining flow at the end of the capture; flows still in the
+table when the step is killed are lost, and so are the beacon detections, which are computed
+from the flow start times after the last packet.
 
 Detections (``kind: detection``, nested event with artifact ``pcap.detection``):
-``pcap.dns_rare_tld`` (once per distinct query name), ``pcap.beacon`` (regular connections per
-(src, dst, dst port, proto)) and ``pcap.cleartext_credentials`` (the password itself is never
-written, only its length).
+``pcap.dns_rare_tld`` (once per distinct query name; after ``_MAX_RARE_NAMES`` distinct names
+the rule stops and says so in a note), ``pcap.beacon`` (regular connections per (src, dst, dst
+port, proto); at most ``_BEACON_MAX_STARTS`` start times per pair, ``_BEACON_MAX_PAIRS`` pairs and
+``_BEACON_MAX_TOTAL_STARTS`` start times overall are kept, with a note when a cap is hit) and
+``pcap.cleartext_credentials`` (the password itself is never written, only its length).
+
+Failures never leave ``run``: undecodable packets, failed flow rows and failed beacon analyses
+are counted and noted separately (step ``partial``); a row-writing error (e.g. disk full) stops
+the parse with the note ``could not write rows: ...``.
 
 Limitations: a pcapng file with several interfaces is decoded with the first interface's link
-type. Non-IP frames (ARP, STP, ...) are skipped and counted, not treated as decode failures.
-``dpkt`` is only imported inside ``pcap_decode``'s functions (every step process imports every
-parser module).
+type. Non-IP frames (ARP, STP, non-IP loopback families, ...) are skipped and counted, not treated
+as decode failures. ``dpkt`` is only imported inside ``pcap_decode``'s functions (every step
+process imports every parser module).
 """
 from __future__ import annotations
 
@@ -25,7 +32,9 @@ import json
 import re
 import statistics
 import time
+from array import array
 from datetime import datetime, timezone
+from pathlib import Path
 
 from dfir.activity import declare_file
 from dfir.intake.manifest import EvidenceItem
@@ -40,14 +49,16 @@ BEACON_MIN_CONNECTIONS = 8
 BEACON_MIN_INTERVAL_S = 5.0
 BEACON_MAX_JITTER = 0.1
 
-_FLUSH_S = 1.0  # rows reach the file at least this often (kept if the step is killed on timeout)
+_FLUSH_S = 1.0  # buffered rows reach the file at least this often (kept on a timeout kill)
 _BEACON_MAX_STARTS = 10_000  # flow start times kept per (src, dst, dport, proto)
 _BEACON_MAX_PAIRS = 100_000
+_BEACON_MAX_TOTAL_STARTS = 5_000_000  # over all pairs: 8 bytes each (array of doubles)
 _MAX_RARE_NAMES = 100_000  # distinct rare-TLD names remembered for the once-per-name rule
 _MAX_USERS = 100_000  # last FTP/POP3 USER per flow, for a PASS sent in a later packet
 _USER_RE = re.compile(rb"^USER[ \t]+(\S+)", re.I | re.M)
 _TCP_FLAG_NAMES = ("FIN", "SYN", "RST", "PSH", "ACK", "URG", "ECE", "CWR")
 _VLAN_TYPES = (0x8100, 0x88A8, 0x9100)
+_NULL_IP_FAMILIES = (2, 24, 28, 30)  # AF_INET and the BSD/macOS AF_INET6 values
 
 _RULES = {
     "pcap.dns_rare_tld": ("DNS query to a rarely used TLD", "low", ["T1071.004"]),
@@ -56,11 +67,19 @@ _RULES = {
 }
 
 
+class _WriteError(Exception):
+    """Writing rows.jsonl failed (e.g. disk full): the parse stops."""
+
+
 def _version() -> str:
     try:
         return importlib.metadata.version("dpkt")
     except Exception:
         return ""
+
+
+def _open_rows(path: Path):
+    return path.open("w", encoding="utf-8", newline="\n")
 
 
 def _iso(ts: float | None) -> str | None:
@@ -104,7 +123,27 @@ def _non_ip(linktype: int, buf: bytes) -> bool:
         return False
     if linktype == 113:
         return len(buf) >= 16 and buf[14:16] not in (b"\x08\x00", b"\x86\xdd")
+    if linktype in (0, 108):  # family word: host byte order (NULL) or network order (LOOP)
+        if len(buf) < 4:
+            return False
+        return (int.from_bytes(buf[:4], "little") not in _NULL_IP_FAMILIES
+                and int.from_bytes(buf[:4], "big") not in _NULL_IP_FAMILIES)
     return False
+
+
+def _first(e: BaseException | None) -> str:
+    return "" if e is None else f" (first error: {type(e).__name__}: {e})"
+
+
+class _Starts:
+    """Flow start times of one (src, dst, dport, proto) pair, plus the earliest one's frame."""
+
+    __slots__ = ("times", "first_ts", "first_frame")
+
+    def __init__(self) -> None:
+        self.times = array("d")
+        self.first_ts = float("inf")
+        self.first_frame = 0
 
 
 class _Parse:
@@ -119,24 +158,45 @@ class _Parse:
         self.rows = 0
         self.packets = 0
         self.flows_out = 0
-        self.bad = 0
-        self.first_error: BaseException | None = None
+        self.bad_packets = 0
+        self.packet_error: BaseException | None = None
+        self.bad_flows = 0
+        self.flow_error: BaseException | None = None
+        self.bad_beacons = 0
+        self.beacon_error: BaseException | None = None
         self.non_ip = 0
+        self.dirty = False
         self.last_flush = time.monotonic()
         self.table = pd.FlowTable()
         self.rare_seen: set[str] = set()
+        self.rare_full = False
         self.users: dict[tuple, str] = {}
-        self.beacons: dict[tuple, list[tuple[float, int]]] = {}
+        self.beacons: dict[tuple, _Starts] = {}
+        self.beacon_starts = 0
         self.beacon_pairs_full = False
+        self.beacon_starts_full = False
 
     # ------------------------------------------------------------------ rows
     def _write(self, row: dict) -> None:
         line = json.dumps(row, ensure_ascii=True) + "\n"
-        self.out.write(line)
+        try:
+            self.out.write(line)
+        except Exception as e:
+            raise _WriteError(e) from e
         self.rows += 1
-        if time.monotonic() - self.last_flush >= _FLUSH_S:
+        self.dirty = True
+
+    def maybe_flush(self) -> None:
+        if self.dirty and time.monotonic() - self.last_flush >= _FLUSH_S:
+            self.flush()
+
+    def flush(self) -> None:
+        try:
             self.out.flush()
-            self.last_flush = time.monotonic()
+        except Exception as e:
+            raise _WriteError(e) from e
+        self.dirty = False
+        self.last_flush = time.monotonic()
 
     def _event(self, artifact: str, event_type: str, ts: float | None, frame: int,
                src: str | None, dst: str | None, obj: str | None, action: str | None,
@@ -178,12 +238,16 @@ class _Parse:
 
     # ------------------------------------------------------------------ packets
     def packet(self, frame: int, ts: float, buf: bytes) -> None:
+        """Process one frame. Raises only _WriteError (the parse must stop)."""
         self.packets += 1
         try:
             self._packet(frame, ts, buf)
+        except _WriteError:
+            raise
         except Exception as e:  # one bad packet must not cost the rest of the capture
-            self.bad += 1
-            self.first_error = self.first_error or e
+            self.bad_packets += 1
+            self.packet_error = self.packet_error or e
+        self.maybe_flush()
 
     def _packet(self, frame: int, ts: float, buf: bytes) -> None:
         ip = pd.decode_ip(self.linktype, buf)
@@ -192,7 +256,7 @@ class _Parse:
             if _non_ip(self.linktype, buf):
                 self.non_ip += 1
             else:
-                self.bad += 1
+                self.bad_packets += 1
             return
         for flow in self.table.add(pkt):
             self.flow(flow)
@@ -228,12 +292,15 @@ class _Parse:
                                 pkt.dst, qname, qtype, msg, extra))
         name = qname.rstrip(".").lower()
         tld = name.rsplit(".", 1)[-1]
-        if tld in RARE_TLDS and name not in self.rare_seen:
-            if len(self.rare_seen) < _MAX_RARE_NAMES:
-                self.rare_seen.add(name)
-            self._detect("pcap.dns_rare_tld", pkt.ts, pkt.frame, pkt.src, pkt.dst, qname, qtype,
-                         f"dns {d['qr']} for {qname}: rarely used TLD .{tld}",
-                         {**self._ports(pkt), "qname": qname, "tld": tld})
+        if tld not in RARE_TLDS or name in self.rare_seen:
+            return
+        if len(self.rare_seen) >= _MAX_RARE_NAMES:
+            self.rare_full = True  # memory full: stop rather than fire repeats
+            return
+        self.rare_seen.add(name)
+        self._detect("pcap.dns_rare_tld", pkt.ts, pkt.frame, pkt.src, pkt.dst, qname, qtype,
+                     f"dns {d['qr']} for {qname}: rarely used TLD .{tld}",
+                     {**self._ports(pkt), "qname": qname, "tld": tld})
 
     def _http(self, pkt: pd.Packet, http: dict) -> str:
         method, uri, host, ua = http["method"], http["uri"], http.get("host"), http.get("user_agent")
@@ -265,8 +332,8 @@ class _Parse:
             m = _USER_RE.search(pkt.payload)
             if m:
                 self.users.pop(key, None)
-                if len(self.users) >= _MAX_USERS:
-                    self.users.pop(next(iter(self.users)))
+                while self.users and len(self.users) >= _MAX_USERS:
+                    self.users.pop(next(iter(self.users)))  # drop the oldest
                 self.users[key] = m.group(1).decode("utf-8", "replace")
         cred = pd.find_credentials(pkt, http)
         if not cred:
@@ -282,11 +349,14 @@ class _Parse:
 
     # ------------------------------------------------------------------ flows
     def flow(self, f: pd.Flow) -> None:
+        """Write one flow row. Raises only _WriteError."""
         try:
             self._flow(f)
+        except _WriteError:
+            raise
         except Exception as e:
-            self.bad += 1
-            self.first_error = self.first_error or e
+            self.bad_flows += 1
+            self.flow_error = self.flow_error or e
 
     def _flow(self, f: pd.Flow) -> None:
         self.flows_out += 1
@@ -307,33 +377,43 @@ class _Parse:
                                 None, f.proto, msg, extra))
 
     def _beacon_add(self, f: pd.Flow) -> None:
+        if self.beacon_starts >= _BEACON_MAX_TOTAL_STARTS:
+            self.beacon_starts_full = True
+            return
         pair = (f.src, f.dst, f.dport, f.proto)
         starts = self.beacons.get(pair)
         if starts is None:
             if len(self.beacons) >= _BEACON_MAX_PAIRS:
                 self.beacon_pairs_full = True
                 return
-            starts = self.beacons[pair] = []
-        if len(starts) < _BEACON_MAX_STARTS:
-            starts.append((f.first_ts, f.first_frame))
+            starts = self.beacons[pair] = _Starts()
+        if len(starts.times) >= _BEACON_MAX_STARTS:
+            return
+        starts.times.append(f.first_ts)
+        self.beacon_starts += 1
+        if f.first_ts < starts.first_ts:
+            starts.first_ts, starts.first_frame = f.first_ts, f.first_frame
 
     def finish(self) -> None:
-        """Write the flows still in the table, then the beacon detections."""
+        """Write the flows still in the table, then the beacon detections. Raises only _WriteError."""
         for f in self.table.drain():
             self.flow(f)
+            self.maybe_flush()
         for (src, dst, dport, proto), starts in self.beacons.items():
             try:
                 self._beacon(src, dst, dport, proto, starts)
+            except _WriteError:
+                raise
             except Exception as e:
-                self.bad += 1
-                self.first_error = self.first_error or e
-        self.out.flush()
+                self.bad_beacons += 1
+                self.beacon_error = self.beacon_error or e
+        self.flush()
 
-    def _beacon(self, src, dst, dport, proto, starts) -> None:
-        if len(starts) < BEACON_MIN_CONNECTIONS:
+    def _beacon(self, src, dst, dport, proto, starts: _Starts) -> None:
+        n = len(starts.times)
+        if n < BEACON_MIN_CONNECTIONS:
             return
-        starts.sort()
-        times = [t for t, _ in starts]
+        times = sorted(starts.times)
         gaps = [b - a for a, b in zip(times, times[1:])]
         mean = sum(gaps) / len(gaps)
         if mean < BEACON_MIN_INTERVAL_S:
@@ -341,11 +421,37 @@ class _Parse:
         jitter = statistics.pstdev(gaps) / mean
         if jitter > BEACON_MAX_JITTER:
             return
-        extra = {"src_port": None, "dst_port": dport, "proto": proto, "count": len(starts),
+        extra = {"src_port": None, "dst_port": dport, "proto": proto, "count": n,
                  "mean_interval_s": round(mean, 3), "jitter": round(jitter, 4)}
-        self._detect("pcap.beacon", times[0], starts[0][1], src, dst, None, proto,
-                     f"beacon-like {proto} {src} -> {_ep(dst, dport)} count={len(starts)} "
+        self._detect("pcap.beacon", starts.first_ts, starts.first_frame, src, dst, None, proto,
+                     f"beacon-like {proto} {src} -> {_ep(dst, dport)} count={n} "
                      f"mean_interval_s={mean:.1f} jitter={jitter:.3f}", extra)
+
+    def notes(self) -> list[str]:
+        out: list[str] = []
+        if self.bad_packets:
+            out.append(f"{self.bad_packets} packet(s) could not be decoded"
+                       + _first(self.packet_error))
+        if self.bad_flows:
+            out.append(f"{self.bad_flows} flow row(s) failed" + _first(self.flow_error))
+        if self.bad_beacons:
+            out.append(f"beacon analysis failed for {self.bad_beacons} (src, dst, port, proto) "
+                       f"pair(s)" + _first(self.beacon_error))
+        if self.non_ip:
+            out.append(f"{self.non_ip} non-IP frame(s) skipped (ARP, STP and other "
+                       f"link-layer traffic)")
+        if self.rare_full:
+            out.append(f"rare-TLD detection stopped after {_MAX_RARE_NAMES} distinct names")
+        if self.beacon_pairs_full:
+            out.append(f"beacon check limited to the first {_BEACON_MAX_PAIRS} "
+                       f"(src, dst, port, proto) pairs")
+        if self.beacon_starts_full:
+            out.append(f"beacon check stopped keeping flow start times after "
+                       f"{_BEACON_MAX_TOTAL_STARTS} (memory bound)")
+        return out
+
+    def failed_any(self) -> bool:
+        return bool(self.bad_packets or self.bad_flows or self.bad_beacons)
 
 
 @register
@@ -364,9 +470,10 @@ class PcapParse:
         tool, version, command = info["tool"], info["tool_version"], info["command"]
         host = item.host or item.label or item.evidence_id
 
-        def failed(note: str) -> StepOutput:
-            return StepOutput("failed", None, {"host": host, "packets": 0, "flows": 0}, [note],
-                              tool=tool, tool_version=version, command=command)
+        def failed(note: str, notes: list[str] | None = None, packets=0, flows=0) -> StepOutput:
+            return StepOutput("failed", None, {"host": host, "packets": packets, "flows": flows},
+                              [note] + (notes or []), tool=tool, tool_version=version,
+                              command=command)
 
         try:
             lt = pd.linktype(item.path)
@@ -376,15 +483,23 @@ class PcapParse:
         except Exception as e:  # unreadable, not a capture, header cut off
             return failed(f"could not read capture {item.path.name}: {e}")
 
-        ctx.work_dir.mkdir(parents=True, exist_ok=True)
         rows_file = ctx.work_dir / "rows.jsonl"
+        try:
+            ctx.work_dir.mkdir(parents=True, exist_ok=True)
+            out = _open_rows(rows_file)
+        except Exception as e:
+            return failed(f"could not write rows: {e}")
+
         notes: list[str] = []
         partial = False
-        with rows_file.open("w", encoding="utf-8", newline="\n") as out:
-            st = _Parse(out, item, host, lt)
+        write_error: BaseException | None = None
+        st = _Parse(out, item, host, lt)
+        try:
             try:
                 for frame, ts, buf in pd.iter_packets(item.path):
                     st.packet(frame, ts, buf)
+            except _WriteError:
+                raise
             except pd.TruncatedCapture as e:
                 partial = True
                 notes.append(f"capture truncated after {e.frames_read} packets: "
@@ -394,22 +509,26 @@ class PcapParse:
                 notes.append(f"capture unreadable after {st.packets} packets ({e}): "
                              f"rows up to there are kept")
             st.finish()
+        except _WriteError as e:
+            write_error = e.__cause__ or e
+        finally:
+            try:
+                out.close()
+            except Exception as e:
+                write_error = write_error or e
 
-        if st.bad:
+        notes += st.notes()
+        artifacts = {"host": host, "packets": st.packets, "flows": st.flows_out}
+        if write_error is not None:
+            note = f"could not write rows: {write_error}"
+            if st.rows == 0:
+                return failed(note, notes, st.packets, st.flows_out)
+            notes.insert(0, note)
             partial = True
-            note = f"{st.bad} packet(s) could not be decoded"
-            if st.first_error is not None:
-                note += f" (first error: {type(st.first_error).__name__}: {st.first_error})"
-            notes.append(note)
-        if st.non_ip:
-            notes.append(f"{st.non_ip} non-IP frame(s) skipped (ARP, STP and other "
-                         f"link-layer traffic)")
-        if st.beacon_pairs_full:
-            notes.append(f"beacon check limited to the first {_BEACON_MAX_PAIRS} "
-                         f"(src, dst, port, proto) pairs")
+        if st.failed_any():
+            partial = True
         if st.packets == 0 and not partial:
             notes.append("capture contains no packets")
-        return StepOutput("partial" if partial else "done", rows_file,
-                          {"host": host, "packets": st.packets, "flows": st.flows_out}, notes,
+        return StepOutput("partial" if partial else "done", rows_file, artifacts, notes,
                           tool=tool, tool_version=version, command=command,
                           outputs=[declare_file(rows_file, "jsonl", rows=st.rows)])

@@ -29,6 +29,15 @@ def test_dissect_plugin_groups_default_and_validation(tmp_path):
         "accounts": ["users"],
         "filesystem": ["lnk"],
         "browser": ["browser.history"],
+        "mft": ["mft.records"],
+        "usnjrnl": ["usnjrnl"],
+        "registry_activity": ["shellbags", "userassist", "bam", "recentfilecache",
+                              "mru.opensave", "mru.lastvisited", "mru.recentdocs", "mru.run",
+                              "mru.acmru", "mru.mstsc", "mru.networkdrive", "mru.msoffice"],
+        # no defender.evtx: the evtx group already parses the Defender Operational log (F7)
+        "defender": ["defender.quarantine", "defender.exclusions",
+                     "defender.mplog", "defender.mpcmdrun"],
+        "sru": ["sru.application", "sru.network_data", "sru.network_connectivity"],
     }
     (tmp_path / "config").mkdir()
     f = tmp_path / "config/settings.yaml"

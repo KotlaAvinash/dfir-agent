@@ -46,6 +46,21 @@ def _ewf_stream(stream):
         yield block
 
 
+def _reuse_hash_step(art: dict | None, paths: list[Path]) -> dict | None:
+    """The hash step's digests when they cover exactly these files in this order, else None."""
+    if not isinstance(art, dict):
+        return None
+    for k in ("sha256", "md5", "sha1"):
+        if not isinstance(art.get(k), str) or not art[k]:
+            return None
+    n = art.get("bytes")
+    if not isinstance(n, int) or isinstance(n, bool):
+        return None
+    if art.get("files") != [str(p) for p in paths]:
+        return None
+    return art
+
+
 @register
 class MediaHash:
     name = "media_hash"
@@ -57,6 +72,17 @@ class MediaHash:
         if item.kind not in ("ewf", "raw_disk"):
             return StepOutput("failed", notes=[f"media hash is not supported for {item.kind} images"],
                               tool="dfir-media-hash", tool_version="1", command=command)
+        if item.kind == "raw_disk":
+            reused = _reuse_hash_step(ctx.dep_artifacts.get("hash"), paths)
+            if reused:
+                return StepOutput(
+                    "done",
+                    artifacts={"media_md5": reused["md5"], "media_sha1": reused["sha1"],
+                               "media_sha256": reused["sha256"], "media_bytes": reused["bytes"],
+                               "duration_s": 0.0},
+                    notes=["raw image: content = container; digests of the hash step reused "
+                           "(no second read)"],
+                    tool="dfir-media-hash", tool_version="1", command=command)
         md5, sha1, sha256 = hashlib.md5(), hashlib.sha1(), hashlib.sha256()
         total = 0
         handles: list = []

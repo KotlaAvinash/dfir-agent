@@ -534,8 +534,17 @@ def test_failed_probe_is_retried_once_then_noted(env, monkeypatch):
     assert any("probe failed 2 times" in n for n in it["notes"])
 
 
-def test_linux_image_is_unsupported_with_note(env, monkeypatch):
+def _routing_events(target):
+    recs = [json.loads(l) for l in (target / "logs" / "activity.jsonl").read_text(encoding="utf-8").splitlines()
+            if l.strip()]
+    return [r for r in recs if r.get("action") == "os_routing"]
+
+
+def test_linux_image_is_routed_to_linux_disk(env, monkeypatch):
     tmp_path, ev, brief, cfg = env
+    seen = []
+    monkeypatch.setattr(runner, "load_playbook",
+                        lambda name, **kw: seen.append(name) or Playbook(name, [PlaybookStep("ok", "ok_parser")]))
     monkeypatch.setattr(cli, "probe_disk",
                         lambda item, timeout_s: ProbeResult("web01", "linux", ["ExtFilesystem"], None))
     _router(monkeypatch, {"fake": lambda c: _good_model()})
@@ -543,11 +552,32 @@ def test_linux_image_is_unsupported_with_note(env, monkeypatch):
     res = _run(cfg, "--case-dir", str(target), str(ev))
     assert res.exit_code == 0, res.output
     it = json.loads((target / "_system" / "manifest.json").read_text(encoding="utf-8"))["items"][0]
-    assert it["status"] == "unsupported" and it["playbook"] is None
-    assert "OS linux: no playbook yet (Linux playbook planned)" in it["notes"]
-    assert "[pipeline] E001" not in res.stderr
+    assert it["status"] == "pending" and it["playbook"] == "linux_disk"
+    assert not any("no playbook yet" in n for n in it["notes"])
+    assert "linux_disk" in seen and "windows_disk" not in seen
+    assert "[pipeline] E001 ok done" in res.stderr
+    ev_ = _routing_events(target)
+    assert len(ev_) == 1 and ev_[0]["message"] == "disk.dd: OS linux: routed to linux_disk"
     report = (target / "07_reports" / "final" / "report.md").read_text(encoding="utf-8")
-    assert "OS linux: no playbook yet (Linux playbook planned)" in report
+    assert "no playbook yet" not in report
+
+
+def test_other_unix_image_is_unsupported_with_note(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    monkeypatch.setattr(cli, "probe_disk",
+                        lambda item, timeout_s: ProbeResult("mac01", "macos", ["ApfsFilesystem"], None))
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    target = tmp_path / "mac case"
+    res = _run(cfg, "--case-dir", str(target), str(ev))
+    assert res.exit_code == 0, res.output
+    it = json.loads((target / "_system" / "manifest.json").read_text(encoding="utf-8"))["items"][0]
+    assert it["status"] == "unsupported" and it["playbook"] is None
+    assert it["notes"].count("OS macos: no playbook yet") == 1
+    assert "[pipeline] E001" not in res.stderr
+    ev_ = _routing_events(target)
+    assert len(ev_) == 1 and ev_[0]["message"] == "disk.dd: OS macos: no playbook yet"
+    report = (target / "07_reports" / "final" / "report.md").read_text(encoding="utf-8")
+    assert "OS macos: no playbook yet" in report and "Linux playbook planned" not in report
 
 
 def test_moved_image_keeps_id_and_is_not_parsed_again(env, monkeypatch):

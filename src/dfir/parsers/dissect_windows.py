@@ -3,6 +3,7 @@ EVTX extraction for Hayabusa (dissect_evtx_extract, a separate early step)."""
 from __future__ import annotations
 
 import importlib.metadata
+import ipaddress
 import json
 import math
 import time
@@ -17,8 +18,13 @@ from dfir.intake.manifest import EvidenceItem
 from dfir.pipeline.base import StepContext, StepOutput, register
 from dfir.store.artifacts import copy_hashed, stat_times, write_index_part
 
-_USER_KEYS = ("username", "user", "user_id")
-_PATH_KEYS = ("path", "target_path", "filename", "source")
+_USER_KEYS = ("username", "user", "user_id", "ut_user", "requested_by_user")
+_REF_KEYS = ("record_id", "offset", "usn", "segment", "order", "index")
+_IP_KEYS = ("remote_ip", "ut_addr", "ut_host")
+# Dissect's MACB aggregation: one row per distinct (path, timestamp) with a macb flag string over
+# $SI/$FN, instead of up to 8 rows per file name.
+PLUGIN_KWARGS: dict[str, dict] = {"mft.records": {"macb": True}}
+_PATH_KEYS = ("path", "target_path", "filename", "source")  # source: only a file path (_path_source)
 _MSG_SKIP = {"hostname", "domain"}
 _MAX_MSG_FIELDS = 8
 _EVTX_DIRS = ("sysvol/windows/system32/winevt/logs", "c:/windows/system32/winevt/logs")
@@ -57,6 +63,31 @@ def _first(rec: dict, keys):
     return None
 
 
+def _path_source(rec: dict) -> str | None:
+    """``source`` only when it names a file (contains a separator): usnjrnl's ``source`` is a flag
+    string. flow.record path fields are not ``str``, so the value is compared as text."""
+    s = rec.get("source")
+    if s is None:
+        return None
+    s = str(s)
+    return s if ("/" in s or "\\" in s) else None
+
+
+def _object_path(rec: dict):
+    for k in _PATH_KEYS:
+        v = _path_source(rec) if k == "source" else rec.get(k)
+        if v not in (None, ""):
+            return v
+    return None
+
+
+def _source_file(rec: dict):
+    """The artifact file a record came from. Dissect sets ``_source`` to the image path on every
+    record, so it is only the fallback after the record's own file fields."""
+    return (_first(rec, ("source_log", "regf_hive_path")) or _path_source(rec)
+            or _first(rec, ("path", "_source")) or "")
+
+
 def _int_or_none(v):
     try:
         return int(v)
@@ -78,15 +109,39 @@ def record_to_row(rec: dict, plugin: str, evidence_id: str, host: str) -> dict:
     ts_utc, tz = _utc(ts) if ts is not None else (None, None)
 
     user = _first(rec, _USER_KEYS)
-    obj = _first(rec, _PATH_KEYS)
-    shown = [(k, v) for k, v in rec.items()
-             if not k.startswith("_") and v is not None and k not in _MSG_SKIP]
-    message = f"{plugin}: " + " ".join(
-        f"{k}={_json_safe(v)}" for k, v in shown[:_MAX_MSG_FIELDS])
+    obj = _object_path(rec)
+    msg_field = rec.get("message")
+    if isinstance(msg_field, str) and msg_field:
+        svc, spid = _first(rec, ("service", "syslog_identifier")), _first(rec, ("pid", "syslog_pid"))
+        prefix = ""
+        if svc is not None:
+            prefix = f"{svc}[{spid}]: " if spid is not None else f"{svc}: "
+        message = f"{plugin}: {prefix}{msg_field}"
+    else:
+        shown = [(k, v) for k, v in rec.items()
+                 if not k.startswith("_") and v is not None and k not in _MSG_SKIP]
+        message = f"{plugin}: " + " ".join(
+            f"{k}={_json_safe(v)}" for k, v in shown[:_MAX_MSG_FIELDS])
     extra = {k: _json_safe(v) for k, v in rec.items()
              if not k.startswith("_") or k == "_source"}
-    src = rec.get("_source") or rec.get("path") or ""
-    ref = rec.get("record_id") or rec.get("offset") or ""
+    src = _source_file(rec)
+    ref = ""
+    for k in _REF_KEYS:
+        v = rec.get(k)
+        if v is not None and v != "":
+            ref = v
+            break
+    src_ip = None
+    for k in _IP_KEYS:
+        v = rec.get(k)
+        if v in (None, ""):
+            continue
+        try:
+            ipaddress.ip_address(str(v))
+        except ValueError:
+            continue
+        src_ip = str(v)
+        break
     return {
         "kind": "event",
         "ts_utc": ts_utc,
@@ -98,7 +153,7 @@ def record_to_row(rec: dict, plugin: str, evidence_id: str, host: str) -> dict:
         "process": rec.get("name") if plugin == "prefetch" and rec.get("name") else None,
         "pid": _int_or_none(rec.get("pid")),
         "parent_process": None,
-        "src_ip": None,
+        "src_ip": src_ip,
         "dst_ip": None,
         "object_path": None if obj is None else str(obj),
         "action": None,
@@ -113,7 +168,7 @@ def _call_plugin(target, name: str):
     p, func = target.get_function(name)
     if isinstance(func, property):
         return func.__get__(p)
-    return func()
+    return func(**PLUGIN_KWARGS.get(name, {}))
 
 
 def _safe_name(raw: str, dest: Path, used: set[str]) -> str | None:
@@ -201,8 +256,10 @@ def _close_all(holder: list) -> None:
             pass
 
 
-def _open_windows(item: EvidenceItem, holder: list, command: list[str]):
-    """Open the image as a dissect Target; return (target, host, None) or (None, None, failure)."""
+def _open_target(item: EvidenceItem, holder: list, command: list[str],
+                 accept: frozenset[str], what: str):
+    """Open the image as a dissect Target whose OS is in ``accept``; return (target, host, None)
+    or (None, None, failure)."""
     tool, version = "dissect.target", _version()
     try:
         target = Target.open(item.path)
@@ -211,15 +268,19 @@ def _open_windows(item: EvidenceItem, holder: list, command: list[str]):
                                       tool=tool, tool_version=version, command=command)
     holder.append(target)
     os_name = str(getattr(target, "os", "") or "")
-    if os_name != "windows":
+    if os_name not in accept:
         return None, None, StepOutput(
-            "failed", notes=[f"OS detected: {os_name}; M1 supports windows only"],
+            "failed", notes=[f"OS detected: {os_name}; this step supports {what} only"],
             tool=tool, tool_version=version, command=command)
     try:
         host = str(target.hostname or "") or item.evidence_id
     except Exception:
         host = item.evidence_id
     return target, host, None
+
+
+def _open_windows(item: EvidenceItem, holder: list, command: list[str]):
+    return _open_target(item, holder, command, frozenset({"windows"}), "windows")
 
 
 @register
@@ -260,12 +321,13 @@ class DissectEvtxExtract:
             _close_all(holder)
 
 
-def _plugins(ctx: StepContext) -> list[str]:
-    """The step's plugin group (playbook params); without one, every configured plugin in order."""
+def _plugins(ctx: StepContext, setting: str = "dissect_plugin_groups") -> list[str]:
+    """The step's plugin group (playbook params); without one, every plugin configured in the
+    ``setting`` mapping, in order."""
     plugins = (ctx.params or {}).get("plugins")
     if plugins:
         return list(plugins)
-    return list(dict.fromkeys(p for group in ctx.settings.dissect_plugin_groups.values() for p in group))
+    return list(dict.fromkeys(p for group in getattr(ctx.settings, setting).values() for p in group))
 
 
 class _UnsplitCommands:
@@ -372,13 +434,16 @@ class DissectWindows:
     expansion) -> event rows. Each group step opens the image itself (steps are processes)."""
 
     name = "dissect_windows"
+    groups_setting = "dissect_plugin_groups"
+    os_accept: frozenset[str] = frozenset({"windows"})
+    os_what = "windows"
 
     def describe(self, item: EvidenceItem, ctx: StepContext) -> dict:
         """Tool, version and command of this step, known before it runs (the runner records them
         for a step it has to kill on timeout)."""
         return {"tool": "dissect.target", "tool_version": _version(),
                 "command": ["dissect.target", "Target.open", str(item.path),
-                            "plugins=" + ",".join(_plugins(ctx))]}
+                            "plugins=" + ",".join(_plugins(ctx, self.groups_setting))]}
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         holder: list = []
@@ -390,8 +455,8 @@ class DissectWindows:
     def _run(self, item: EvidenceItem, ctx: StepContext, holder: list) -> StepOutput:
         info = self.describe(item, ctx)
         version, tool, command = info["tool_version"], info["tool"], info["command"]
-        plugins = _plugins(ctx)
-        target, host, failure = _open_windows(item, holder, command)
+        plugins = _plugins(ctx, self.groups_setting)
+        target, host, failure = _open_target(item, holder, command, self.os_accept, self.os_what)
         if failure is not None:
             return failure
 

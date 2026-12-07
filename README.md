@@ -144,15 +144,20 @@ memory sources are planned), with host, user and the findings that cite each eve
 
 ## Current scope (milestone 1)
 
-- Windows disk images only (E01/EWF, raw/dd, VMDK, VHD/VHDX): hashing, Dissect artifact
+- Windows disk images (E01/EWF, raw/dd, VMDK, VHD/VHDX): hashing, Dissect artifact
   plugins, EVTX extraction, Hayabusa (Sigma) detections, lead agent, deterministic verifier, report.
+- Linux disk images (detected OS linux, unix, proxmox or vyos), same containers: the `linux_disk`
+  playbook runs Dissect's Linux plugins and copies key logs and configs out of the image
+  (triage extraction); no Hayabusa. Disks of any other non-Windows OS are listed as `unsupported`.
 - Loose logs, and logs inside zip / 7z / tar triage packages, are identified, grouped into log
   sources and parsed (see [Loose logs and log packages](#loose-logs-and-log-packages)).
 - Every other input is still identified, hashed and listed in the report, but marked
-  `unsupported`: a disk with a recognised non-Windows OS (Linux playbook planned), memory images
-  (planned) and pcap files (identified as kind `pcap`, no playbook yet, planned). Memory and
-  network analysis, Eric Zimmerman tools, Volatility, Plaso and a multi-agent team do not exist
-  yet. Encrypted volumes (BitLocker, LUKS) are flagged `encrypted`.
+  `unsupported`: a disk with another recognised non-Windows OS, memory images (planned) and pcap
+  files (identified as kind `pcap`, no playbook yet, planned). Memory and network analysis,
+  Eric Zimmerman tools, Volatility and Plaso do not exist yet. Encrypted volumes (BitLocker, LUKS)
+  are flagged `encrypted`.
+- A multi-agent team (lead, specialists, reviewer, independent votes, quality auditor) is available
+  behind the `agent_mode: team` setting; the default is still the single lead agent.
 
 ## Install (Windows)
 

@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 
 from dfir.activity import declare_file
-from dfir.intake.hashing import hash_files
+from dfir.intake.hashing import hash_files, hash_files_all
 from dfir.intake.manifest import EvidenceItem
 from dfir.pipeline.base import StepContext, StepOutput, register
 
@@ -22,7 +22,23 @@ class HashStep:
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         if item.members:
             return _hash_members(item, ctx)
-        sha256, md5 = hash_files([item.path, *item.segments])
+        paths = [item.path, *item.segments]
+        if (item.kind == "raw_disk" and item.acquisition_log
+                and getattr(ctx.settings, "media_hash", "auto") != "off"):
+            # a raw image's content is its container: SHA-1 and the byte count come from this one
+            # read, so media_hash does not read the image again. Only when media_hash will run (a
+            # log attached later: media_hash finds no SHA-1 here and reads the image itself)
+            r = hash_files_all(paths)
+            return StepOutput(
+                status="done",
+                rows_file=None,
+                artifacts={"sha256": r["sha256"], "md5": r["md5"], "sha1": r["sha1"],
+                           "bytes": r["bytes"], "files": [str(p) for p in paths]},
+                tool="dfir-hash",
+                tool_version="1",
+                command=["dfir-hash", "sha256+md5+sha1", *(str(p) for p in paths)],
+            )
+        sha256, md5 = hash_files(paths)
         return StepOutput(
             status="done",
             rows_file=None,

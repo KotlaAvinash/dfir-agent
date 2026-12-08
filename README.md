@@ -181,6 +181,26 @@ The executables live in the venv: `.venv\Scripts\dfir.exe` (activate with
 `dfir doctor` also warns about missing Windows Defender exclusions (see
 [Windows Defender exclusions](#windows-defender-exclusions)).
 
+### Model API key
+
+The AI analysis stage needs credentials for a model provider (see
+[Models and environment variables](#models-and-environment-variables)). Set the Anthropic key once
+as a persistent user environment variable, then open a new terminal so it is picked up:
+
+```powershell
+[Environment]::SetEnvironmentVariable('ANTHROPIC_API_KEY','<key>','User')
+```
+
+(`ANTHROPIC_AUTH_TOKEN` works too; for the current terminal only: `$env:ANTHROPIC_API_KEY = '<key>'`.)
+`dfir doctor` reports `model_credentials` per provider: `[OK] anthropic: credentials present`, or a
+`[WARN]` when none is set. Without credentials the pipeline still runs: `dfir run` says so before
+intake starts, records it in the activity log, and skips only the AI analysis stage; the report
+lists "AI analysis skipped: no model credentials". A key the provider rejects is reported as
+"AI analysis failed: the model provider rejected the credentials (401)".
+
+The key is read from the environment only. It is never written to case files, logs or reports,
+and `dfir doctor` never prints it (not even a prefix or its length).
+
 ## Run
 
 ```powershell

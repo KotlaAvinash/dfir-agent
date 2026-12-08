@@ -206,6 +206,74 @@ def test_doctor_exit_codes(env, monkeypatch):
     assert res.exit_code == 0, res.output
 
 
+_CRED_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DFIR_ALT_MODEL", "DFIR_ALT_BASE_URL",
+              "DFIR_ALT_API_KEY")
+
+
+def _anthropic_config(cfg: Path, team: bool = False) -> None:
+    """models.yaml with the real provider names (default factories: credentials are checked)."""
+    (cfg / "models.yaml").write_text(
+        "roles:\n  lead:\n    - {provider: anthropic, model: m1}\n"
+        '    - {provider: openai_compat, model: "${DFIR_ALT_MODEL}", base_url_env: DFIR_ALT_BASE_URL, '
+        "api_key_env: DFIR_ALT_API_KEY}\n", encoding="utf-8")
+    if team:
+        s = cfg / "settings.yaml"
+        s.write_text(s.read_text(encoding="utf-8") + "agent_mode: team\n", encoding="utf-8")
+
+
+def _spy_factories(monkeypatch, factory):
+    from dfir.llm import router as router_mod
+    monkeypatch.setitem(router_mod.DEFAULT_FACTORIES, "anthropic", factory)
+    monkeypatch.setitem(router_mod.DEFAULT_FACTORIES, "openai_compat", factory)
+
+
+@pytest.mark.parametrize("team", [False, True])
+def test_no_model_credentials_skips_ai_analysis_up_front(env, monkeypatch, team):
+    tmp_path, ev, brief, cfg = env
+    for v in _CRED_VARS:
+        monkeypatch.delenv(v, raising=False)
+    _anthropic_config(cfg, team)
+    called = []
+    _spy_factories(monkeypatch, lambda c: called.append(c) or pytest.fail("no model call without credentials"))
+    res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
+    assert res.exit_code == 0, res.output
+    assert not called
+    warn = [l for l in res.stderr.splitlines() if l.startswith("warning:") and "model credentials" in l]
+    assert len(warn) == 1 and "ANTHROPIC_API_KEY" in warn[0]
+    # the warning comes before intake starts
+    assert res.stderr.index(warn[0]) < res.stderr.index("[intake] start")
+    lims = _report(tmp_path).split("## Limitations", 1)[1]
+    assert ("AI analysis skipped: no model credentials (set ANTHROPIC_API_KEY or run `ant auth login`)"
+            in lims)
+    assert "Lead agent status" not in lims
+    recs = [json.loads(l) for l in (tmp_path / "cases" / "t 1" / "logs" / "activity.jsonl")
+            .read_text(encoding="utf-8").splitlines()]
+    ev_ = [r for r in recs if r["kind"] == "model_credentials_missing"]
+    assert len(ev_) == 1
+    assert ev_[0]["phase"] == "analysis" and ev_[0]["status"] == "skipped"
+    assert "ANTHROPIC_API_KEY" in ev_[0]["message"]
+    seq_intake = min(r["seq"] for r in recs if r["phase"] == "identification")
+    assert ev_[0]["seq"] < seq_intake
+
+
+def test_rejected_credentials_are_said_plainly(env, monkeypatch):
+    tmp_path, ev, brief, cfg = env
+    for v in _CRED_VARS:
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "-".join(["fake"] * 4))
+    _anthropic_config(cfg)
+
+    def rejected(c):
+        raise ModelError("anthropic APIStatusError 401: Error code: 401 - authentication_error")
+    _spy_factories(monkeypatch, rejected)
+    res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
+    assert res.exit_code == 0, res.output
+    assert "no model credentials" not in res.stderr
+    lims = _report(tmp_path).split("## Limitations", 1)[1]
+    assert "AI analysis failed: the model provider rejected the credentials (401)" in lims
+    assert "APIStatusError" not in lims
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(not (os.environ.get("DFIR_TEST_E01") and os.environ.get("ANTHROPIC_API_KEY")),
                     reason="needs DFIR_TEST_E01 and ANTHROPIC_API_KEY")

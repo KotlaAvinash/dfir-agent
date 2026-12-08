@@ -42,6 +42,7 @@ from dfir.intake.manifest import DISK_KINDS, Manifest, apply_os_routing, build_m
 from dfir.intake.probe import needs_probe, note_gave_up, probe_disk, record_probe
 from dfir.intake.register import write_member_lists, write_register
 from dfir.logs.profiles import load_profiles
+from dfir.llm import credentials as model_credentials
 from dfir.llm.router import Router
 from dfir.pipeline.runner import StepRecord, forget_evidence, recheck_outputs, run_pipeline
 from dfir.report.markdown import write_report
@@ -63,6 +64,21 @@ def make_router(config_dir: Path) -> Router:
 
 def _say(msg: str) -> None:
     typer.echo(msg, err=True)
+
+
+def _model_credentials_ok(config: Path, activity) -> bool:
+    """Before intake: does any configured model provider have credentials? If none does, say so once
+    and record it (the lead stage is then skipped). Only variable names are used, never a key."""
+    try:
+        ok = model_credentials.any_usable(model_credentials.router_status(make_router(config)))
+    except Exception:  # noqa: BLE001 - an unusable models.yaml is reported by the lead stage itself
+        return True
+    if not ok:
+        _say("warning: no model credentials: the AI analysis stage will be skipped "
+             "(set ANTHROPIC_API_KEY or run `ant auth login`; see README Install)")
+        activity.event("analysis", "model_credentials_missing", _ACTOR, "model_credentials",
+                       status="skipped", message=model_credentials.MISSING_EVENT_MESSAGE)
+    return ok
 
 
 def _data_fingerprint(con, records: list[StepRecord], brief: str) -> str:
@@ -430,6 +446,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
         _say(f"[case] {the_case.dir}")
 
     stage("case", open_case)
+    model_creds_ok = _model_credentials_ok(config, activity)  # up front, not hours later at the lead
 
     def check_deps() -> None:
         required = {d.name: d.required for d in deps.REGISTRY}
@@ -847,6 +864,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             if prev.get("status") == "done" and prev.get("fingerprint") == fp:
                 return AgentResult("skipped", prev.get("final_text", ""), 0,
                                    "lead skipped: no new data since last run")
+            if not model_creds_ok:  # a call bound to fail is not tried (no state saved: re-run later)
+                return AgentResult("skipped", "", 0, model_credentials.NO_CREDENTIALS)
             rnd = 1 + (con.execute("SELECT coalesce(max(round), 0) FROM findings").fetchone()[0] or 0)
             if team_mode:
                 from dfir.team import orchestrator
@@ -857,6 +876,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             else:
                 res = run_lead(the_case, manifest, records, con, make_router(config), settings, round=rnd,
                                activity=activity)
+            if res.status == "model_error":  # a rejected key is said plainly, not as the raw exception
+                res.error = model_credentials.explain_model_error(res.error)
             the_case.save_state(state_name, {"status": res.status, "fingerprint": fp, "round": rnd,
                                              "final_text": res.final_text})
             return res

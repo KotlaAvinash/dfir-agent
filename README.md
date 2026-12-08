@@ -160,9 +160,11 @@ memory sources are planned), with host, user and the findings that cite each eve
 .\install.ps1
 ```
 
-This installs Python 3.12 via winget if missing, creates `.venv`, installs the exact versions
-from `requirements.lock` (pyproject.toml holds the compatible bounds), and runs
-`dfir doctor --fix`, which downloads the pinned Hayabusa release (v4.5.1) and its rules into
+This installs Python 3.12 via winget if missing, creates `.venv`, downloads the exact versions
+from `requirements.lock` into `tools\.cache\pip` (pyproject.toml holds the compatible bounds),
+installs them from there only and records each package (version, file, SHA-256, MD5) in the tools
+lockfile. Then it runs `dfir doctor --fix`, which downloads the pinned Hayabusa release (v4.5.1,
+checked against its pinned SHA-256 and kept in `tools\.cache\hayabusa`) and its rules into
 `tools\hayabusa\`.
 
 The executables live in the venv: `.venv\Scripts\dfir.exe` (activate with
@@ -209,9 +211,14 @@ SHA-256 and MD5, how it was verified (`authenticode:<signer>` or `sha256`), the 
 needs and whether it ran. `dfir doctor` compares the files on disk with it: an exe changed since
 install shows `[HASH]`, a bad signature `[BAD-SIGNATURE]`, a missing runtime `[RUNTIME]`. A
 registry tool never makes `dfir doctor` fail: the pipeline falls back to Dissect and the other
-parsers, and the report records the limitation.
+parsers, and the report records the limitation (`dfir run` prints one advisory line naming the
+pipeline tools that fall back). Hayabusa has its own entry (exe SHA-256 and MD5, version, rules
+fingerprint), and a `pip` section records every Python package of `requirements.lock` with its
+version, file, SHA-256 and MD5 (`python -m dfir.toolreg.install --record-pip <folder>`, run by
+`install.ps1`).
 
 ```text
+[OK] pip: 86 packages recorded
 [OK] tool:PECmd 2026.11.0.0
 [MISSING] tool:WxTCmd: not installed: python -m dfir.toolreg.install --tools WxTCmd
 [RUNTIME] tool:AmcacheParser 2026.11.0.0: needs .NET 10 runtime (Microsoft.NETCore.App 10.x): winget install Microsoft.DotNet.Runtime.10
@@ -244,7 +251,10 @@ requested tool ended `failed` or `rejected`.
 
 The folder holds the tool archives under their download names (`PECmd.zip`, `WxTCmd.zip`,
 `capa-v10.0.0-windows.zip`, `yara-forge-rules-core.zip`, ...); other files in it are ignored. The
-archives are verified exactly as downloads are. `-EzToolsZipDir` is an older name for `-Offline`.
+archives are verified exactly as downloads are. `-EzToolsZipDir` is an older name for `-Offline`;
+a relative path is taken from the current folder. With `-Offline` nothing is downloaded for the
+tools: a missing Hayabusa is taken only from the folder (`hayabusa-4.5.1-win-x64.zip`, or a
+bundle's `hayabusa\`), checked against the same pinned SHA-256, and its rules only from a bundle.
 Without a `wheels` folder the Python packages still come from PyPI.
 
 **Bundles.** On a machine with internet, `dfir tools bundle --out D:\dfir-bundle.zip` writes one
@@ -254,15 +264,24 @@ zip with:
   tool that was adopted rather than downloaded is zipped again from its installed folder and marked
   `rebuilt` (the installer re-checks every `.exe`'s signature). A SHA-256-pinned tool is only
   bundled from its original archive.
-- `wheels\`: `pip download -r requirements.lock --only-binary :all:` (with `--no-wheels`, none).
-  A locked package with no wheel is bundled as its source archive, with setuptools to build it.
-- `bundle-manifest.json`: SHA-256 and MD5 of every archive and wheel, the tool versions, what could
-  not be bundled and why, the creation time and the dfir version.
+- `hayabusa\`: the pinned Hayabusa release zip (from `<tools root>\.cache\hayabusa`, downloaded and
+  checked against its pin if it is not there yet) and `hayabusa\rules\`, the installed rules
+  without `.git`.
+- `wheels\`: `<tools root>\.cache\pip` when it holds every package of `requirements.lock` (what
+  `install.ps1` downloaded), else `pip download -r requirements.lock --only-binary :all:` (with
+  `--no-wheels`, none). A locked package with no wheel is bundled as its source archive, with
+  setuptools to build it.
+- `bundle-manifest.json`: SHA-256 and MD5 of every archive, the Hayabusa zip and every wheel, the
+  rules fingerprint, the tool versions, what could not be bundled and why, the creation time and
+  the dfir version.
 
-`.\install.ps1 -Offline D:\dfir-bundle.zip` expands it under `tools\.bundle-<time>` and installs
-everything from it, Python packages included, with no network. A bundle holds only tools and
+`.\install.ps1 -Offline D:\dfir-bundle.zip` expands it under `tools\.bundle-<time>`, checks every
+file in `wheels\` against the manifest (`python -m dfir.toolreg.bundle verify <folder>`: a file
+that is not listed or whose SHA-256 differs stops the install before pip runs), then installs
+everything from it with no network: Python packages, Hayabusa and its rules (copied, and checked
+against the manifest's rules fingerprint) and every tool. A bundle holds only tools, rules and
 wheels, never evidence or case data, and it cannot be written inside the dfir checkout (except its
-untracked `tools\` folder). Hayabusa is not in the bundle: it is installed from its pinned release.
+untracked `tools\` folder).
 
 ### .NET runtimes
 

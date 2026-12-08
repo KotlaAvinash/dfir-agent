@@ -250,6 +250,87 @@ def test_rules_fingerprint_missing_dir(tmp_path):
     assert deps.rules_fingerprint(tmp_path / "nope") == "none"
 
 
+# ---- EZ tools milestone, task 3 fix round 1: Hayabusa offline + cache
+
+def _no_network(req, timeout=None):
+    raise AssertionError("an offline install must never download")
+
+
+def test_install_hayabusa_offline_from_bundle_folder(tmp_path, monkeypatch):
+    z = _zip(["hayabusa-4.5.1-win-x64.exe", "config/c.txt"])
+    _pin(monkeypatch, z)
+    offline = tmp_path / "bundle dir"
+    (offline / "hayabusa").mkdir(parents=True)
+    (offline / "hayabusa" / "hayabusa-4.5.1-win-x64.zip").write_bytes(z)
+    p = install_hayabusa_into(tmp_path / "tools" / "hayabusa", opener=_no_network, os_name="windows",
+                              offline_dir=offline)
+    assert p.name == "hayabusa.exe" and p.exists()
+
+
+def test_install_hayabusa_offline_refuses_a_wrong_zip(tmp_path, monkeypatch):
+    _pin(monkeypatch, b"the real release")
+    offline = tmp_path / "zips"
+    offline.mkdir()
+    (offline / "hayabusa-4.5.1-win-x64.zip").write_bytes(_zip(["hayabusa-4.5.1-win-x64.exe"]))
+    dest = tmp_path / "h"
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        install_hayabusa_into(dest, opener=_no_network, os_name="windows", offline_dir=offline)
+    assert not list(dest.rglob("*.exe"))
+    with pytest.raises(RuntimeError, match="no Hayabusa"):
+        install_hayabusa_into(dest, opener=_no_network, os_name="windows", offline_dir=tmp_path / "empty")
+
+
+def test_install_hayabusa_keeps_the_verified_zip_in_the_cache(tmp_path, monkeypatch):
+    z, stub = _win_stub()
+    _pin(monkeypatch, z)
+    cache = tmp_path / "tools" / ".cache" / "hayabusa"
+    install_hayabusa_into(tmp_path / "h1", opener=stub, os_name="windows", cache_dir=cache)
+    assert (cache / "hayabusa-4.5.1-win-x64.zip").read_bytes() == z
+    # second install: from the cache, no request
+    install_hayabusa_into(tmp_path / "h2", opener=_no_network, os_name="windows", cache_dir=cache)
+    assert (tmp_path / "h2" / "hayabusa.exe").exists()
+
+
+def test_rules_copied_from_offline_folder(tmp_path):
+    src = tmp_path / "bundle" / "hayabusa" / "rules"
+    (src / "sub").mkdir(parents=True)
+    (src / ".git").mkdir()
+    (src / "a.yml").write_text("a", encoding="utf-8")
+    (src / "sub" / "b.yml").write_text("b", encoding="utf-8")
+    (src / ".git" / "HEAD").write_text("x", encoding="utf-8")
+    exe = tmp_path / "tools" / "hayabusa" / "hayabusa.exe"
+    exe.parent.mkdir(parents=True)
+    (exe.parent / "rules").mkdir()           # an empty rules folder is replaced
+    s = Settings(workers=1, tools={"hayabusa": exe})
+    deps.install_hayabusa_rules(s, offline_dir=tmp_path / "bundle")
+    dest = exe.parent / "rules"
+    assert (dest / "sub" / "b.yml").read_text(encoding="utf-8") == "b" and not (dest / ".git").exists()
+    assert deps.rules_fingerprint(dest) == deps.rules_content_fingerprint(src)
+    with pytest.raises(RuntimeError, match="not empty"):
+        deps.install_hayabusa_rules(s, offline_dir=tmp_path / "bundle")
+    with pytest.raises(RuntimeError, match="no Hayabusa rules"):
+        deps.install_hayabusa_rules(s, offline_dir=tmp_path / "elsewhere")
+
+
+def test_with_offline_binds_only_the_builtin_hayabusa_installers(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(deps, "install_hayabusa", lambda s, offline_dir=None: calls.append(("hb", offline_dir)))
+    monkeypatch.setattr(deps, "install_hayabusa_rules",
+                        lambda s, offline_dir=None: calls.append(("rules", offline_dir)))
+    own = Dependency("hayabusa", lambda s: ToolCheck("hayabusa", False, ""), lambda s: calls.append("own"))
+    builtin = [d for d in REGISTRY if d.name in ("hayabusa", "hayabusa_rules")]
+    bound = deps.with_offline(builtin + [own], tmp_path / "b")
+    s = Settings(workers=1, tools={})
+    for d in bound:
+        d.install(s)
+    assert calls == [("hb", tmp_path / "b"), ("rules", tmp_path / "b"), "own"]
+    calls.clear()
+    online = deps.with_offline(builtin, None)
+    assert [d.install for d in online] == [d.install for d in builtin]   # unchanged without --offline
+    online[0].install(s)
+    assert calls == [("hb", None)]
+
+
 # ---- EZ tools milestone, task 3: yara-python, registry tools as dependencies
 
 def test_yara_python_pinned_everywhere():

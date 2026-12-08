@@ -5,6 +5,7 @@ probe that it runs, swap it into place atomically and record it in the tools loc
 
     python -m dfir.toolreg.install [--offline DIR] [--tools a,b] [--with-optional] [--no-gui]
                                    [--adopt] [--sync-maps] [--config DIR]
+    python -m dfir.toolreg.install --record-pip DIR [--requirements FILE] [--config DIR]
 
 Nothing here raises to the caller: every tool ends as one InstallResult
 (installed | updated | unchanged | rejected | failed | adopted | skipped). A rejected or failed
@@ -42,7 +43,7 @@ from dfir.toolreg.status import (LOCK_NAME, LOCK_SCHEMA, file_sha256, find_exe, 
                                  runtime_need, runtime_ok, tool_status)
 
 __all__ = ["Signature", "InstallResult", "ToolRun", "authenticode", "install_tool", "install_all",
-           "adopt_existing", "record_hayabusa", "sync_maps", "main"]
+           "adopt_existing", "record_hayabusa", "record_pip", "sync_maps", "write_lock_section", "main"]
 
 USER_AGENT = "dfir-install"
 HTTP_TIMEOUT_S = 60          # per request (connect / read)
@@ -299,7 +300,26 @@ def write_lock_entry(root: Path, name: str, record: dict) -> None:
     with _root_lock(root):
         tools = dict(load_lock(root).get("tools") or {})
         tools[name] = record
-        data = {"schema": LOCK_SCHEMA, "tools": dict(sorted(tools.items(), key=lambda kv: kv[0].lower()))}
+        _write_lock(root, {"tools": dict(sorted(tools.items(), key=lambda kv: kv[0].lower()))})
+
+
+def write_lock_section(root: Path, key: str, value) -> None:
+    """Set one top-level section of the lockfile (e.g. "pip") under the root lock."""
+    if key in ("schema", "tools"):
+        raise ValueError(f"{key} is not a free lockfile section")
+    with _root_lock(Path(root)):
+        _write_lock(Path(root), {key: value})
+
+
+def _write_lock(root: Path, changes: dict) -> None:
+    """Read, update the given top-level keys (other sections are kept), write a unique .tmp, then
+    os.replace (retried on PermissionError). Caller holds the root lock."""
+    with _root_lock(root):
+        data = dict(load_lock(root))
+        data.setdefault("tools", {})
+        data.update(changes)
+        data["schema"] = LOCK_SCHEMA
+        data = {"schema": data.pop("schema"), "tools": data.pop("tools"), **data}
         tmp = root / f"{LOCK_NAME}.{_token()}.tmp"
         try:
             tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -880,6 +900,43 @@ def _sync_locked(settings, root: Path, names: list[str], runner) -> list[Install
     return results
 
 
+# --- pip packages -----------------------------------------------------------------------------
+
+def default_requirements_lock() -> Path:
+    from dfir.case_folder import repo_root
+    root = repo_root()
+    return (root if root is not None else Path.cwd()) / "requirements.lock"
+
+
+def record_pip(settings, folder: Path, *, lockfile: Path | None = None) -> InstallResult:
+    """Record the Python packages installed from `folder` (the pip download cache, or a bundle's
+    verified wheels) in the lockfile's `pip` section: per requirements.lock pin, name, version,
+    file, sha256 and md5. Never raises."""
+    from dfir.toolreg.pipcache import match_folder, parse_lock
+    try:
+        lockfile = Path(lockfile) if lockfile is not None else default_requirements_lock()
+        folder = Path(folder)
+        if not folder.is_dir():
+            return InstallResult("pip", False, "failed", f"no such folder: {folder}")
+        pins = parse_lock(lockfile)
+        matched, unmatched = match_folder(pins, folder)
+        packages = {}
+        for canon, (name, version, path) in sorted(matched.items()):
+            sha, md5 = _hashes(path)
+            packages[canon] = {"name": name, "version": version, "file": path.name, "sha256": sha, "md5": md5}
+        write_lock_section(tools_root(settings), "pip", {
+            "requirements": lockfile.name, "folder": str(folder.resolve()), "recorded_utc": _now(),
+            "packages": packages, "unmatched": unmatched})
+        detail = f"{len(packages)} of {len(pins)} package(s) recorded"
+        if unmatched:
+            detail += f"; no file for {', '.join(unmatched)}"
+        return InstallResult("pip", not unmatched, "installed" if not unmatched else "failed", detail)
+    except _Busy as e:
+        return InstallResult("pip", False, "failed", str(e))
+    except Exception as e:  # noqa: BLE001
+        return InstallResult("pip", False, "failed", f"{type(e).__name__}: {e}")
+
+
 # --- command line -----------------------------------------------------------------------------
 
 def _load_settings(config: Path | None):
@@ -899,6 +956,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--adopt", action="store_true",
                     help="record tools already extracted under the tools root (Authenticode-checked)")
     ap.add_argument("--sync-maps", action="store_true", help="run --sync for EvtxECmd, SQLECmd and RECmd")
+    ap.add_argument("--record-pip", type=Path, metavar="DIR",
+                    help="record the Python packages installed from this folder of wheels in the lockfile")
+    ap.add_argument("--requirements", type=Path, metavar="FILE", help="with --record-pip: the lock file "
+                                                                      "(default: requirements.lock)")
     ap.add_argument("--config", type=Path, metavar="DIR", help="directory with settings.yaml")
     a = ap.parse_args(argv)
     try:
@@ -907,6 +968,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"cannot load settings: {e}", file=sys.stderr)
         return 2
     names = [n.strip() for n in a.tools.split(",") if n.strip()] if a.tools else None
+    if a.record_pip is not None:
+        r = record_pip(settings, a.record_pip, lockfile=a.requirements)
+        print(f"  {r.name:<24} {r.action:<9} {r.detail}")
+        return 0 if r.ok else 1
     for problem in load_registry(settings).problems:
         print(f"registry problem: {problem}")
     if a.adopt:

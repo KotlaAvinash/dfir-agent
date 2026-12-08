@@ -175,3 +175,65 @@ def test_install_ps1_offline_param_and_alias():
     assert not re.search(r"^\s*(&\s*)?winget\s+install\b.*dotnet", text, re.MULTILINE | re.IGNORECASE)
     assert "kape" not in text.lower()
     assert "$ErrorActionPreference = 'Stop'" in text and "exit $LASTEXITCODE" in text
+    # a relative -Offline is resolved against the caller's folder, captured before Set-Location
+    assert text.index("$CallerDir = $PWD") < text.index("Set-Location $PSScriptRoot")
+    assert "Resolve-OfflinePath $Offline $CallerDir" in text
+    # trailing separators are trimmed after Resolve-Path (5.1 quoting), drive roots kept
+    assert "function Get-TrimmedPath" in text and "TrimEnd('\\', '/')" in text
+    assert re.search(r"Get-TrimmedPath \(Resolve-Path -LiteralPath \$Path\)\.ProviderPath", text)
+    # offline wheels are verified against the bundle manifest before pip runs
+    verify = text.index("'dfir.toolreg.bundle', 'verify'")
+    assert verify < text.index("pip install --no-index --find-links $pipFolder -r requirements.lock")
+    # online: download into the tools cache, install only from it, then record the packages
+    assert "pip download -r requirements.lock 'setuptools>=68' --only-binary ':all:' -d $pipFolder" in text
+    assert "--prefer-binary -d $pipFolder" in text
+    assert "dfir.toolreg.install --record-pip $pipFolder" in text
+
+
+def _ps_function(text: str, name: str) -> str:
+    m = re.search(rf"^function {name}\b.*?^\}}\r?$", text, re.MULTILINE | re.DOTALL)
+    assert m, name
+    return m.group(0)
+
+
+PS51 = Path(__import__("os").environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+
+
+@pytest.mark.skipif(not PS51.is_file(), reason="Windows PowerShell 5.1 (powershell.exe) not available")
+def test_install_ps1_offline_path_reaches_python_intact_under_ps51(tmp_path):
+    """Run install.ps1's own Get-TrimmedPath / Resolve-OfflinePath under Windows PowerShell 5.1 and
+    pass the result to Python, as install.ps1 does: a folder with a space and a trailing
+    backslash, given absolute and relative, must arrive intact."""
+    import json
+    import subprocess
+    import sys
+    text = (REPO / "install.ps1").read_text(encoding="utf-8")
+    base = tmp_path / "caller dir"
+    target = base / "my tools"
+    target.mkdir(parents=True)
+    echo = tmp_path / "echo_args.py"
+    echo.write_text("import json, sys\nopen(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(sys.argv[2:]))\n",
+                    encoding="utf-8")
+    script = tmp_path / "trim test.ps1"
+    script.write_text(
+        "param([string]$P, [string]$Rel, [string]$Base, [string]$Py, [string]$Echo, [string]$Dir)\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        + _ps_function(text, "Get-TrimmedPath") + "\n"
+        + _ps_function(text, "Resolve-OfflinePath") + "\n"
+        "& $Py $Echo (Join-Path $Dir 'abs.json') (Resolve-OfflinePath $P $Base)\n"
+        "& $Py $Echo (Join-Path $Dir 'rel.json') (Resolve-OfflinePath $Rel $Base)\n"
+        "& $Py $Echo (Join-Path $Dir 'raw.json') $P\n"
+        "& $Py $Echo (Join-Path $Dir 'root.json') (Get-TrimmedPath 'C:\\')\n", encoding="utf-8")
+    r = subprocess.run([str(PS51), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                        str(script), "-P", str(target) + "\\", "-Rel", "my tools\\", "-Base", str(base),
+                        "-Py", sys.executable, "-Echo", str(echo), "-Dir", str(tmp_path)],
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr + r.stdout
+
+    def got(name):
+        return json.loads((tmp_path / name).read_text(encoding="utf-8"))
+    assert got("abs.json") == [str(target)]
+    assert got("rel.json") == [str(target)]
+    assert got("root.json") == ["C:\\"]
+    # the bug the trimming prevents: 5.1 hands Python a stray quote for the untrimmed path
+    assert got("raw.json") != [str(target) + "\\"]

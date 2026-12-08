@@ -180,6 +180,33 @@ def test_doctor_fix_passes_offline(world, capsys, monkeypatch, tmp_path):
     assert calls[-1][1]["offline_dir"] is None
 
 
+def test_doctor_fix_offline_installs_hayabusa_and_rules_from_the_folder(world, monkeypatch, tmp_path, capsys):
+    """--fix --offline: the built-in Hayabusa and rules installers take the offline folder, then
+    record_hayabusa, then the registry tools from its archives/ folder."""
+    cfg, _root = world
+    calls = []
+    state = {"hb": False, "rules": False}
+    monkeypatch.setattr(deps, "install_hayabusa",
+                        lambda s, offline_dir=None: calls.append(("hb", offline_dir)) or state.update(hb=True))
+    monkeypatch.setattr(deps, "install_hayabusa_rules",
+                        lambda s, offline_dir=None: calls.append(("rules", offline_dir)) or state.update(rules=True))
+    real_hb = next(d for d in _REAL_REGISTRY if d.name == "hayabusa")
+    real_rules = next(d for d in _REAL_REGISTRY if d.name == "hayabusa_rules")
+    monkeypatch.setattr(deps, "REGISTRY", [
+        Dependency("hayabusa", lambda s: ToolCheck("hayabusa", state["hb"], "x"), real_hb.install),
+        Dependency("hayabusa_rules", lambda s: ToolCheck("hayabusa_rules", state["rules"], "y"),
+                   real_rules.install)])
+    monkeypatch.setattr(doctor, "record_hayabusa",
+                        lambda s: calls.append("record") or InstallResult("hayabusa", True, "installed", "4.5.1"))
+    monkeypatch.setattr(doctor, "install_all", lambda s, **kw: calls.append(("install_all", kw["offline_dir"])) or [])
+    bundle = tmp_path / "expanded bundle"
+    (bundle / "archives").mkdir(parents=True)
+    assert doctor.main(["--config", str(cfg), "--fix", "--offline", str(bundle)]) == 0
+    assert calls == [("hb", bundle), ("rules", bundle), "record", ("install_all", bundle / "archives")]
+    out = capsys.readouterr().out
+    assert "[OK] hayabusa: x" in out and "[OK] hayabusa_rules: y" in out
+
+
 def test_cli_doctor_forwards_offline(world, monkeypatch, tmp_path):
     from typer.testing import CliRunner
 

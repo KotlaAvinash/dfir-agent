@@ -161,6 +161,23 @@ def registry_lines(settings: Settings) -> list[str]:
     return lines
 
 
+def pip_line(settings: Settings) -> str:
+    """How many Python packages the tools lockfile records (install.ps1 records them)."""
+    try:
+        from dfir.toolreg.registry import tools_root
+        from dfir.toolreg.status import load_lock
+        pip = load_lock(tools_root(settings)).get("pip")
+    except Exception as e:  # noqa: BLE001
+        return f"[WARN] pip: cannot read the tools lockfile: {type(e).__name__}: {e}"
+    if not isinstance(pip, dict) or not isinstance(pip.get("packages"), dict):
+        return ("[WARN] pip: no Python packages recorded in tools-lock.json (install.ps1 records them: "
+                "python -m dfir.toolreg.install --record-pip <wheel folder>)")
+    n, unmatched = len(pip["packages"]), list(pip.get("unmatched") or [])
+    if unmatched:
+        return f"[WARN] pip: {n} packages recorded; no recorded file for {', '.join(map(str, unmatched))}"
+    return f"[OK] pip: {n} packages recorded"
+
+
 def _fix_tools(settings: Settings, offline: Path | None) -> list[str]:
     """doctor --fix for the registry: record the Hayabusa that deps just installed, then install
     every registry tool (from `offline` when given). One line per result; never raises."""
@@ -195,9 +212,12 @@ def run_doctor(config_dir: Path | None = None, fix: bool = False, offline: Path 
     deps.register_registry_tools(settings)  # user entries too (never raises)
     fix_lines: list[str] = []
     if fix:
-        core = [d for d in deps.REGISTRY if not deps.is_registry_dependency(d.name)]
+        offline = Path(offline) if offline is not None else None
+        # with --offline the Hayabusa zip and rules come from the folder too (never downloaded)
+        core = deps.with_offline([d for d in deps.REGISTRY if not deps.is_registry_dependency(d.name)],
+                                 offline)
         checks = fix_missing(settings, core, allow_install=True)
-        fix_lines = _fix_tools(settings, Path(offline) if offline is not None else None)
+        fix_lines = _fix_tools(settings, offline)
     else:
         checks = check_tools(settings)
     required = {d.name: d.required for d in deps.REGISTRY}
@@ -208,7 +228,7 @@ def run_doctor(config_dir: Path | None = None, fix: bool = False, offline: Path 
         print(f"[{'OK' if c.ok else 'FAIL'}] {c.name}: {c.detail}")
         if not c.ok and required.get(c.name, True):
             failed_required = True
-    for line in fix_lines + registry_lines(settings):  # advisory only: never fails doctor
+    for line in fix_lines + [pip_line(settings)] + registry_lines(settings):  # advisory: never fails doctor
         print(line)
     for line in defender_lines(settings):  # advisory only: never fails doctor
         print(line)

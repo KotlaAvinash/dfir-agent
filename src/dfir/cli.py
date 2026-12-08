@@ -432,12 +432,20 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
     stage("case", open_case)
 
     def check_deps() -> None:
-        required = {d.name: d.required for d in deps.REGISTRY}
-        for c in fix_missing(settings):
+        # registry tools and .NET are not run dependencies: a missing one falls back to Dissect
+        core = [d for d in deps.REGISTRY if not deps.is_registry_dependency(d.name)]
+        required = {d.name: d.required for d in core}
+        for c in fix_missing(settings, core):
+            if deps.is_registry_dependency(c.name):
+                continue
             if not c.ok:
                 _say(f"[deps] {c.name}: FAIL {c.detail}")
                 if required.get(c.name, True):
                     limitations.append(f"missing dependency {c.name}: {c.detail}")
+        fallback = deps.missing_pipeline_tools(settings)
+        if fallback:
+            _say(f"[deps] not installed or not runnable, falling back to Dissect / other parsers: "
+                 f"{', '.join(fallback)} (dfir doctor shows why)")
 
     stage("deps", check_deps)
 

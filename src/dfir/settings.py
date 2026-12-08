@@ -74,6 +74,20 @@ DEFAULT_LINUX_PLUGIN_GROUPS = {
 }
 
 
+# Volatility 3 plugins, one pipeline step per group (`volatility_<group>`). `handles` is optional and
+# heavy: add `handles: [windows.handles.Handles]` in settings.yaml to enable it.
+DEFAULT_MEMORY_PLUGIN_GROUPS = {
+    "processes": ["windows.pslist.PsList", "windows.pstree.PsTree"],
+    "psscan": ["windows.psscan.PsScan"],
+    "cmdline": ["windows.cmdline.CmdLine"],
+    "network": ["windows.netscan.NetScan"],
+    "dlls": ["windows.dlllist.DllList"],
+    "malfind": ["windows.malware.malfind.Malfind"],
+    "services": ["windows.svcscan.SvcScan"],
+    "registry": ["windows.registry.hivelist.HiveList", "windows.registry.userassist.UserAssist"],
+}
+
+
 def check_plugin_groups(groups, name: str = "dissect_plugin_groups") -> dict[str, list[str]]:
     """Validate a group name -> plugin list mapping (order kept); return a copy. Group names
     become step ids, so they must be identifiers; every group needs at least one plugin."""
@@ -142,6 +156,7 @@ DEFAULT_ARTIFACT_CATEGORIES = {
     "authlog": "auth", "messages": "syslog", "journal": "syslog", "audit": "auth",
     "wtmp": "auth", "btmp": "auth", "lastlog": "auth", "commandhistory": "execution",
     "cronjobs": "persistence", "ssh": "persistence", "dpkg": "other", "packagemanager": "other",
+    "memory": "memory", "pcap": "network",
 }
 DEFAULT_CATEGORY_FAMILIES = {
     "eventlogs": "eventlogs",
@@ -149,7 +164,7 @@ DEFAULT_CATEGORY_FAMILIES = {
     "registry": "execution_persistence", "accounts": "execution_persistence",
     "filesystem": "filesystem", "browser": "browser", "edr": "edr", "proxy": "proxy",
     "syslog": "linux_logs", "auth": "linux_logs", "web": "web", "cloud": "cloud",
-    "network": "other", "other": "other",
+    "memory": "memory", "network": "network", "other": "other",
 }
 
 
@@ -161,6 +176,11 @@ class Settings:
         default_factory=lambda: {g: list(p) for g, p in DEFAULT_DISSECT_PLUGIN_GROUPS.items()})
     linux_plugin_groups: dict[str, list[str]] = field(
         default_factory=lambda: {g: list(p) for g, p in DEFAULT_LINUX_PLUGIN_GROUPS.items()})
+    memory_plugin_groups: dict[str, list[str]] = field(
+        default_factory=lambda: {g: list(p) for g, p in DEFAULT_MEMORY_PLUGIN_GROUPS.items()})
+    volatility_symbols_dir: Path | None = None  # extra Volatility symbol directory (windows.zip packs)
+    volatility_offline: bool = False  # never try to download symbols
+    volatility_backend: str = "dfir.parsers.vol_backend:run_plugin"  # "module:function"
     sql_row_cap: int = 200
     tool_output_chars: int = 20000
     agent_max_steps: int = 60
@@ -198,6 +218,7 @@ class Settings:
     def __post_init__(self) -> None:
         self.dissect_plugin_groups = check_plugin_groups(self.dissect_plugin_groups)
         self.linux_plugin_groups = check_plugin_groups(self.linux_plugin_groups, "linux_plugin_groups")
+        self.memory_plugin_groups = check_plugin_groups(self.memory_plugin_groups, "memory_plugin_groups")
         self.agent_db_memory_limit = check_memory_limit(self.agent_db_memory_limit, "agent_db_memory_limit")
         self.loader_memory_limit = check_memory_limit(self.loader_memory_limit, "loader_memory_limit")
 
@@ -222,6 +243,11 @@ def load_settings(path: Path) -> Settings:
         tools[name] = p if p.is_absolute() else root / p
     if data.get("cases_root"):
         data["cases_root"] = Path(str(data["cases_root"])).expanduser()
+    if data.get("volatility_symbols_dir"):
+        vs = Path(str(data["volatility_symbols_dir"])).expanduser()
+        data["volatility_symbols_dir"] = vs if vs.is_absolute() else root / vs
+    if not isinstance(data.get("volatility_offline", False), bool):
+        raise ValueError(f"settings: volatility_offline must be true or false, not {data['volatility_offline']!r}")
     if data.get("log_profiles_dir"):
         data["log_profiles_dir"] = Path(str(data["log_profiles_dir"])).expanduser()
     else:

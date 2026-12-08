@@ -42,7 +42,7 @@ def test_drive_letter_move_keeps_id_label_and_state(tmp_path):
     assert Manifest.load(tmp_path / "m.json").items[0].moved_from == str(old.resolve())
 
 
-def test_pcap_is_unsupported_with_network_label(tmp_path):
+def test_pcap_routed_to_pcap_playbook(tmp_path):
     from dfir.intake.labels import assign_labels
     p = tmp_path / "in" / "cap.pcap"
     p.parent.mkdir()
@@ -50,8 +50,40 @@ def test_pcap_is_unsupported_with_network_label(tmp_path):
     m = build_manifest([p.parent])
     assign_labels(m)
     it = m.items[0]
-    assert it.kind == "pcap" and it.status == "unsupported" and it.playbook is None
+    assert it.kind == "pcap" and it.status == "pending" and it.playbook == "pcap"
+    assert not any("no M1 playbook" in n for n in it.notes)
     assert it.label.startswith("N001_")
+
+
+def test_memory_routed_to_memory_playbook(tmp_path):
+    import random
+    from dfir.intake.labels import assign_labels
+    d = tmp_path / "in"
+    d.mkdir()
+    (d / "a_ws.vmem").write_bytes(random.Random(11).randbytes(64 * 1024))
+    (d / "b_lime.bin").write_bytes(b"EMiL" + b"\x01\x00\x00\x00" + b"\x00" * 4088)
+    m = build_manifest([d])
+    assign_labels(m)
+    assert len(m.items) == 2
+    for it in m.items:
+        assert it.kind == "memory", (it.path.name, it.kind)
+        assert it.status == "pending" and it.playbook == "memory"
+        assert not any("no M1 playbook" in n for n in it.notes)
+        assert it.label.startswith("M")
+
+
+def test_encrypted_memory_or_pcap_stays_encrypted(tmp_path, monkeypatch):
+    from dfir.intake import manifest as mf
+    from dfir.intake.identify import Identification
+    d = tmp_path / "in"
+    d.mkdir()
+    (d / "cap.pcap").write_bytes(b"\x00" * 64)
+    (d / "ram.mem").write_bytes(b"\x00" * 64)
+    kinds = {"cap.pcap": "pcap", "ram.mem": "memory"}
+    monkeypatch.setattr(mf, "_safe_identify", lambda p: Identification(kinds[p.name], True, []))
+    m = build_manifest([d])
+    assert {(i.kind, i.status, i.playbook) for i in m.items} == {
+        ("pcap", "encrypted", None), ("memory", "encrypted", None)}
 
 
 def test_different_size_is_not_a_move(tmp_path):

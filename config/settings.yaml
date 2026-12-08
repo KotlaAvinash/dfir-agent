@@ -14,7 +14,7 @@ tools:
 #   filesystem: [lnk]
 #   browser: [browser.history]
 # Volatility 3 plugins for memory images by group: each group is its own pipeline step
-# `memory_<group>`. The heavy handles plugin is not a default; to enable it add a group named
+# `volatility_<group>`. The heavy handles plugin is not a default; to enable it add a group named
 # handles with the single plugin windows.handles.Handles.
 # memory_plugin_groups:
 #   processes: [windows.pslist.PsList, windows.pstree.PsTree]

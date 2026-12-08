@@ -65,7 +65,7 @@ def test_vol_row_pslist_parent_and_ts():
               "CreateTime": datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
               "Offset(V)": 0xFFFF8000}
     r = vol_row("windows.pslist.PsList", values, "E001", "WS-TEST01", 0,
-                names={600: "services.exe"})
+                names={600: ("services.exe", datetime(2026, 1, 2, 3, 2, 5, tzinfo=timezone.utc))})
     assert r["kind"] == "event"
     assert r["artifact"] == r["event_type"] == "memory.pslist"
     assert r["pid"] == 4321
@@ -158,7 +158,7 @@ def test_vol_row_other_mappings():
                   "E001", "h", 0)
     assert dll["object_path"].endswith("ntdll.dll") and dll["ts_utc"] == "2026-01-02T03:30:05+00:00"
     tree = vol_row("windows.pstree.PsTree", fake_vol.ROWS["windows.pstree.PsTree"][3][1],
-                   "E001", "h", 0, depth=3, names={600: "services.exe"})
+                   "E001", "h", 0, depth=3, names={600: ("services.exe", fake_vol._t(2))})
     assert tree["object_path"] == r"C:\ProgramData\upd\evil.exe"
     assert tree["parent_process"] == "services.exe" and tree["extra"]["depth"] == 3
 
@@ -167,6 +167,78 @@ def test_vol_row_message_has_at_most_eight_fields():
     values = {f"K{i}": i for i in range(12)}
     r = vol_row("windows.foo.Foo", values, "E001", "h", 0)
     assert r["message"].count("=") == 8
+
+
+# --- final review fixes ---
+
+def _t(minute: int) -> datetime:
+    return datetime(2026, 1, 2, 3, minute, 5, tzinfo=timezone.utc)
+
+
+def test_parent_process_guards_against_pid_reuse():
+    child = {"PID": 4321, "PPID": 600, "ImageFileName": "child.exe", "CreateTime": _t(10)}
+    # PID 600 was reused: the process remembered under it was created after the child
+    reused = vol_row("windows.psscan.PsScan", child, "E001", "h", 0,
+                     names={600: ("unrelated.exe", _t(20))})
+    assert reused["parent_process"] is None
+    assert reused["extra"]["PPID"] == 600
+    # the real parent, created before the child
+    normal = vol_row("windows.psscan.PsScan", child, "E001", "h", 0,
+                     names={600: ("services.exe", _t(2))})
+    assert normal["parent_process"] == "services.exe"
+    same = vol_row("windows.pslist.PsList", child, "E001", "h", 0,
+                   names={600: ("services.exe", _t(10))})
+    assert same["parent_process"] == "services.exe"
+    # unknown creation time on either side: no parent claimed
+    assert vol_row("windows.pslist.PsList", child, "E001", "h", 0,
+                   names={600: ("services.exe", None)})["parent_process"] is None
+    no_ct = {k: v for k, v in child.items() if k != "CreateTime"}
+    assert vol_row("windows.pslist.PsList", no_ct, "E001", "h", 0,
+                   names={600: ("services.exe", _t(2))})["parent_process"] is None
+
+
+def test_remember_keeps_name_and_create_time():
+    names: dict = {}
+    memory._remember(names, {"PID": 7, "Process": "a.exe"})  # cmdline: no CreateTime
+    assert names[7] == ("a.exe", None)
+    memory._remember(names, {"PID": 7, "ImageFileName": "a.exe", "CreateTime": _t(1)})
+    assert names[7] == ("a.exe", _t(1))
+    memory._remember(names, {"PID": 7, "ImageFileName": "b.exe", "CreateTime": _t(9)})
+    assert names[7] == ("a.exe", _t(1))  # first process seen with the PID is kept
+
+
+def test_volatility_psscan_reused_pid_gets_no_parent(tmp_path, monkeypatch):
+    rows = {"windows.psscan.PsScan": [
+        (0, {"PID": 600, "PPID": 4, "ImageFileName": "newer.exe", "CreateTime": _t(40)}),
+        (0, {"PID": 4321, "PPID": 600, "ImageFileName": "old.exe", "CreateTime": _t(10)}),
+        (0, {"PID": 4400, "PPID": 600, "ImageFileName": "kid.exe", "CreateTime": _t(45)}),
+    ]}
+    monkeypatch.setitem(fake_vol.ROWS, "windows.psscan.PsScan", rows["windows.psscan.PsScan"])
+    ctx = _ctx(tmp_path, step="volatility_psscan", params={"plugins": ["windows.psscan.PsScan"]},
+               deps={"memory_info": {"host": "WS-TEST01"}})
+    out = Volatility().run(_item(_image(tmp_path)), ctx)
+    assert out.status == "done", out.notes
+    by_pid = {r["pid"]: r for r in _rows(out)}
+    assert by_pid[4321]["parent_process"] is None
+    assert by_pid[4400]["parent_process"] == "newer.exe"
+
+
+def test_malfind_raw_ref_has_region_start():
+    r = vol_row("windows.malware.malfind.Malfind",
+                {"PID": 1, "Process": "x.exe", "Start VPN": 0x1E0000, "End VPN": 0x1E0FFF,
+                 "Hexdump": "00"}, "E001", "h", 2)
+    assert r["event"]["raw_ref"] == "E001:memory.malfind:0x1e0000#2"
+
+
+def test_netscan_listening_socket_has_no_dst_ip():
+    base = {"Offset": 0xE0001000, "Proto": "TCPv4", "LocalAddr": "10.0.0.5", "LocalPort": 445,
+            "ForeignPort": 0, "State": "LISTENING", "PID": 4, "Owner": "System"}
+    for foreign in ("*", "0.0.0.0", "::", ""):
+        r = vol_row("windows.netscan.NetScan", {**base, "ForeignAddr": foreign}, "E001", "h", 0)
+        assert r["dst_ip"] is None, foreign
+        assert r["extra"]["ForeignAddr"] == foreign
+    r = vol_row("windows.netscan.NetScan", {**base, "ForeignAddr": "192.0.2.10"}, "E001", "h", 0)
+    assert r["dst_ip"] == "192.0.2.10"
 
 
 # --- brief tests: memory_info ---

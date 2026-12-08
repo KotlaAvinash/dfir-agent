@@ -49,9 +49,10 @@ MISSING_LIMITATION = "volatility3 is not available ({detail}): run dfir doctor -
 MALFIND_RULE = ("memory.malfind", "Injected code candidate (malfind)", ["T1055"])
 
 _MAX_MSG_FIELDS = 8
-_OFFSET_KEYS = ("Offset(V)", "Offset(P)", "Offset", "Hive Offset")
-_HEX_KEYS = frozenset(_OFFSET_KEYS) | {"Start VPN", "End VPN", "Base", "Size", "HandleValue",
+_OFFSET_KEYS = ("Offset(V)", "Offset(P)", "Offset", "Hive Offset", "Start VPN")
+_HEX_KEYS = frozenset(_OFFSET_KEYS) | {"End VPN", "Base", "Size", "HandleValue",
                                         "GrantedAccess"}
+_NO_REMOTE = frozenset({"", "*", "0.0.0.0", "::"})  # netscan ForeignAddr of listening sockets
 _PROCESS_PLUGINS = ("pslist", "psscan", "pstree")
 
 # short name -> columns: ts, pid (bool), process, object_path, src_ip, dst_ip, action, message-first
@@ -82,8 +83,8 @@ def short_name(plugin: str) -> str:
     return (parts[-2] if len(parts) >= 2 else parts[-1]).lower()
 
 
-def _ts(v) -> str | None:
-    """A datetime (or an ISO-like string, as windows.info gives SystemTime) -> ISO-8601 UTC."""
+def _utc(v) -> datetime | None:
+    """A datetime (or an ISO-like string, as windows.info gives SystemTime) -> aware UTC."""
     if isinstance(v, str):
         try:
             v = datetime.fromisoformat(v.strip())
@@ -94,9 +95,31 @@ def _ts(v) -> str | None:
     if v.tzinfo is None or v.tzinfo.utcoffset(v) is None:
         v = v.replace(tzinfo=timezone.utc)
     try:
-        return v.astimezone(timezone.utc).isoformat()
+        return v.astimezone(timezone.utc)
     except (OverflowError, ValueError):
         return None
+
+
+def _ts(v) -> str | None:
+    """A datetime (or an ISO-like string) -> ISO-8601 UTC."""
+    u = _utc(v)
+    return None if u is None else u.isoformat()
+
+
+def _parent(values: dict, names: dict[int, tuple[str, datetime | None]]) -> str | None:
+    """The name of the process remembered under PPID, only when it was created no later than
+    this one: Windows reuses PIDs and psscan reports exited processes, so a PID seen earlier
+    may belong to a newer, unrelated process. Unknown creation times give None (PPID stays in
+    ``extra``)."""
+    ppid = _int_or_none(values.get("PPID"))
+    cand = names.get(ppid) if ppid is not None else None
+    if cand is None:
+        return None
+    name, parent_ct = cand
+    child_ct = _utc(values.get("CreateTime"))
+    if parent_ct is None or child_ct is None or parent_ct > child_ct:
+        return None
+    return name
 
 
 def _first(values: dict, keys) -> object:
@@ -109,6 +132,12 @@ def _first(values: dict, keys) -> object:
 
 def _str(v) -> str | None:
     return None if v in (None, "") else str(v)
+
+
+def _remote(v) -> str | None:
+    """A foreign address, or None for a listening socket's wildcard (the value stays in extra)."""
+    s = _str(v)
+    return None if s is None or s.strip() in _NO_REMOTE else s
 
 
 def _msg_value(k: str, v) -> object:
@@ -144,8 +173,12 @@ def _is_mz(hexdump) -> bool:
 
 
 def vol_row(plugin: str, values: dict, evidence_id: str, host: str, seq: int, depth: int = 0,
-            names: dict[int, str] | None = None, source_file: str | None = None) -> dict:
-    """Pure: one Volatility row -> one event row (a detection row for ``malfind``)."""
+            names: dict[int, tuple[str, datetime | None]] | None = None,
+            source_file: str | None = None) -> dict:
+    """Pure: one Volatility row -> one event row (a detection row for ``malfind``).
+
+    ``names``: PID -> (process name, CreateTime) of the processes seen so far, for
+    ``parent_process`` (see ``_parent``)."""
     short = short_name(plugin)
     m = _MAPPINGS.get(short)
     art = "memory." + short
@@ -154,10 +187,7 @@ def vol_row(plugin: str, values: dict, evidence_id: str, host: str, seq: int, de
         ts = next((v for v in values.values() if isinstance(v, datetime)), None)
     else:
         ts = values.get(m["ts"]) if m.get("ts") else None
-    parent = None
-    if short in _PROCESS_PLUGINS and names:
-        ppid = _int_or_none(values.get("PPID"))
-        parent = names.get(ppid) if ppid is not None else None
+    parent = _parent(values, names) if short in _PROCESS_PLUGINS and names else None
     extra = {str(k): _json_safe(v) for k, v in values.items()}
     if depth > 0:
         extra["depth"] = depth
@@ -173,7 +203,7 @@ def vol_row(plugin: str, values: dict, evidence_id: str, host: str, seq: int, de
         "pid": _int_or_none(values.get("PID")) if m.get("pid", True) else None,
         "parent_process": parent,
         "src_ip": _str(values.get(m["src"])) if m.get("src") else None,
-        "dst_ip": _str(values.get(m["dst"])) if m.get("dst") else None,
+        "dst_ip": _remote(values.get(m["dst"])) if m.get("dst") else None,
         "object_path": _str(_first(values, m.get("path", ()))),
         "action": _str(values.get(m["action"])) if m.get("action") else None,
         "message": _message(short, values, m.get("first", ())),
@@ -429,11 +459,17 @@ def _plugins(ctx: StepContext) -> list[str]:
         p for group in ctx.settings.memory_plugin_groups.values() for p in group))
 
 
-def _remember(names: dict[int, str], values: dict) -> None:
+def _remember(names: dict[int, tuple[str, datetime | None]], values: dict) -> None:
+    """PID -> (name, CreateTime) of the first process seen with that PID (a later row with a
+    known CreateTime replaces an entry without one)."""
     pid = _int_or_none(values.get("PID"))
     name = values.get("ImageFileName") or values.get("Process")
-    if pid is not None and isinstance(name, str) and name:
-        names.setdefault(pid, name)
+    if pid is None or not isinstance(name, str) or not name:
+        return
+    ct = _utc(values.get("CreateTime"))
+    old = names.get(pid)
+    if old is None or (old[1] is None and ct is not None):
+        names[pid] = (name, ct)
 
 
 @register
@@ -476,7 +512,7 @@ class Volatility:
         plugin_log, framework_log = _start_logs(ctx.work_dir)
         rows_file = ctx.work_dir / "rows.jsonl"
         notes: list[str] = []
-        names: dict[int, str] = {}
+        names: dict[int, tuple[str, datetime | None]] = {}
         total = 0
         problems = False
         write_error: BaseException | None = None

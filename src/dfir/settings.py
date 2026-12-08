@@ -37,7 +37,7 @@ DEFAULT_DISSECT_PLUGIN_GROUPS = {
 }
 
 
-# Volatility 3 plugins, one pipeline step per group (`memory_<group>`). `handles` is optional and
+# Volatility 3 plugins, one pipeline step per group (`volatility_<group>`). `handles` is optional and
 # heavy: add `handles: [windows.handles.Handles]` in settings.yaml to enable it.
 DEFAULT_MEMORY_PLUGIN_GROUPS = {
     "processes": ["windows.pslist.PsList", "windows.pstree.PsTree"],

@@ -440,3 +440,92 @@ def test_playbook_pcap_loads():
     steps = {s.id: s for s in pb_.steps}
     assert steps["hash"].timeout_s is None
     assert steps["pcap_parse"].needs == [] and steps["pcap_parse"].parser == "pcap_parse"
+
+
+# --- final review fixes ---
+
+def test_http_query_secrets_masked_and_detected(tmp_path):
+    secret, key = "Zq9-synthetic-pw", "tok-synthetic-77"
+    get = (f"GET /login?User=alice.test&PassWord={secret}&x=1&api_key={key} HTTP/1.1\r\n"
+           f"Host: site.example\r\n\r\n").encode()
+    proxy = (f"GET http://proxy.example/p?token={key} HTTP/1.1\r\n"
+             f"Host: proxy.example\r\n\r\n").encode()
+    frames = [(T0, pb.tcp_frame("10.0.0.1", 50020, "10.0.0.2", 80, pb.TCP_PSH | pb.TCP_ACK, get)),
+              (T0 + 1, pb.tcp_frame("10.0.0.1", 50021, "10.0.0.3", 8080,
+                                    pb.TCP_PSH | pb.TCP_ACK, proxy))]
+    out, rows = _run(tmp_path, frames)
+    assert out.status == "done", out.notes
+    text = Path(out.rows_file).read_text(encoding="utf-8")
+    assert secret not in text and key not in text
+    http = {r["dst_ip"]: r for r in rows if r["kind"] == "event" and r["artifact"] == "pcap.http"}
+    h = http["10.0.0.2"]
+    masked = "/login?User=alice.test&PassWord=***&x=1&api_key=***"
+    assert h["extra"]["uri"] == masked
+    assert h["object_path"] == "http://site.example" + masked
+    assert h["message"] == "http GET http://site.example" + masked
+    assert http["10.0.0.3"]["object_path"] == "http://proxy.example/p?token=***"
+    dets = _detections(rows, "pcap.cleartext_credentials")
+    assert len(dets) == 2
+    by_dst = {d["event"]["dst_ip"]: d["event"] for d in dets}
+    ev = by_dst["10.0.0.2"]
+    assert ev["extra"]["protocol"] == "http-query" and ev["action"] == "http-query"
+    assert ev["extra"]["username"] == "alice.test"
+    assert ev["extra"]["password_length"] == len(secret)
+    assert ev["object_path"] == "http://site.example" + masked
+    assert by_dst["10.0.0.3"]["extra"]["username"] is None
+    assert by_dst["10.0.0.3"]["extra"]["password_length"] == len(key)
+
+
+def test_http_query_without_secrets_untouched(tmp_path):
+    get = b"GET /search?q=pass&user=bob HTTP/1.1\r\nHost: site.example\r\n\r\n"
+    frames = [(T0, pb.tcp_frame("10.0.0.1", 50030, "10.0.0.2", 80, pb.TCP_PSH | pb.TCP_ACK, get))]
+    out, rows = _run(tmp_path, frames)
+    (h,) = [r for r in rows if r["kind"] == "event" and r["artifact"] == "pcap.http"]
+    assert h["extra"]["uri"] == "/search?q=pass&user=bob"
+    assert _detections(rows, "pcap.cleartext_credentials") == []
+
+
+def _udp_polls(dport, gaps):
+    frames, t = [], T0
+    for i, gap in enumerate(gaps):
+        t += gap
+        frames.append((t, pb.udp_frame("10.0.0.5", 41000 + i, "10.0.0.9", dport,
+                                       b"\x23" + b"\x00" * 47)))
+    return frames
+
+
+def test_ntp_polls_are_not_beacons(tmp_path):
+    gaps = [0.0] + [64.0] * 11
+    out, rows = _run(tmp_path, _udp_polls(123, gaps))
+    assert out.status == "done", out.notes
+    assert _detections(rows, "pcap.beacon") == []
+    (tmp_path / "ctl").mkdir()  # the same polls on another port are a beacon
+    out, rows = _run(tmp_path / "ctl", _udp_polls(1234, gaps))
+    assert len(_detections(rows, "pcap.beacon")) == 1
+
+
+def test_run_never_raises_on_unexpected_error(tmp_path, monkeypatch):
+    from dfir.parsers import pcap_parse
+
+    def boom(*a, **k):
+        raise RuntimeError("synthetic declare failure")
+
+    monkeypatch.setattr(pcap_parse, "declare_file", boom)
+    frames, *_ = _mixed_frames()
+    out, rows = _run(tmp_path, frames)  # must not raise
+    assert out.status == "partial"
+    assert any("pcap_parse failed: RuntimeError: synthetic declare failure" in n
+               for n in out.notes)
+    assert len(rows) == 7 and out.tool == "dpkt"
+    assert out.artifacts["packets"] == 6
+
+    monkeypatch.undo()
+
+    def bad_init(self, *a, **k):
+        raise RuntimeError("synthetic init failure")
+
+    monkeypatch.setattr(pcap_parse._Parse, "__init__", bad_init)
+    (tmp_path / "b").mkdir()
+    out, rows = _run(tmp_path / "b", frames)
+    assert out.status == "failed" and out.rows_file is None
+    assert any("synthetic init failure" in n for n in out.notes)

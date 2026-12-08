@@ -13,8 +13,11 @@ Detections (``kind: detection``, nested event with artifact ``pcap.detection``):
 ``pcap.dns_rare_tld`` (once per distinct query name; after ``_MAX_RARE_NAMES`` distinct names
 the rule stops and says so in a note), ``pcap.beacon`` (regular connections per (src, dst, dst
 port, proto); at most ``_BEACON_MAX_STARTS`` start times per pair, ``_BEACON_MAX_PAIRS`` pairs and
-``_BEACON_MAX_TOTAL_STARTS`` start times overall are kept, with a note when a cap is hit) and
-``pcap.cleartext_credentials`` (the password itself is never written, only its length).
+``_BEACON_MAX_TOTAL_STARTS`` start times overall are kept, with a note when a cap is hit;
+(proto, port) pairs in ``_BEACON_EXCLUDED``, i.e. NTP, are not checked) and
+``pcap.cleartext_credentials`` (the password itself is never written, only its length). The
+values of secret HTTP query parameters (``_SECRET_PARAMS``) are written as ``***`` in the http
+row and raise a ``pcap.cleartext_credentials`` detection with protocol ``http-query``.
 
 Failures never leave ``run``: undecodable packets, failed flow rows and failed beacon analyses
 are counted and noted separately (step ``partial``); a row-writing error (e.g. disk full) stops
@@ -35,6 +38,7 @@ import time
 from array import array
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote_plus
 
 from dfir.activity import declare_file
 from dfir.intake.manifest import EvidenceItem
@@ -59,6 +63,12 @@ _USER_RE = re.compile(rb"^USER[ \t]+(\S+)", re.I | re.M)
 _TCP_FLAG_NAMES = ("FIN", "SYN", "RST", "PSH", "ACK", "URG", "ECE", "CWR")
 _VLAN_TYPES = (0x8100, 0x88A8, 0x9100)
 _NULL_IP_FAMILIES = (2, 24, 28, 30)  # AF_INET and the BSD/macOS AF_INET6 values
+_BEACON_EXCLUDED = frozenset({("udp", 123)})  # (proto, dst port) polled by design: NTP
+# HTTP query parameters whose values are masked in rows (case-insensitive names)
+_SECRET_PARAMS = frozenset({"password", "passwd", "pwd", "pass", "passphrase", "secret", "token",
+                            "apikey", "api_key"})
+_USER_PARAMS = ("user", "username", "login", "email")
+_MASK = "***"
 
 _RULES = {
     "pcap.dns_rare_tld": ("DNS query to a rarely used TLD", "low", ["T1071.004"]),
@@ -129,6 +139,35 @@ def _non_ip(linktype: int, buf: bytes) -> bool:
         return (int.from_bytes(buf[:4], "little") not in _NULL_IP_FAMILIES
                 and int.from_bytes(buf[:4], "big") not in _NULL_IP_FAMILIES)
     return False
+
+
+def _mask_query(uri: str) -> tuple[str, dict | None]:
+    """``uri`` with the values of secret query parameters (``_SECRET_PARAMS``) replaced by
+    ``***``, and the credential found: {"username", "password_length"} of the first secret
+    parameter (username from a user/username/login/email parameter), or None."""
+    path, q, rest = uri.partition("?")
+    if not q:
+        return uri, None
+    query, hash_, frag = rest.partition("#")
+    parts = query.split("&")
+    secret_len: int | None = None
+    users: dict[str, str] = {}
+    for i, part in enumerate(parts):
+        k, eq, v = part.partition("=")
+        if not eq:
+            continue
+        name = unquote_plus(k).strip().lower()
+        if name in _SECRET_PARAMS:
+            if secret_len is None:
+                secret_len = len(unquote_plus(v))
+            parts[i] = f"{k}={_MASK}"
+        elif name in _USER_PARAMS:
+            users.setdefault(name, unquote_plus(v))
+    if secret_len is None:
+        return uri, None
+    user = next((users[n] for n in _USER_PARAMS if users.get(n)), None)
+    return (f"{path}?{'&'.join(parts)}{hash_}{frag}",
+            {"username": user, "password_length": secret_len})
 
 
 def _first(e: BaseException | None) -> str:
@@ -303,7 +342,9 @@ class _Parse:
                      {**self._ports(pkt), "qname": qname, "tld": tld})
 
     def _http(self, pkt: pd.Packet, http: dict) -> str:
-        method, uri, host, ua = http["method"], http["uri"], http.get("host"), http.get("user_agent")
+        """Write the http row (secret query values masked); returns the masked URL."""
+        method, host, ua = http["method"], http.get("host"), http.get("user_agent")
+        uri, cred = _mask_query(http["uri"])
         if method == "CONNECT" or uri.lower().startswith(("http://", "https://")):
             url = uri  # proxy request: the target is in the request line
         else:
@@ -314,6 +355,9 @@ class _Parse:
         extra = {**self._ports(pkt), "host": host, "uri": uri, "user_agent": ua}
         self._write(self._event("pcap.http", "http.request", pkt.ts, pkt.frame, pkt.src, pkt.dst,
                                 url, method, msg, extra))
+        if cred:
+            self._credential_row(pkt, url, "http-query", cred["username"],
+                                 cred["password_length"])
         return url
 
     def _tls(self, pkt: pd.Packet, tls: dict | None) -> None:
@@ -341,7 +385,10 @@ class _Parse:
         user = cred.get("username")
         if user is None and key is not None and cred.get("protocol") in ("ftp", "pop3"):
             user = self.users.get(key)  # USER came in an earlier packet of the same flow
-        proto, n = cred.get("protocol"), cred.get("password_length")
+        self._credential_row(pkt, url, cred.get("protocol"), user, cred.get("password_length"))
+
+    def _credential_row(self, pkt: pd.Packet, url: str | None, proto: str | None,
+                        user: str | None, n: int | None) -> None:
         extra = {**self._ports(pkt), "protocol": proto, "username": user, "password_length": n}
         self._detect("pcap.cleartext_credentials", pkt.ts, pkt.frame, pkt.src, pkt.dst, url,
                      proto, f"cleartext credentials {proto} {_ep(pkt.src, pkt.sport)} -> "
@@ -377,6 +424,8 @@ class _Parse:
                                 None, f.proto, msg, extra))
 
     def _beacon_add(self, f: pd.Flow) -> None:
+        if (f.proto, f.dport) in _BEACON_EXCLUDED:
+            return
         if self.beacon_starts >= _BEACON_MAX_TOTAL_STARTS:
             self.beacon_starts_full = True
             return
@@ -466,9 +515,39 @@ class PcapParse:
                 "command": ["dpkt", "pcap_parse", str(item.path)]}
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
-        info = self.describe(item, ctx)
-        tool, version, command = info["tool"], info["tool_version"], info["command"]
-        host = item.host or item.label or item.evidence_id
+        """Never raises: an unexpected error is a limitation (``partial`` when rows were
+        written, else ``failed``) with a note."""
+        meta = {"tool": "dpkt", "tool_version": "", "command": []}
+        host = None
+        state: dict = {}
+        try:
+            info = self.describe(item, ctx)
+            meta = {k: info[k] for k in ("tool", "tool_version", "command")}
+            host = item.host or item.label or item.evidence_id
+            return self._run(item, ctx, meta, host, state)
+        except Exception as e:  # never out of a parser
+            note = f"pcap_parse failed: {type(e).__name__}: {e}"
+            out, st, rows_file = state.get("out"), state.get("parse"), state.get("rows_file")
+            if out is not None:
+                try:
+                    out.close()
+                except Exception:
+                    pass
+            packets, flows = (st.packets, st.flows_out) if st is not None else (0, 0)
+            artifacts = {"host": host, "packets": packets, "flows": flows}
+            if st is None or not st.rows:
+                return StepOutput("failed", None, artifacts, [note], **meta)
+            notes = [note, "rows written before the error are kept"]
+            try:
+                outputs = [declare_file(rows_file, "jsonl", rows=st.rows)]
+            except Exception as de:
+                outputs = []
+                notes.append(f"rows.jsonl could not be declared: {type(de).__name__}: {de}")
+            return StepOutput("partial", rows_file, artifacts, notes, **meta, outputs=outputs)
+
+    def _run(self, item: EvidenceItem, ctx: StepContext, meta: dict, host: str,
+             state: dict) -> StepOutput:
+        tool, version, command = meta["tool"], meta["tool_version"], meta["command"]
 
         def failed(note: str, notes: list[str] | None = None, packets=0, flows=0) -> StepOutput:
             return StepOutput("failed", None, {"host": host, "packets": packets, "flows": flows},
@@ -483,17 +562,17 @@ class PcapParse:
         except Exception as e:  # unreadable, not a capture, header cut off
             return failed(f"could not read capture {item.path.name}: {e}")
 
-        rows_file = ctx.work_dir / "rows.jsonl"
+        rows_file = state["rows_file"] = ctx.work_dir / "rows.jsonl"
         try:
             ctx.work_dir.mkdir(parents=True, exist_ok=True)
-            out = _open_rows(rows_file)
+            out = state["out"] = _open_rows(rows_file)
         except Exception as e:
             return failed(f"could not write rows: {e}")
 
         notes: list[str] = []
         partial = False
         write_error: BaseException | None = None
-        st = _Parse(out, item, host, lt)
+        st = state["parse"] = _Parse(out, item, host, lt)
         try:
             try:
                 for frame, ts, buf in pd.iter_packets(item.path):

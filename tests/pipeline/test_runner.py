@@ -1328,12 +1328,63 @@ def test_dissect_group_resume_key_includes_engine(tmp_path):
     st = PlaybookStep(id="dissect_execution", parser="dissect_windows", params=params,
                       expanded_from="dissect_windows")
     settings = Settings(workers=1, tools={})
+    base_key = "params:" + json.dumps(params, sort_keys=True)
     key = runner._resume_key(item, st, settings, {})
-    assert key == ("params:" + json.dumps(params, sort_keys=True) + "|engine:"
-                   + json.dumps({"amcache": "ez", "prefetch": "ez"}, sort_keys=True))
+    # the effective hand-over (engine ez AND the EZ step registered): amcache's step is not yet
+    assert key == base_key + "|engine:" + json.dumps({"prefetch": "ez_pecmd"}, sort_keys=True)
+    settings.artifact_engine = {**settings.artifact_engine, "prefetch": "both"}
+    assert runner._resume_key(item, st, settings, {}) == base_key  # both: the group still runs it
     settings.artifact_engine = {**settings.artifact_engine, "prefetch": "dissect"}
-    assert runner._resume_key(item, st, settings, {}) != key
+    assert runner._resume_key(item, st, settings, {}) == base_key
     plain = PlaybookStep(id="dissect_accounts", parser="dissect_windows",
                          params={"group": "accounts", "plugins": ["users"]})
     assert runner._resume_key(item, plain, settings, {}) == "params:" + json.dumps(
         {"group": "accounts", "plugins": ["users"]}, sort_keys=True)
+
+
+def test_dissect_group_resume_key_changes_when_an_ez_step_is_registered(tmp_path, monkeypatch):
+    # Important 2: a later task registering ez_amcacheparser hands amcache over: the group reruns
+    from dfir.parsers import dissect_windows as dw
+    from dfir.pipeline.playbooks import PlaybookStep
+    item = EvidenceItem("E001", tmp_path / "img.E01")
+    st = PlaybookStep(id="dissect_execution", parser="dissect_windows",
+                      params={"group": "execution", "plugins": ["prefetch", "amcache.applications"]})
+    settings = Settings(workers=1, tools={})
+    before = runner._resume_key(item, st, settings, {})
+    monkeypatch.setattr(dw, "_ez_step_registered", lambda step: step in ("ez_pecmd", "ez_amcacheparser"))
+    after = runner._resume_key(item, st, settings, {})
+    assert after != before
+    assert after.endswith("|engine:" + json.dumps({"amcache.applications": "ez_amcacheparser",
+                                                   "prefetch": "ez_pecmd"}, sort_keys=True))
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="EZ tools are Windows tools")
+def test_ez_step_reruns_when_the_extraction_it_follows_reruns(env, monkeypatch):
+    # Important 3: a step that ran with no input runs again once extract_triage runs again
+    _tests_on_path()
+    from eztools.fake_ez import install_fake_ez
+    from dfir.toolreg import status as tstatus
+    case, manifest, settings, con, pbdir, _ = env
+    tstatus.clear_caches()
+    record = case.dir.parent / "argv log.jsonl"
+    monkeypatch.setenv("FAKE_EZ_MODE", "ok")
+    monkeypatch.setenv("FAKE_EZ_TOOL", "JLECmd")  # no canned CSV: exits 0 with no records
+    monkeypatch.setenv("FAKE_EZ_RECORD", str(record))
+    tools = case.dir.parent / "dfir tools"
+    install_fake_ez(tools, "JLECmd")
+    settings.tools_dir = tools
+    _write_raw_pb(pbdir, "t", "  - {id: extract, parser: jl_extract_parser}\n"
+                              "  - {id: ez_jle, parser: ez_jle_fake, after: [extract]}\n")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["extract"].status == "failed"
+    assert recs["ez_jle"].status == "done"
+    assert recs["ez_jle"].notes[0].startswith("no JLECmd input in 02_extracted and Dissect has no jumplist")
+    assert not record.exists()
+    (case.dir / "make_input").write_text("x", encoding="utf-8")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["extract"].status == "done"
+    assert recs["ez_jle"].status == "done" and "no data: JLECmd found no records" in recs["ez_jle"].notes
+    assert len(record.read_text(encoding="utf-8").splitlines()) == 1  # the tool ran on the new input
+    run_pipeline(case, manifest, settings, con)  # nothing reran: the EZ step is reused
+    runs = [r["args"][0] for r in _custody(case) if r["action"] == "parse"]
+    assert runs.count("ez_jle") == 2 and runs.count("extract") == 2

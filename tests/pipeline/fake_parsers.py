@@ -235,6 +235,33 @@ class CtxParser:
                                          "dep": ctx.dep_artifacts}, [])
 
 
+@register
+class JlExtractParser:
+    """Fails until ``<case>/make_input`` exists; then writes one synthetic jump list where JLECmd
+    looks (02_extracted/<label>/C/Users/...)."""
+    name = "jl_extract_parser"
+    emits_rows = False
+
+    def run(self, item, ctx):
+        if not (ctx.case_dir / "make_input").exists():
+            return StepOutput("failed", None, {}, ["no input yet"])
+        d = (ctx.extract_dir / "C" / "Users" / "u1" / "AppData" / "Roaming" / "Microsoft" / "Windows"
+             / "Recent" / "AutomaticDestinations")
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "0000000000000001.automaticDestinations-ms").write_bytes(b"synthetic")
+        return StepOutput("done", None, {}, [])
+
+
+from dfir.parsers.ez_step import EzStep  # noqa: E402
+
+
+@register
+class EzJleFake(EzStep):
+    """An EZ step on JLECmd (its jumplist key has no Dissect fallback), for runner tests."""
+    name = "ez_jle_fake"
+    tool = "JLECmd"
+
+
 def _declare(path, fmt, rows=None):
     from dfir.activity import OutputFile
 

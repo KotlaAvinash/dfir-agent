@@ -407,6 +407,46 @@ def _run_plugin(target, plugin: str, evidence_id: str, host: str, out, notes: li
     return n, state, reason
 
 
+def _run_plugins(target, plugins: list[str], evidence_id: str, host: str, out, plog
+                 ) -> tuple[int, list[str], list[str]]:
+    """Run ``plugins`` in order into ``out`` (one log line each in ``plog``); (rows, states, notes).
+    Shared by the dissect_<group> steps and the EZ steps' Dissect fallback."""
+    notes: list[str] = []
+    total = 0
+    states: list[str] = []
+    with _UnsplitCommands() as unsplit:
+        for plugin in plugins:
+            before = unsplit.count
+            n, state, reason = _run_plugin(target, plugin, evidence_id, host, out, notes)
+            if unsplit.count > before:  # values kept whole: the records are all there
+                notes.append(f"{plugin}: {unsplit.count - before} command value(s) not split "
+                             f"(unbalanced quotes)")
+            states.append(state)
+            total += n
+            plog.write(f"plugin={plugin} records={n} status={state} reason={reason}\n")
+            plog.flush()
+    return total, states, notes
+
+
+def plugins_status(total: int, states: list[str], plugins: list[str], notes: list[str]
+                   ) -> tuple[str, list[str]]:
+    """The step status for a plugin run: ``done`` with a "no data" note when Dissect says none of the
+    artifacts exist on the image, ``failed`` with no rows, else ``partial`` when any plugin was not
+    fully read, else ``done``."""
+    if total == 0 and states and all(s == "unsupported" for s in states):
+        # Dissect says none of the group's artifacts exist on this image: nothing failed
+        return "done", [f"no data: {', '.join(plugins)} not present on this image"]
+    if total == 0:
+        return "failed", notes
+    return ("partial" if any(s != "ok" for s in states) else "done"), notes
+
+
+def owned_plugins(plugins: list[str], settings) -> dict[str, str]:
+    """{plugin: EZ step that parses it instead} for this group under ``settings`` (the effective
+    hand-over: engine ``ez`` and the step registered). The runner keys group results on it."""
+    return {p: step for _key, (step, ps) in _split_owned(list(plugins), settings)[1].items() for p in ps}
+
+
 @register
 class DissectWindows:
     """Record plugins of one group (``ctx.params["plugins"]``, set by the playbook's per-group
@@ -457,35 +497,12 @@ class DissectWindows:
             failure.notes = [*owned_notes, *failure.notes]
             return failure
 
-        notes: list[str] = []
-        total = 0
-        skipped = False
-        states: list[str] = []
         # rows are written and flushed as they come, so a step killed on timeout keeps them
         with rows_file.open("w", encoding="utf-8", newline="\n") as out, \
-                plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog, \
-                _UnsplitCommands() as unsplit:
+                plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog:
             log_owned(plog)
-            for plugin in plugins:
-                before = unsplit.count
-                n, state, reason = _run_plugin(target, plugin, item.evidence_id, host, out, notes)
-                if unsplit.count > before:  # values kept whole: the records are all there
-                    notes.append(f"{plugin}: {unsplit.count - before} command value(s) not split "
-                                 f"(unbalanced quotes)")
-                skipped = skipped or state != "ok"
-                states.append(state)
-                total += n
-                plog.write(f"plugin={plugin} records={n} status={state} reason={reason}\n")
-                plog.flush()
-
-        if total == 0 and states and all(s == "unsupported" for s in states):
-            # Dissect says none of the group's artifacts exist on this image: nothing failed
-            status = "done"
-            notes = [f"no data: {', '.join(plugins)} not present on this image"]
-        elif total == 0:
-            status = "failed"
-        else:
-            status = "partial" if skipped else "done"
+            total, states, notes = _run_plugins(target, plugins, item.evidence_id, host, out, plog)
+        status, notes = plugins_status(total, states, plugins, notes)
         notes = [*owned_notes, *notes]
         return StepOutput(status, rows_file, {"host": host}, notes,
                           tool=tool, tool_version=version, command=command,

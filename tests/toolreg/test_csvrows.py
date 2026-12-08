@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from dfir.toolreg.csvrows import CsvReader, make_row, parse_ts
+from dfir.toolreg.csvrows import CsvReader, image_path, make_row, parse_ts
 
 
 def _write(tmp_path: Path, data: bytes) -> Path:
@@ -99,6 +99,33 @@ def test_make_row_shape(tmp_path):
     assert no_ts["event_type"] == "exec" and no_ts["message"] == "m"
     assert no_ts["raw_ref"] == "E:tools:T:x.csv#L2"
     assert no_ts["extra"]["tool"] == "T" and no_ts["extra"]["tool_col"] == "col value"
+
+
+def test_image_path_spaces_and_mixed_separators():
+    ex = r"F:\dfir agent\cases\My Case\02_extracted\E001 label"
+    assert image_path(ex + r"\C\Windows\Prefetch\CALC.EXE-1.pf", ex) == r"C:\Windows\Prefetch\CALC.EXE-1.pf"
+    mixed = "f:/DFIR AGENT/cases/my case\\02_extracted/e001 LABEL/c/Program Files/App x/a b.exe"
+    assert image_path(mixed, ex) == r"C:\Program Files\App x\a b.exe"
+    assert image_path("\\\\?\\" + ex + r"\D\data\x.txt", ex) == r"D:\data\x.txt"
+    assert image_path(ex + "\\C", ex) == "C:\\"
+    from pathlib import Path
+    assert image_path(ex + r"\C\x.pf", Path(ex)) == r"C:\x.pf"  # a Path works too
+    # outside the extract folder, or not a drive folder under it: unchanged
+    assert image_path(r"C:\Windows\Prefetch\X.pf", ex) == r"C:\Windows\Prefetch\X.pf"
+    assert image_path(ex + r"\_index.csv", ex) == ex + r"\_index.csv"
+    assert image_path(r"F:\dfir agent\cases\My Case\02_extracted\E001 labelX\C\a", ex).endswith("labelX\\C\\a")
+    assert image_path(r"\VOLUME{0000}\TEMP\A.EXE", ex) == r"\VOLUME{0000}\TEMP\A.EXE"
+    assert image_path("", ex) is None and image_path(None, ex) is None
+    assert image_path("x", None) == "x"
+
+
+def test_make_row_object_path_in_image_raw_kept_in_extra():
+    ex = r"F:\case dir\02_extracted\L"
+    raw = ex + r"\C\Windows\Prefetch\A.EXE-1.pf"
+    row = make_row(evidence_id="E", host="", tool="PECmd", artifact="prefetch", csv_rel="x.csv", line=2,
+                   rec={"SourceFilename": raw}, ts=None, object_path=raw, extract_dir=ex)
+    assert row["object_path"] == r"C:\Windows\Prefetch\A.EXE-1.pf"
+    assert row["extra"]["SourceFilename"] == raw
 
 
 def test_make_row_message_first_8_columns():

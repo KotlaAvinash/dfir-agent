@@ -33,6 +33,7 @@ from dfir.toolreg.status import ToolStatus, tool_status
 _FLUSH_S = 1.0  # rows reach rows.jsonl at least this often (kept if the step is killed)
 _MIN_TIMEOUT_S = 60  # the tools' share of the step timeout is never less than this ...
 _MARGIN_S = 60  # ... and leaves this much of it for mapping the CSVs and writing the outputs
+_MIN_INVOCATION_S = 30  # one invocation gets what is left of that share, but at least this
 _TAIL_LINES = 8
 _TRUNCATE = 4000
 _TRUNCATED = "…[truncated]"
@@ -110,6 +111,9 @@ class EzStep:
 
     name = ""
     tool: str = ""
+    # the runner runs the step again whenever a step it comes after (extract_triage) runs again:
+    # its input is the files that step wrote
+    follows_inputs = True
 
     # --- what the tool owns --------------------------------------------------------------------
 
@@ -204,7 +208,7 @@ class EzStep:
     def map_csv(self, csv_path: Path, csv_rel: str, evidence_id: str, host: str) -> Iterator[dict]:
         """Rows of one CSV the tool wrote (default: every column in ``extra``, no timestamp)."""
         for line, rec in self.read_csv(csv_path):
-            yield make_row(evidence_id=evidence_id, host=host, tool=self.tool, artifact=self.tool.lower(),
+            yield self.row(evidence_id=evidence_id, host=host, artifact=self.tool.lower(),
                            csv_rel=csv_rel, line=line, rec=rec, ts=None)
 
     def extra_key(self, settings) -> str:
@@ -233,7 +237,7 @@ class EzStep:
                     if invs:
                         return {"tool": self.tool, "tool_version": st.version, "command": list(invs[0].argv)}
             if wanted:
-                plugins = [p for k in wanted for p in ENGINE_KEYS[k][2]]
+                plugins = [p for k in wanted if engine_for(k, ctx.settings) == "ez" for p in ENGINE_KEYS[k][2]]
                 if plugins:
                     return {"tool": "dissect.target", "tool_version": dw._version(),
                             "command": self._dissect_command(item, plugins)}
@@ -263,34 +267,71 @@ class EzStep:
 
     def _dissect_note(self, settings) -> str:
         keys = list(self._keys())
-        groups = [g for g, plugins in (getattr(settings, "dissect_plugin_groups", None) or {}).items()
-                  if any(engine_key_for_plugin(str(p)) in keys for p in plugins)]
+        steps = self._group_steps(keys, settings)
         head = f"artifact_engine is dissect for {', '.join(keys)}"
-        if not groups:
+        if not steps:
             return f"{head}: no dissect_plugin_groups group has a plugin for it, so it is not parsed"
-        steps = ", ".join(f"dissect_{g}" for g in groups)
-        return f"{head}: parsed by the {steps} step{'s' if len(groups) > 1 else ''}"
+        return f"{head}: parsed by the {', '.join(steps)} step{'s' if len(steps) > 1 else ''}"
+
+    def _group_steps(self, keys: list[str], settings) -> list[str]:
+        """The dissect_<group> steps whose plugins cover ``keys``."""
+        return [f"dissect_{g}" for g, plugins in (getattr(settings, "dissect_plugin_groups", None) or {}).items()
+                if any(engine_key_for_plugin(str(p)) in keys for p in plugins)]
+
+    def row(self, **kw) -> dict:
+        """``csvrows.make_row`` for this step: its tool, and the extract dir the tool read, so a path
+        column given as ``object_path`` becomes the path in the image (raw value kept in ``extra``)."""
+        kw.setdefault("tool", self.tool)
+        kw.setdefault("extract_dir", self.__dict__.get("_extract_dir"))
+        return make_row(**kw)
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         settings = ctx.settings
         wanted = self._wanted(settings)
         if not wanted:
             return StepOutput("done", None, notes=[self._dissect_note(settings)], tool=self.tool)
+        self.__dict__["_extract_dir"] = ctx.extract_dir
         host = item.host or ""
         ctx.work_dir.mkdir(parents=True, exist_ok=True)
-        st = tool_status(self.tool, settings)
-        roots = self._roots(ctx)
-        inputs = self.inputs(ctx, roots) if roots else []
         raw_dir = self._raw_dir(ctx)
         _clear_csvs(raw_dir)  # the raw folder holds this step's latest output only
-        if st.available and st.exe is not None and inputs:
-            invs = self.invocations(st.exe, inputs, raw_dir, ctx)
-            if invs:
-                return self._run_tool(item, ctx, st, invs, host, raw_dir)
-        unavailable = not st.available or st.exe is None
+        version = ""
+        try:
+            st = tool_status(self.tool, settings)
+            version = st.version
+            unavailable = not st.available or st.exe is None
+            roots = self._roots(ctx)
+            inputs = self.inputs(ctx, roots) if roots and not unavailable else []
+            invs = self.invocations(st.exe, inputs, raw_dir, ctx) if inputs else []
+        except Exception as e:  # noqa: BLE001 - a broken registry entry or status is a limitation
+            why = f"{self.tool} unavailable (error: {type(e).__name__}: {e})"
+            return self._fallback(item, ctx, wanted, host, why, True, raw_dir, version)
+        if invs:
+            out = self._run_tool(item, ctx, st, invs, host, raw_dir)
+            if out.status == "failed":
+                return self._after_tool_failure(item, ctx, wanted, host, raw_dir, out)
+            return out
         why = (f"{self.tool} unavailable ({st.reason}: {st.detail})" if unavailable
                else f"no {self.tool} input in 02_extracted")
-        return self._fallback(item, ctx, wanted, host, why, unavailable, raw_dir, st)
+        return self._fallback(item, ctx, wanted, host, why, unavailable, raw_dir, version)
+
+    def _after_tool_failure(self, item, ctx: StepContext, wanted: list[str], host: str, raw_dir: Path,
+                            out: StepOutput) -> StepOutput:
+        """The tool ran and failed with no rows: the Dissect fallback runs too (keys set to ``ez``).
+        Status follows the fallback's rows (``partial``; ``failed`` when it found none either)."""
+        ez_keys = [k for k in wanted if engine_for(k, ctx.settings) == "ez"]
+        if not any(ENGINE_KEYS[k][2] for k in ez_keys):
+            return out
+        fb = self._fallback(item, ctx, wanted, host, f"{self.tool} failed with no rows", False, raw_dir,
+                            out.tool_version)
+        rows = next((o.rows for o in fb.outputs if Path(o.path).name == "rows.jsonl"), 0) or 0
+        keep = [o for o in out.outputs if Path(o.path).name != "rows.jsonl"]
+        fb.status = "partial" if rows else "failed"
+        fb.notes = [*out.notes, *fb.notes]
+        fb.outputs = [*fb.outputs, *keep]
+        fb.artifacts = {**fb.artifacts, "ez_command": list(out.command)}
+        fb.log_file = out.log_file
+        return fb
 
     def _map_into(self, path: Path, rel: str, item, host: str, out, notes: list[str],
                   clock: list[float]) -> tuple[int, int]:
@@ -319,7 +360,8 @@ class EzStep:
         log = ctx.work_dir / f"{self.tool.lower()}.log"
         log.write_bytes(b"")
         total = ctx.timeout_s or ctx.settings.step_timeout_s or 7200
-        per = max(_MIN_TIMEOUT_S, total - _MARGIN_S) / len(invs)
+        budget = max(_MIN_TIMEOUT_S, total - _MARGIN_S)  # the tools' share of the step timeout
+        deadline = time.monotonic() + budget
         rows_file = ctx.work_dir / "rows.jsonl"
         notes: list[str] = []
         outputs = []
@@ -328,7 +370,17 @@ class EzStep:
         failed = 0
         clock = [time.monotonic()]
         with rows_file.open("w", encoding="utf-8", newline="\n") as out:
-            for inv in invs:
+            for i, inv in enumerate(invs):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    failed += 1
+                    left = invs[i:]
+                    notes.append(f"{len(left)} {self.tool} invocation(s) not run "
+                                 f"({', '.join(x.label for x in left)}): the step's tool time budget of "
+                                 f"{budget:.0f}s was used up")
+                    break
+                # each invocation may use what is left of the budget (at least _MIN_INVOCATION_S)
+                per = min(budget, max(_MIN_INVOCATION_S, remaining))
                 inv.csv_dir.mkdir(parents=True, exist_ok=True)
                 with open(log, "ab") as lf:
                     lf.write(f"== {inv.label}: {json.dumps(inv.argv)}\n".encode("utf-8"))
@@ -351,7 +403,7 @@ class EzStep:
                         pass
                 if res.timed_out:
                     failed += 1
-                    notes.append(f"{self.tool} timed out after {per:g}s on {inv.label}; "
+                    notes.append(f"{self.tool} timed out after {per:.0f}s on {inv.label}; "
                                  f"log tail: {_tail(log, offset)}")
                 elif res.error is not None:
                     failed += 1
@@ -376,23 +428,31 @@ class EzStep:
                           log_file=log)
 
     def _fallback(self, item, ctx: StepContext, wanted: list[str], host: str, why: str,
-                  unavailable: bool, raw_dir: Path, st: ToolStatus) -> StepOutput:
-        plugins = [p for k in wanted for p in ENGINE_KEYS[k][2]]
+                  unavailable: bool, raw_dir: Path, tool_version: str) -> StepOutput:
+        """Dissect in-process for the wanted keys set to ``ez`` (a ``both`` key is already parsed by
+        its dissect_<group> step: running its plugins here too would load every record twice)."""
+        settings = ctx.settings
+        ez_keys = [k for k in wanted if engine_for(k, settings) == "ez"]
+        both_keys = [k for k in wanted if engine_for(k, settings) == "both"]
+        plugins = [p for k in ez_keys for p in ENGINE_KEYS[k][2]]
+        no_plugin = [k for k in ez_keys if not ENGINE_KEYS[k][2]]
         notes: list[str] = []
         if plugins:
             notes.append(f"{why}; parsed with Dissect plugins {', '.join(plugins)} instead")
-        elif unavailable:
+        elif unavailable or not no_plugin:
             notes.append(why)
-        for k in wanted:
-            if ENGINE_KEYS[k][2]:
-                continue
+        for k in no_plugin:
             lead = f"{self.tool} unavailable" if unavailable else why
             notes.append(f"{lead} and Dissect has no {k} plugin: {_HUMAN.get(k, k)} not parsed")
+        for k in both_keys:
+            steps = self._group_steps([k], settings)
+            by = f"the {', '.join(steps)} step{'s' if len(steps) > 1 else ''}" if steps else "no dissect_<group> step"
+            notes.append(f"artifact_engine both for {k}: parsed with Dissect by {by}, not again here")
         rows_file = ctx.work_dir / "rows.jsonl"
         artifacts = {"host": host, "raw_dir": str(raw_dir), "engine": "dissect-fallback"}
         if not plugins:
             rows_file.write_text("", encoding="utf-8")
-            return StepOutput("done", rows_file, artifacts, notes, tool=self.tool, tool_version=st.version,
+            return StepOutput("done", rows_file, artifacts, notes, tool=self.tool, tool_version=tool_version,
                               outputs=[declare_file(rows_file, "jsonl", rows=0)])
         command = self._dissect_command(item, plugins)
         version = dw._version()
@@ -406,29 +466,10 @@ class EzStep:
             host = host or dhost or ""
             artifacts["host"] = host
             plugin_log = ctx.work_dir / "dissect.log"
-            total = 0
-            states: list[str] = []
-            pnotes: list[str] = []
             with rows_file.open("w", encoding="utf-8", newline="\n") as out, \
-                    plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog, \
-                    dw._UnsplitCommands() as unsplit:
-                for p in plugins:
-                    before = unsplit.count
-                    n, state, reason = dw._run_plugin(target, p, item.evidence_id, host, out, pnotes)
-                    if unsplit.count > before:
-                        pnotes.append(f"{p}: {unsplit.count - before} command value(s) not split "
-                                      f"(unbalanced quotes)")
-                    states.append(state)
-                    total += n
-                    plog.write(f"plugin={p} records={n} status={state} reason={reason}\n")
-                    plog.flush()
-            if total == 0 and all(s == "unsupported" for s in states):
-                status = "done"
-                pnotes = [f"no data: {', '.join(plugins)} not present on this image"]
-            elif total == 0:
-                status = "failed"
-            else:
-                status = "done" if all(s == "ok" for s in states) else "partial"
+                    plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog:
+                total, states, pnotes = dw._run_plugins(target, plugins, item.evidence_id, host, out, plog)
+            status, pnotes = dw.plugins_status(total, states, plugins, pnotes)
             return StepOutput(status, rows_file, artifacts, [*notes, *pnotes], tool="dissect.target",
                               tool_version=version, command=command,
                               outputs=[declare_file(rows_file, "jsonl", rows=total),
@@ -459,7 +500,7 @@ class EzPECmd(EzStep):
         for line, rec in self.read_csv(csv_path):
             exe = rec.get("ExecutableName") or ""
             if timeline:
-                yield make_row(evidence_id=evidence_id, host=host, tool=self.tool, artifact="prefetch.run",
+                yield self.row(evidence_id=evidence_id, host=host, artifact="prefetch.run",
                                csv_rel=csv_rel, line=line, rec=rec, ts=parse_ts(rec.get("RunTime")),
                                process=exe, event_type="execution", message=f"prefetch.run: {exe} ran")
                 continue
@@ -467,7 +508,9 @@ class EzPECmd(EzStep):
             for col in ("FilesLoaded", "Directories"):
                 if col in rec:
                     rec[col] = _truncate(rec[col])
-            yield make_row(evidence_id=evidence_id, host=host, tool=self.tool, artifact="prefetch",
+            # SourceFilename is the host path of the copy in 02_extracted: row() gives object_path as
+            # the path in the image (the raw value stays in extra)
+            yield self.row(evidence_id=evidence_id, host=host, artifact="prefetch",
                            csv_rel=csv_rel, line=line, rec=rec, ts=parse_ts(rec.get("LastRun")),
                            process=exe, object_path=rec.get("SourceFilename"), event_type="prefetch",
                            message=(f"prefetch: {exe} run_count={rec.get('RunCount') or ''} "

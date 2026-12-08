@@ -39,7 +39,7 @@ from dfir.logs.profiles import load_profiles
 from dfir.pathsafe import long_path
 from dfir.intake.log_sources import parse_context
 from dfir.intake.manifest import EvidenceItem, Manifest
-from dfir.eztools.catalog import engine_for, engine_key_for_plugin
+from dfir.parsers.dissect_windows import owned_plugins
 from dfir.pipeline import base as pbase
 from dfir.pipeline.base import StepContext, StepOutput, get_parser
 from dfir.pipeline.playbooks import USE_SETTINGS, Playbook, load_playbook
@@ -476,11 +476,13 @@ def _resume_key(item: EvidenceItem, st, settings: Settings, cache: dict, case: C
             return ""
     if getattr(st, "params", None):  # an expanded group step: editing the group's list reruns it
         key = "params:" + json.dumps(st.params, sort_keys=True)
-        if st.parser == "dissect_windows":  # which plugins the EZ steps own changes the group's rows
-            keys = sorted({k for p in st.params.get("plugins") or []
-                           if (k := engine_key_for_plugin(str(p))) is not None})
-            if keys:
-                key += "|engine:" + json.dumps({k: engine_for(k, settings) for k in keys}, sort_keys=True)
+        if st.parser == "dissect_windows":  # the plugins handed to an EZ step change the group's rows
+            try:
+                owned = owned_plugins([str(p) for p in st.params.get("plugins") or []], settings)
+            except Exception:  # noqa: BLE001
+                owned = {}
+            if owned:
+                key += "|engine:" + json.dumps(owned, sort_keys=True)
         return key
     if st.parser != "log_parse":
         return ""
@@ -631,9 +633,15 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             else:
                 todo[key] = (item, st)
 
-    for key in [k for k in order if k in records and planned[k][1].parser == "listing_check"]:
-        # the comparison reads what the steps it comes after wrote: it is redone when they run again
-        if any((key[0], n) in todo for n in planned[key][1].after):
+    def follows_inputs(st) -> bool:
+        """Steps that read what the steps they come after wrote (listing_check, the EZ tool steps on
+        02_extracted): redone when one of those runs again."""
+        return st.parser == "listing_check" or bool(
+            getattr(pbase._REGISTRY.get(st.parser), "follows_inputs", False))
+
+    for key in [k for k in order if k in records and follows_inputs(planned[k][1])]:
+        st_ = planned[key][1]
+        if any((key[0], n) in todo for n in [*st_.after, *st_.needs]):
             records.pop(key)
             settled.pop(key, None)
             arts.pop(key, None)

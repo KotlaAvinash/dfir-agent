@@ -100,6 +100,34 @@ def parse_ts(value: str | None) -> str | None:
     return dt.isoformat()
 
 
+def _win_parts(value: str) -> list[str]:
+    s = value.replace("/", "\\")
+    if s.startswith("\\\\?\\UNC\\"):
+        s = "\\\\" + s[8:]
+    elif s.startswith("\\\\?\\") or s.startswith("\\\\.\\"):
+        s = s[4:]
+    return [p for p in s.split("\\") if p not in ("", ".")]
+
+
+def image_path(value: str | None, extract_dir: Path | str | None) -> str | None:
+    """A path a tool printed for a file it read from ``02_extracted/<label>`` as the path in the
+    image: ``<extract_dir>\\<drive>\\rest`` -> ``<DRIVE>:\\rest`` (either separator, any case,
+    ``\\\\?\\`` prefix allowed). A value outside ``extract_dir`` (or not a path) is returned
+    unchanged; None / "" -> None."""
+    if not value:
+        return None
+    if not extract_dir or not isinstance(value, str):
+        return value
+    base = [p.lower() for p in _win_parts(str(extract_dir))]
+    parts = _win_parts(value.strip())
+    if len(parts) <= len(base) or [p.lower() for p in parts[:len(base)]] != base:
+        return value
+    drive, rest = parts[len(base)], parts[len(base) + 1:]
+    if len(drive) != 1 or not drive.isalpha():
+        return value
+    return f"{drive.upper()}:\\" + "\\".join(rest)
+
+
 def _int_or_none(v):
     try:
         return int(v)
@@ -111,10 +139,14 @@ def make_row(*, evidence_id: str, host: str, tool: str, artifact: str, csv_rel: 
              ts: str | None, event_type: str | None = None, message: str | None = None, user: str | None = None,
              process: str | None = None, object_path: str | None = None, action: str | None = None,
              src_ip: str | None = None, dst_ip: str | None = None, pid=None, source_file: str | None = None,
-             ref_prefix: str = "ez") -> dict:
+             ref_prefix: str = "ez", extract_dir: Path | str | None = None) -> dict:
     """A store event row (the shape of ``dissect_windows.record_to_row``) for one CSV record.
     ``extra`` holds the provenance (tool, csv, line) and every non-empty column as read; a column
-    named like a provenance key is kept as ``<name>_col``."""
+    named like a provenance key is kept as ``<name>_col``. With ``extract_dir`` (the
+    ``02_extracted/<label>`` folder the tool read), ``object_path`` is given as the path in the image
+    (``image_path``); the raw value stays in ``extra``."""
+    if extract_dir is not None:
+        object_path = image_path(object_path, extract_dir)
     cols = {str(k): v for k, v in rec.items() if v not in (None, "")}
     extra: dict = {"tool": tool, "csv": csv_rel, "line": line}
     for k, v in cols.items():

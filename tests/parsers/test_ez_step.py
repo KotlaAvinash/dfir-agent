@@ -180,12 +180,94 @@ def test_pecmd_timeout_partial(env, monkeypatch):
     assert any("timed out after 5" in n and "working..." in n for n in out.notes)
 
 
-def test_pecmd_tool_fails_without_rows_is_failed(env):
+def test_pecmd_tool_fails_without_rows_falls_back_partial(env):
+    # Ruling B: the tool ran and failed with no rows: Dissect parses the artifact too
+    item, ctx, cmd, pre = env("crash")
+    out = EzPECmd().run(item, ctx)
+    assert out.status == "partial", out.notes
+    assert any("exited 3" in n and "fatal: synthetic crash" in n for n in out.notes)
+    assert "PECmd failed with no rows; parsed with Dissect plugins prefetch instead" in out.notes
+    assert [r["artifact"] for r in _rows(out)] == ["prefetch", "prefetch"]
+    assert out.artifacts["engine"] == "dissect-fallback"
+    assert out.artifacts["ez_command"][:3] == [str(cmd), "-d", str(pre)]
+    assert out.log_file == ctx.work_dir / "pecmd.log"
+    names = {Path(o.path).name: o for o in out.outputs}
+    assert names["rows.jsonl"].rows == 2 and "pecmd.log" in names and "dissect.log" in names
+
+
+def test_pecmd_tool_fails_and_fallback_finds_nothing_is_failed(env, monkeypatch):
+    def unsupported(self, name):
+        from dissect.target.exceptions import UnsupportedPluginError
+        raise UnsupportedPluginError("nope")
+
+    monkeypatch.setattr(_FakeTarget, "get_function", unsupported)
     item, ctx, _cmd, _pre = env("crash")
     out = EzPECmd().run(item, ctx)
-    assert out.status == "failed"
-    assert any("exited 3" in n and "fatal: synthetic crash" in n for n in out.notes)
-    assert _rows(out) == [] and out.artifacts["engine"] == "ez"
+    assert out.status == "failed" and _rows(out) == []
+    assert any("exited 3" in n for n in out.notes)
+
+
+def test_pecmd_engine_both_unavailable_gives_no_fallback_rows(env):
+    # Important 1: under `both` the dissect_<group> step already runs the plugin
+    item, ctx, _cmd, _pre = env("ok", installed=False, engine={"prefetch": "both"})
+    out = EzPECmd().run(item, ctx)
+    assert out.status == "done" and _rows(out) == []
+    assert _FakeTarget.opened == []
+    assert "artifact_engine both for prefetch: parsed with Dissect by the dissect_execution step, " \
+           "not again here" in out.notes
+    assert out.notes[0].startswith("PECmd unavailable (not_installed: ")
+
+
+def test_status_or_inputs_error_falls_back(env, monkeypatch):
+    # Minor 2: an exception from tool_status / inputs / the registry never escapes run()
+    item, ctx, _cmd, _pre = env("ok")
+
+    def boom(*a, **k):
+        raise RuntimeError("status broke")
+
+    with monkeypatch.context() as m:
+        m.setattr(ez_step, "tool_status", boom)
+        out = EzPECmd().run(item, ctx)
+    assert out.notes[0] == ("PECmd unavailable (error: RuntimeError: status broke); "
+                            "parsed with Dissect plugins prefetch instead")
+    assert out.artifacts["engine"] == "dissect-fallback" and len(_rows(out)) == 2
+    with monkeypatch.context() as m:
+        m.setattr(EzPECmd, "inputs", lambda self, c, r: boom())
+        out = EzPECmd().run(item, ctx)
+    assert out.notes[0].startswith("PECmd unavailable (error: RuntimeError: status broke)")
+    assert _argvs(env) == []
+
+
+def test_deadline_skips_remaining_invocations_and_keeps_rows(env, monkeypatch):
+    # Minor 4: one deadline for the step; an invocation past it is not run
+    monkeypatch.setattr(ez_step, "_MIN_TIMEOUT_S", 1)
+    monkeypatch.setattr(ez_step, "_MARGIN_S", 0)
+    monkeypatch.setattr(ez_step, "_MIN_INVOCATION_S", 1)
+    item, ctx, _cmd, _pre = env("sleep", timeout_s=4)
+    d_pre = ctx.extract_dir / "D" / "Windows" / "Prefetch"
+    d_pre.mkdir(parents=True)
+    (d_pre / "ZULU.EXE-0000ZZZZ.pf").write_bytes(b"SCCA synthetic")
+    out = EzPECmd().run(item, ctx)
+    assert out.status == "partial", out.notes
+    assert len(_rows(out)) == 2  # the first invocation's half CSV
+    assert len(_argvs(env)) == 1
+    assert any(n.startswith("PECmd timed out after 4s on C/Windows/Prefetch") for n in out.notes)
+    assert ("1 PECmd invocation(s) not run (D/Windows/Prefetch): the step's tool time budget of 4s "
+            "was used up") in out.notes
+
+
+def test_pecmd_object_path_is_the_path_in_the_image(env, tmp_path):
+    # Ruling A: SourceFilename is the host path of the copy; object_path is the in-image path
+    item, ctx, _cmd, pre = env("ok")
+    host_copy = str(pre / "ALPHA.EXE-0000AAAA.pf").replace("\\", "/", 3)  # mixed separators
+    csv_path = tmp_path / "case dir" / "pecmd.csv"
+    csv_path.write_text("SourceFilename,ExecutableName,RunCount,LastRun\r\n"
+                        f"\"{host_copy}\",ALPHA.EXE,1,2026-01-02 03:04:05\r\n", encoding="utf-8")
+    step = EzPECmd()
+    step.__dict__["_extract_dir"] = ctx.extract_dir
+    (row,) = list(step.map_csv(csv_path, "pecmd.csv", "E001", "HOST1"))
+    assert row["object_path"] == r"C:\Windows\Prefetch\ALPHA.EXE-0000AAAA.pf"
+    assert row["extra"]["SourceFilename"] == host_copy
 
 
 def test_pecmd_unavailable_falls_back_to_dissect(env):

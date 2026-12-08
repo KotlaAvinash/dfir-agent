@@ -54,6 +54,28 @@ def test_failed_step_does_not_stop_others(env):
     assert _count(con) == 3
 
 
+def test_failed_step_never_ends_without_a_note(env):
+    """B3: a parser that returns 'failed' with no note is a bug; the runner says so."""
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("s", "silent_fail_parser", [])])
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["s"].status == "failed"
+    assert len(recs["s"].notes) == 1
+    assert recs["s"].notes[0].startswith("step failed without a reason (bug): parser silent_fail_parser")
+    assert case.load_state("steps")["E001"]["s"]["notes"] == recs["s"].notes
+
+
+def test_failed_step_with_blank_notes_gets_the_reason_note(env):
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("s", "blank_fail_parser", [])])
+    act = ActivityLog(case.dir, "r1")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con, activity=act)}
+    assert recs["s"].status == "failed"
+    assert any(n.startswith("step failed without a reason (bug):") for n in recs["s"].notes)
+    fin = _fin(load_activity(case.dir), "s")[0]  # the activity log's error says it too
+    assert "step failed without a reason (bug)" in (fin.get("error") or "")
+
+
 def test_rerun_skips_done_and_no_duplicates(env):
     case, manifest, settings, con, pbdir, _ = env
     _write_pb(pbdir, "t", [("ok", "ok_parser", []), ("boom", "boom_parser", [])])

@@ -232,6 +232,25 @@ def test_end_of_run_recheck_marks_the_step_to_run_again(env):
     assert "rerun" not in case.load_state("steps")["E001"]["l"]
 
 
+def test_read_blocked_by_antivirus_is_the_limitation_and_runs_again(env):
+    """B1: a parser that could not read its tool's output because antivirus blocked it (listed in
+    StepOutput.blocked) gets the antivirus limitation, is partial, and runs again next time."""
+    case, manifest, settings, con, pbdir, _ = env
+    _write_pb(pbdir, "t", [("b", "blocked_read_parser", [])])
+    act = ActivityLog(case.dir, "r1")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con, activity=act)}
+    msg = QUARANTINE_NOTE.format(file="tool.csv")
+    assert recs["b"].status == "partial" and recs["b"].notes == [msg]
+    entry = case.load_state("steps")["E001"]["b"]
+    assert entry["status"] == "partial" and entry["rerun"] == ["tool.csv"]
+    assert any(r["kind"] == "output_removed" and r["action"] == "b" for r in load_activity(case.dir))
+    _write_pb(pbdir, "t", [("b", "ok_parser", [])])  # exclusions added: this time it reads fine
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["b"].status == "done" and _parse_runs(case, "b") == 2
+    assert any("tool.csv" in n and "run again" in n for n in recs["b"].notes), recs["b"].notes
+    assert "rerun" not in case.load_state("steps")["E001"]["b"]
+
+
 def test_reused_records_carry_their_watch_for_the_recheck(env):
     case, manifest, settings, con, pbdir, _ = env
     _write_pb(pbdir, "t", [("l", "logging_parser", [])])

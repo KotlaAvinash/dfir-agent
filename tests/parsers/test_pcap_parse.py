@@ -250,6 +250,26 @@ def test_unreadable_file_fails_with_note(tmp_path):
     assert out.status == "failed" and out.notes and rows == []
 
 
+def test_capture_blocked_by_antivirus_is_the_av_limitation(tmp_path, monkeypatch):
+    # benchmark2 B1: a capture holding malware payloads may be blocked by antivirus on open
+    import builtins
+
+    from dfir.pipeline.avblock import quarantine_note
+    p = pb.write_pcap(tmp_path / "cap.pcap", [], linktype=1)
+    real_open = builtins.open
+
+    def fake_open(path, *a, **kw):
+        if Path(path) == p:
+            e = OSError(22, "Operation did not complete successfully because the file contains a virus")
+            e.winerror = 225
+            raise e
+        return real_open(path, *a, **kw)
+    monkeypatch.setattr(builtins, "open", fake_open)
+    out, rows = _run(tmp_path, [], path=p)
+    assert out.status == "failed" and out.notes == [quarantine_note("cap.pcap")]
+    assert out.blocked == ["cap.pcap"]
+
+
 def test_outputs_declared(tmp_path):
     frames, *_ = _mixed_frames()
     out, rows = _run(tmp_path, frames)

@@ -15,6 +15,7 @@ from dfir.activity import declare_file
 from dfir.deps import rules_fingerprint
 from dfir.intake.manifest import EvidenceItem
 from dfir.pathsafe import fs_key
+from dfir.pipeline.avblock import av_blocked, quarantine_note
 from dfir.pipeline.base import StepContext, StepOutput, register
 
 # Hayabusa 4.5.1 renamed ``csv-timeline`` to ``dfir-timeline`` (CSV is still its default output).
@@ -225,6 +226,12 @@ class Hayabusa:
                         out.write(json.dumps(row, ensure_ascii=True) + "\n")
                         n += 1
         except (OSError, csv.Error, UnicodeDecodeError) as e:
+            if av_blocked(e, out_csv):  # B1: antivirus took the CSV: a limitation, run again later
+                arts = {"csv": str(out_csv), "log": str(log), "rules_fingerprint": rules_fp}
+                return StepOutput("partial" if n else "failed", rows_file if n else None, arts,
+                                  [quarantine_note(out_csv.name)], tool="hayabusa",
+                                  tool_version=version, outputs=written(rows_file, n),
+                                  blocked=[out_csv.name], **cmd)
             return StepOutput("failed", tool="hayabusa", tool_version=version, **cmd,
                               notes=[f"could not read hayabusa CSV: {e}"],
                               outputs=written(rows_file, n))

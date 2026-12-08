@@ -43,6 +43,7 @@ from urllib.parse import unquote_plus
 from dfir.activity import declare_file
 from dfir.intake.manifest import EvidenceItem
 from dfir.parsers import pcap_decode as pd
+from dfir.pipeline.avblock import av_blocked, quarantine_note
 from dfir.pipeline.base import StepContext, StepOutput, register
 
 RARE_TLDS: frozenset[str] = frozenset({
@@ -560,6 +561,10 @@ class PcapParse:
             return failed(f"{e}: the capture cannot be decoded (supported link types: "
                           f"{', '.join(str(x) for x in sorted(pd.SUPPORTED_LINKTYPES))})")
         except Exception as e:  # unreadable, not a capture, header cut off
+            if av_blocked(e, item.path):  # B1: antivirus blocked it: the limitation, rerun
+                out = failed(quarantine_note(item.path.name))
+                out.blocked = [item.path.name]
+                return out
             return failed(f"could not read capture {item.path.name}: {e}")
 
         rows_file = state["rows_file"] = ctx.work_dir / "rows.jsonl"
@@ -570,6 +575,7 @@ class PcapParse:
             return failed(f"could not write rows: {e}")
 
         notes: list[str] = []
+        blocked: list[str] = []
         partial = False
         write_error: BaseException | None = None
         st = state["parse"] = _Parse(out, item, host, lt)
@@ -585,8 +591,13 @@ class PcapParse:
                              f"rows up to there are kept")
             except Exception as e:  # e.g. a read error mid-file
                 partial = True
-                notes.append(f"capture unreadable after {st.packets} packets ({e}): "
-                             f"rows up to there are kept")
+                if av_blocked(e, item.path):  # B1: antivirus blocked it: the limitation, rerun
+                    blocked.append(item.path.name)
+                    notes.append(f"{quarantine_note(item.path.name)} (after {st.packets} "
+                                 f"packets: rows up to there are kept)")
+                else:
+                    notes.append(f"capture unreadable after {st.packets} packets ({e}): "
+                                 f"rows up to there are kept")
             st.finish()
         except _WriteError as e:
             write_error = e.__cause__ or e
@@ -610,4 +621,4 @@ class PcapParse:
             notes.append("capture contains no packets")
         return StepOutput("partial" if partial else "done", rows_file, artifacts, notes,
                           tool=tool, tool_version=version, command=command,
-                          outputs=[declare_file(rows_file, "jsonl", rows=st.rows)])
+                          outputs=[declare_file(rows_file, "jsonl", rows=st.rows)], blocked=blocked)

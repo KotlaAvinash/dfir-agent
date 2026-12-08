@@ -35,6 +35,9 @@ class StepOutput:
     # the step process before the result is sent; the parent never hashes them).
     outputs: list[OutputFile] = field(default_factory=list)
     log_file: Path | None = None  # the tool's raw console log in the work dir
+    # names of files the step could not read because antivirus blocked them (``avblock``): the
+    # runner adds the antivirus limitation and runs the step again on the next run
+    blocked: list[str] = field(default_factory=list)
 
 
 class Parser(Protocol):

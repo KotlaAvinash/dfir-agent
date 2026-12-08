@@ -39,6 +39,7 @@ from dfir.logs.profiles import load_profiles
 from dfir.pathsafe import long_path
 from dfir.intake.log_sources import parse_context
 from dfir.intake.manifest import EvidenceItem, Manifest
+from dfir.pipeline import avblock
 from dfir.pipeline.base import StepContext, StepOutput, get_parser
 from dfir.pipeline.playbooks import USE_SETTINGS, Playbook, load_playbook
 from dfir.settings import Settings
@@ -131,6 +132,7 @@ def _pending_payload(out: StepOutput, rows: Path | None, started: str, timed_out
             "outputs": [o.to_dict() if isinstance(o, OutputFile) else str(o)
                         for o in getattr(out, "outputs", None) or []],
             "log_file": str(out.log_file) if getattr(out, "log_file", None) else None,
+            "blocked": [str(b) for b in getattr(out, "blocked", None) or []],
             "started": started, "timed_out": timed_out}
 
 
@@ -173,7 +175,8 @@ def _restore_output(p: dict, case_dir=None) -> StepOutput:
                       dict(p.get("artifacts") or {}), list(p.get("notes") or []),
                       tool=p.get("tool") or "", tool_version=p.get("tool_version") or "",
                       command=list(p.get("command") or []), outputs=outputs,
-                      log_file=_in_case(p["log_file"], case_dir) if p.get("log_file") else None)
+                      log_file=_in_case(p["log_file"], case_dir) if p.get("log_file") else None,
+                      blocked=[str(b) for b in p.get("blocked") or []])
 
 
 @dataclass
@@ -318,8 +321,7 @@ def _stop(proc) -> None:
             pass
 
 
-QUARANTINE_NOTE = ("{file} was removed or blocked after it was written — antivirus quarantine likely; "
-                   "add Defender exclusions for the case folder and tools (see README)")
+QUARANTINE_NOTE = avblock.QUARANTINE_NOTE  # (kept here: tests and callers import it from runner)
 
 
 # files the pipeline itself merges, rewrites or removes (never evidence of antivirus activity)
@@ -337,17 +339,15 @@ def _watched(out: StepOutput) -> list[tuple[str, str, int]]:
     return watch
 
 
+def _no_reason_note(detail: str) -> str:
+    """The note a ``failed`` step gets when nothing said why (never a silent failure)."""
+    return f"step failed without a reason (bug): {detail}"
+
+
 def _is_removed(path: str, size: int) -> bool:
-    """True when the file is gone, unreadable or no longer the size it was written with.
-    Existence + size + a 1-byte read only: large files are never re-hashed."""
-    try:
-        if os.stat(path).st_size != size:
-            return True
-        with open(path, "rb") as fh:
-            fh.read(1)
-        return False
-    except OSError:
-        return True
+    """True when the file is gone, blocked by antivirus, unreadable or no longer the size it was
+    written with (the shared check: ``avblock.is_removed``)."""
+    return avblock.is_removed(path, size)
 
 
 def _lost(watch, case_dir) -> list[str]:
@@ -559,6 +559,8 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
     # every declared output of a finished step (path, name, size), intact or not: saved in its state
     # entry so a later run can see one antivirus took, and run the step again
     watch_all: dict[tuple[str, str], list] = {}
+    # names of the files a finished step could not read because antivirus blocked them
+    blocked_all: dict[tuple[str, str], list[str]] = {}
     submitted: set = set()  # keys handed to the loader in this run
     # keys re-queued by an answer after their load was handed over: when the rerun ends without a
     # load of its own, the old one must be superseded (else it would land for a failed step)
@@ -655,12 +657,17 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
         entry = state_entry(key, rec.status, rec.notes if notes is None else notes)
         if rec.status in _OK and watch_all.get(key):  # paths relative to the case: it may be moved
             entry["watch"] = [[_case_rel(p, case.dir), n, s] for p, n, s in watch_all[key]]
+        if rec.status in _OK and blocked_all.get(key):  # antivirus blocked a read: run it again
+            entry["rerun"] = list(blocked_all[key])
         case.save_state("steps", steps_state)
         if artifacts is not None:
             art_state.setdefault(eid, {})[sid] = artifacts
             case.save_state("artifacts", art_state)
 
     def finish(key, status, notes, artifacts=None) -> None:
+        if status == "failed" and not any(str(n).strip() for n in notes or []):
+            # B3: a failed step always says why; a silent failure is a bug, and is called one
+            notes = [*(notes or []), _no_reason_note("no note was recorded for this failure")]
         why = rerun_why.pop(key, [])  # this run's record says why it ran again; the state does not,
         rec = StepRecord(key[0], key[1], status, [*why, *notes])  # (a later reuse would repeat it)
         records[key] = rec
@@ -822,6 +829,25 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                 except Exception as e:  # noqa: BLE001 - logging must never abort a run
                     activity.report_failure(e)
         watched[key] = keep
+        # files the step itself could not read because antivirus blocked them (B1): the same
+        # limitation, and the step runs again on the next run (``persist`` marks it)
+        blocked_all[key] = sorted({str(b) for b in getattr(out, "blocked", None) or []})
+        for name in blocked_all[key]:
+            msg = QUARANTINE_NOTE.format(file=name)
+            if msg not in notes:
+                notes.append(msg)
+            if status == "done":
+                status = "partial"
+            if activity is not None:
+                try:
+                    activity.event("examination", "output_removed", "system:pipeline", st.id,
+                                   status="failed", evidence_id=item.evidence_id, message=msg,
+                                   details={"file": name, "blocked_on_read": True})
+                except Exception as e:  # noqa: BLE001 - logging must never abort a run
+                    activity.report_failure(e)
+        if status == "failed" and not any(str(n).strip() for n in notes):
+            notes.append(_no_reason_note(f"parser {st.parser} returned status 'failed' with no "
+                                         f"note (no exception, no exit code)"))
         verdict = None
         if status in _OK and st.parser == "media_hash":
             try:
@@ -972,6 +998,7 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             records.pop(key, None)
             watched.pop(key, None)  # its files are rewritten by the rerun; the new run re-registers them
             watch_all.pop(key, None)
+            blocked_all.pop(key, None)
             if key in submitted:  # its load may still be waiting: superseded unless the rerun loads
                 superseded.add(key)
             settled.pop(key, None)

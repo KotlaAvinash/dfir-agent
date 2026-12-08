@@ -264,11 +264,15 @@ def test_srumecmd_argv(env):
     item, ctx, cmd = env("SrumECmd", _SRUM)
     invs, raw = invocations(EzSrumECmd(), ctx)
     ex = ctx.extract_dir
+    tmp = ctx.work_dir / "tmp"
+    # --temp: SrumECmd's copy of the database and its logs goes to the step's work dir, never next to the exe
     assert [i.argv for i in invs] == [[str(cmd), "-f", str(ex / SRU / "SRUDB.dat"), "-r", str(ex / SOFTWARE),
-                                       "--csv", str(raw / "C")]]
+                                       "--csv", str(raw / "C"), "--temp", str(tmp)]]
+    assert tmp.is_dir()
     (ex / SOFTWARE).unlink()  # no SOFTWARE hive: no -r
     invs, raw = invocations(EzSrumECmd(), ctx)
-    assert [i.argv for i in invs] == [[str(cmd), "-f", str(ex / SRU / "SRUDB.dat"), "--csv", str(raw / "C")]]
+    assert [i.argv for i in invs] == [[str(cmd), "-f", str(ex / SRU / "SRUDB.dat"), "--csv", str(raw / "C"),
+                                       "--temp", str(tmp)]]
 
 
 def test_srumecmd_maps_rows(env):
@@ -387,7 +391,10 @@ _BROWSER = {"C/Users/alice/AppData/Local/Google/Chrome/User Data/Default/History
 def test_sqlecmd_argv(env):
     item, ctx, cmd = env("SQLECmd", _BROWSER)
     invs, raw = invocations(EzSQLECmd(), ctx)
-    assert [i.argv for i in invs] == [[str(cmd), "-d", str(ctx.extract_dir), "--hunt", "--csv", str(raw)]]
+    tmp = ctx.work_dir / "tmp"  # the copies of the databases it opens stay in the work dir
+    assert [i.argv for i in invs] == [[str(cmd), "-d", str(ctx.extract_dir), "--hunt", "--csv", str(raw),
+                                       "--temp", str(tmp)]]
+    assert tmp.is_dir()
 
 
 def test_sqlecmd_maps_rows(env):
@@ -437,10 +444,33 @@ def test_sqlecmd_end_to_end_fake(env):
     item, ctx, _cmd = env("SQLECmd", _BROWSER)
     out = EzSQLECmd().run(item, ctx)
     assert out.status == "done", out.notes
-    assert argvs(env) == [["-d", str(ctx.extract_dir), "--hunt", "--csv", str(ctx.parsed_dir / "ez" / "SQLECmd")]]
+    assert argvs(env) == [["-d", str(ctx.extract_dir), "--hunt", "--csv", str(ctx.parsed_dir / "ez" / "SQLECmd"),
+                           "--temp", str(ctx.work_dir / "tmp")]]
     assert sorted(r["artifact"] for r in rows_of(out)) == [
         "browser.chromium_browser_history_visits", "browser.chromium_browser_history_visits",
         "sqlite.microsoft_sticky_notes_notes_db"]
+    # SQLECmd's ActivitiesCache map output is kept raw and counted, not loaded: ez_wxtcmd parses it
+    outs = outputs(out)
+    (acts,) = [o for name, o in outs.items() if "_Windows_ActivitiesCacheDB_" in name]
+    assert acts.rows == 1
+    assert any(n.startswith("ActivitiesCache parsed by ez_wxtcmd") for n in out.notes), out.notes
+
+
+def test_sqlecmd_activitiescache_rows_only_when_wxtcmd_does_not_parse_it(env, monkeypatch):
+    from dfir.parsers import dissect_windows as dw
+    item, ctx, _cmd = env("SQLECmd", {})
+    p = FIXTURES / "SQLECmd" / "20260115000000_Windows_ActivitiesCacheDB_d0022b46-3896-4b9f-a9e5-499241eba806.csv"
+    step = EzSQLECmd()
+    assert map_rows(step, ctx, p) == [] and step.__dict__["_readers"][str(p)].rows == 1
+    # windows_timeline on dissect: SQLECmd's rows are loaded (nothing would duplicate them)
+    step = EzSQLECmd()
+    step.__dict__["_settings"] = type(ctx.settings)(workers=1, tools={},
+                                                    artifact_engine={"windows_timeline": "dissect"})
+    (r,) = map_rows(step, ctx, p)
+    assert r["artifact"] == "sqlite.windows_activities_cache_db"
+    # ez_wxtcmd not registered: loaded too
+    monkeypatch.setattr(dw, "_ez_step_registered", lambda s: s != "ez_wxtcmd")
+    assert len(map_rows(EzSQLECmd(), ctx, p)) == 1
 
 
 # ---- WxTCmd -----------------------------------------------------------------------------------
@@ -455,9 +485,13 @@ def test_wxtcmd_argv(env):
     item, ctx, cmd = env("WxTCmd", _TL)
     invs, raw = invocations(EzWxTCmd(), ctx)
     ex = ctx.extract_dir / "C" / "Users"
+    tmp = str(ctx.work_dir / "tmp")  # WxTCmd's copy of each database (and its -wal) stays in the work dir
     assert [i.argv for i in invs] == [
-        [str(cmd), "-f", str(ex / "alice" / _CDP / "L.alice" / "ActivitiesCache.db"), "--csv", str(raw / "1")],
-        [str(cmd), "-f", str(ex / "bob" / _CDP / "AAD.0000" / "ActivitiesCache.db"), "--csv", str(raw / "2")]]
+        [str(cmd), "-f", str(ex / "alice" / _CDP / "L.alice" / "ActivitiesCache.db"), "--csv", str(raw / "1"),
+         "--temp", tmp],
+        [str(cmd), "-f", str(ex / "bob" / _CDP / "AAD.0000" / "ActivitiesCache.db"), "--csv", str(raw / "2"),
+         "--temp", tmp]]
+    assert Path(tmp).is_dir()
 
 
 def test_wxtcmd_maps_rows(env):

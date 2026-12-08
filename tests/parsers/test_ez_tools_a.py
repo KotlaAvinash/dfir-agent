@@ -111,6 +111,18 @@ def test_evtxecmd_unavailable_falls_back_to_dissect_evtx(env):
     assert [r["artifact"] for r in _rows(out)] == ["evtx"]
 
 
+def test_evtxecmd_error_processing_with_exit_0_falls_back(env):
+    # "Error processing <file>. Message: ..." with exit 0 and no CSV is a failure: Dissect parses the logs
+    item, ctx, _cmd = env("EvtxECmd", {f"{LOGS}/Security.evtx": b"ElfFile synthetic"}, mode="errproc0")
+    out = EzEvtxECmd().run(item, ctx)
+    assert out.status == "partial", out.notes
+    assert out.artifacts["engine"] == "dissect-fallback"
+    assert any(n.startswith("EvtxECmd reported an error on C/Windows/System32/winevt/Logs and wrote no CSV")
+               for n in out.notes), out.notes
+    assert "EvtxECmd failed with no rows; parsed with Dissect plugins evtx instead" in out.notes
+    assert [r["artifact"] for r in _rows(out)] == ["evtx"]
+
+
 # ---- MFTECmd ----------------------------------------------------------------------------------
 
 _NTFS = {"C/$MFT": b"FILE0 synthetic", "C/$Extend/$J": b"\0" * 16, "D/$Extend/$J": b"\0" * 16}

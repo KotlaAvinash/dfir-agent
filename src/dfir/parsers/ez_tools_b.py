@@ -15,6 +15,8 @@ import stat
 from pathlib import Path
 from typing import Iterator
 
+from dfir.eztools.catalog import engine_for
+from dfir.parsers import dissect_windows as dw
 from dfir.parsers.ez_step import EzStep, Invocation, _rel, _truncate
 from dfir.parsers.ez_tools_a import _snake, image_user
 from dfir.pipeline.base import StepContext, register
@@ -49,6 +51,10 @@ _SRU_COUNTERS = {
 _SQL_TS = re.compile(r"(last.?visit|visit.?time|date|time|created|modified)", re.IGNORECASE)
 _SQL_MAP_ID = re.compile(r"_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12,}$", re.IGNORECASE)
 _SQL_BROWSER = re.compile(r"chrom|edge|firefox|mozilla", re.IGNORECASE)
+# the ActivitiesCache map (CSVPrefix Windows; ActivitiesCacheDB, ActivityOperation, ActivityPackageId),
+# by its map id or its names
+_SQL_TIMELINE = re.compile(r"d0022b46-3896-4b9f-a9e5-499241eba806|^(?:\d{14}_)?Windows_Activit",
+                           re.IGNORECASE)
 # WxTCmd: <yyyyMMddHHmmss>[_<user>]_<table>.csv
 _WXT_CSV = re.compile(r"^\d{14}(?:_(?P<user>.*?))?_(?P<kind>Activity_PackageIDs|ActivityPackageIds?|"
                       r"ActivityOperations|Activity)$", re.IGNORECASE)
@@ -70,6 +76,15 @@ def _run_esentutl(folder: Path, log: Path, timeout_s: float) -> ToolRun:
 
 # the esentutl runner (module level so tests can replace it; never runs on 02_extracted)
 ESENTUTL = _run_esentutl
+
+
+def _with_temp(argv: list[str], ctx: StepContext) -> list[str]:
+    """``--temp <work>/tmp``: SrumECmd, SQLECmd and WxTCmd open a copy of each database they read
+    (with its logs / -wal) in a ``Temp`` folder next to their exe unless told otherwise; the copy of
+    evidence stays in the step's work dir (and parallel steps never share a folder)."""
+    tmp = Path(ctx.work_dir) / "tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    return set_flag(argv, "--temp", str(tmp))
 
 
 def _force_remove(func, path, _exc) -> None:
@@ -195,6 +210,7 @@ class EzSrumECmd(EzStep):
     tool = "SrumECmd"
 
     def extra_args(self, argv: list[str], *, ctx: StepContext, exe: Path) -> list[str]:
+        argv = _with_temp(argv, ctx)
         try:
             srudb = Path(argv[argv.index("-f") + 1])
             drive = srudb.relative_to(Path(os.path.abspath(ctx.extract_dir))).parts[0]
@@ -265,7 +281,30 @@ class EzSQLECmd(EzStep):
     whole_extract = True
 
     def extra_args(self, argv: list[str], *, ctx: StepContext, exe: Path) -> list[str]:
-        return argv if "--hunt" in argv else insert_after(argv, "-d", ["--hunt"])
+        argv = argv if "--hunt" in argv else insert_after(argv, "-d", ["--hunt"])
+        return _with_temp(argv, ctx)
+
+    def run(self, item, ctx: StepContext):
+        self.__dict__["_settings"] = ctx.settings  # map_csv: is the Windows Timeline WxTCmd's?
+        return super().run(item, ctx)
+
+    @staticmethod
+    def _is_timeline(csv_path: Path) -> bool:
+        """A CSV of SQLECmd's ActivitiesCache map (``Windows_ActivitiesCache.smap``)."""
+        return bool(_SQL_TIMELINE.search(csv_path.stem))
+
+    def _timeline_by_wxtcmd(self) -> bool:
+        """WxTCmd's step parses the Windows Timeline (engine ez and the step exists): SQLECmd's
+        ActivitiesCache rows would duplicate its rows."""
+        return (engine_for("windows_timeline", self.__dict__.get("_settings")) == "ez"
+                and dw._ez_step_registered("ez_wxtcmd"))
+
+    def after_invocation(self, inv: Invocation, records: dict[str, int]) -> list[str]:
+        kept = sum(n for name, n in records.items() if self._is_timeline(Path(name)))
+        if kept and self._timeline_by_wxtcmd():
+            return [f"ActivitiesCache parsed by ez_wxtcmd: SQLECmd's ActivitiesCache map output "
+                    f"({kept} record(s)) is kept raw, not loaded as rows"]
+        return []
 
     @staticmethod
     def _artifact(csv_path: Path) -> str:
@@ -275,6 +314,10 @@ class EzSQLECmd(EzStep):
         return f"browser.{slug}" if _SQL_BROWSER.search(prefix) else f"sqlite.{slug}"
 
     def map_csv(self, csv_path: Path, csv_rel: str, evidence_id: str, host: str) -> Iterator[dict]:
+        if self._is_timeline(csv_path) and self._timeline_by_wxtcmd():
+            for _ in self.read_csv(csv_path):  # counted for the output record, kept raw
+                pass
+            return
         artifact = self._artifact(csv_path)
         extract_dir = self.__dict__.get("_extract_dir")
         ts_cols: tuple[str, ...] | None = None
@@ -298,6 +341,9 @@ class EzWxTCmd(EzStep):
 
     name = "ez_wxtcmd"
     tool = "WxTCmd"
+
+    def extra_args(self, argv: list[str], *, ctx: StepContext, exe: Path) -> list[str]:
+        return _with_temp(argv, ctx)
 
     def invocations(self, exe: Path, inputs: list[Path], out_dir: Path, ctx: StepContext) -> list[Invocation]:
         entry = self._entry(ctx.settings)

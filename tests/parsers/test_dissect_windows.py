@@ -264,7 +264,7 @@ def test_run_partial_with_skips_and_midstream_errors(tmp_path, monkeypatch):
     lines = [json.loads(x) for x in out.rows_file.read_text(encoding="utf-8").splitlines()]
     assert len(lines) == 3 and {r["artifact"] for r in lines} == {"prefetch", "runkeys"}
     assert lines[0]["host"] == "FAKEHOST"
-    assert any(n.startswith("plugin evtx skipped:") for n in out.notes)
+    assert "evtx: not present on this image" in out.notes  # B2: not a skip, a note
     assert any(n.startswith("plugin runkeys stopped after 1 records:") for n in out.notes)
     assert out.artifacts == {"host": "FAKEHOST"}  # I5: EVTX extraction is its own step now
     assert not (ctx.work_dir / "evtx").exists()
@@ -335,6 +335,58 @@ def test_zero_rows_with_any_other_error_still_fails(tmp_path, monkeypatch):
     item, ctx = _setup(tmp_path / "c", {"lnk": "unsupported", "users": _gen_only_bad}, monkeypatch)
     out = DissectWindows().run(item, ctx)
     assert out.status == "failed" and not any(n.startswith("no data:") for n in out.notes)
+
+
+def _gen_empty():
+    return
+    yield  # noqa: unreachable - makes this a generator
+
+
+def test_unsupported_plugin_beside_good_ones_is_a_note_not_partial(tmp_path, monkeypatch):
+    # benchmark2 B2: prefetch is off on Windows Server; Dissect raises UnsupportedPluginError.
+    # The artifact is not on the image: a note, and the step stays done.
+    item, ctx = _setup(tmp_path, {"prefetch": "unsupported", "runkeys": _gen_ok}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert out.status == "done", out.notes
+    assert "prefetch: not present on this image" in out.notes
+    assert not any("skipped" in n for n in out.notes)
+    log = (ctx.work_dir / "dissect.log").read_text(encoding="utf-8")
+    assert "plugin=prefetch records=0 status=unsupported reason=nope" in log
+    # the same when the record iterator raises it (namespace plugins)
+
+    def lazy():
+        from dissect.target.exceptions import UnsupportedPluginError
+        raise UnsupportedPluginError("No prefetch files found")
+        yield  # noqa: unreachable - makes this a generator
+    item, ctx = _setup(tmp_path / "b", {"prefetch": lazy, "runkeys": _gen_ok}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert (out.status, out.notes) == ("done", ["prefetch: not present on this image"])
+
+
+def test_unsupported_plugin_with_a_real_error_is_still_partial(tmp_path, monkeypatch):
+    item, ctx = _setup(tmp_path, {"prefetch": "unsupported", "runkeys": _gen_boom, "users": _gen_ok},
+                       monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert out.status == "partial"
+    assert "prefetch: not present on this image" in out.notes
+    assert any(n.startswith("plugin runkeys stopped after 1 records:") for n in out.notes)
+
+
+def test_group_whose_plugins_ran_but_found_nothing_is_done_no_data(tmp_path, monkeypatch):
+    # benchmark2 B3: every defender plugin ran fine with 0 records -> the step was "failed" with
+    # no note at all. Nothing failed: it is "no data", with the reason said.
+    plugins = {"defender.quarantine": _gen_empty, "defender.exclusions": _gen_empty}
+    item, ctx = _setup(tmp_path, plugins, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert (out.status, out.notes) == (
+        "done", ["no data: defender.quarantine, defender.exclusions returned no records"])
+    # some ran empty, some are not on the image: both said
+    plugins = {"defender.quarantine": _gen_empty, "defender.mplog": "unsupported"}
+    item, ctx = _setup(tmp_path / "b", plugins, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert out.status == "done"
+    assert out.notes == ["defender.mplog: not present on this image",
+                         "no data: defender.quarantine returned no records"]
 
 
 def _gen_boom_first():

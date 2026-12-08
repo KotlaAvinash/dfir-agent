@@ -379,15 +379,19 @@ def _run_plugin(target, plugin: str, evidence_id: str, host: str, out, notes: li
     An exception from Dissect's own record iterator ends it (a generator that raised is finished
     and cannot be resumed): the rows before it are kept, the rest of that plugin is lost.
     State ``unsupported``: Dissect raised UnsupportedPluginError before any record (the artifact is
-    not on this image), from ``Target.get_function`` or from the iterator's first step."""
+    not on this image), from ``Target.get_function`` or from the iterator's first step; the note is
+    ``<plugin>: not present on this image`` and it is not a problem of the step."""
     n = bad = 0
     first: BaseException | None = None
     last_flush = time.monotonic()
     try:
         it = iter(_call_plugin(target, plugin))
     except Exception as e:
+        if isinstance(e, UnsupportedPluginError):  # the artifact is not on this image: a note
+            notes.append(_not_present(plugin))
+            return 0, "unsupported", _oneline(e)
         notes.append(f"plugin {plugin} skipped: {e}")
-        return 0, "unsupported" if isinstance(e, UnsupportedPluginError) else "skipped", _oneline(e)
+        return 0, "skipped", _oneline(e)
     died: BaseException | None = None
     while True:
         try:
@@ -421,11 +425,22 @@ def _run_plugin(target, plugin: str, evidence_id: str, host: str, out, notes: li
             notes.append(f"plugin {plugin} stopped {where}: {died}; the remaining records "
                          f"of this plugin are lost (Dissect's record iterator ended)")
             state = "stopped"
+        elif isinstance(died, UnsupportedPluginError):
+            notes.append(_not_present(plugin))
+            state = "unsupported"
         else:
             notes.append(f"plugin {plugin} skipped: {died}")
-            state = "unsupported" if isinstance(died, UnsupportedPluginError) else "skipped"
+            state = "skipped"
         reason = _oneline(died)
     return n, state, reason
+
+
+def _not_present(plugin: str) -> str:
+    return f"{plugin}: not present on this image"
+
+
+# plugin states that are not a problem: ran (any number of records), or artifact not on the image
+_FINE = frozenset({"ok", "unsupported"})
 
 
 @register
@@ -465,7 +480,6 @@ class DissectWindows:
         plugin_log = ctx.work_dir / "dissect.log"  # one line per plugin
         notes: list[str] = []
         total = 0
-        skipped = False
         states: list[str] = []
         # rows are written and flushed as they come, so a step killed on timeout keeps them
         with rows_file.open("w", encoding="utf-8", newline="\n") as out, \
@@ -477,20 +491,27 @@ class DissectWindows:
                 if unsplit.count > before:  # values kept whole: the records are all there
                     notes.append(f"{plugin}: {unsplit.count - before} command value(s) not split "
                                  f"(unbalanced quotes)")
-                skipped = skipped or state != "ok"
                 states.append(state)
                 total += n
                 plog.write(f"plugin={plugin} records={n} status={state} reason={reason}\n")
                 plog.flush()
 
+        # B2: an unsupported plugin (artifact not on this image) is a note, never a problem; only
+        # real errors (skipped / stopped / records skipped) make the step partial, or failed at 0
+        problems = any(s not in _FINE for s in states)
         if total == 0 and states and all(s == "unsupported" for s in states):
             # Dissect says none of the group's artifacts exist on this image: nothing failed
             status = "done"
             notes = [f"no data: {', '.join(plugins)} not present on this image"]
+        elif total == 0 and not problems:
+            # B3: the plugins ran and found nothing (e.g. no Defender quarantine on the image)
+            status = "done"
+            empty = [p for p, s in zip(plugins, states) if s == "ok"]
+            notes.append(f"no data: {', '.join(empty)} returned no records")
         elif total == 0:
             status = "failed"
         else:
-            status = "partial" if skipped else "done"
+            status = "partial" if problems else "done"
         return StepOutput(status, rows_file, {"host": host}, notes,
                           tool=tool, tool_version=version, command=command,
                           outputs=[declare_file(rows_file, "jsonl", rows=total),

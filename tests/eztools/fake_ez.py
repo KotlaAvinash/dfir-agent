@@ -12,6 +12,10 @@ CSVs of ``tests/fixtures/ez/<tool>/`` (``FAKE_EZ_TOOL``, default PECmd) into ``-
   nocsv         no CSV at all, exit 0
   crash         no CSV, an error line on stderr, exit 3
   error0        no CSV, "There was an error: ..." on the console, exit 0
+  errproc0      no CSV, "Error processing <file>. Message: ..." on the console, exit 0
+  errproc_partial  that error line, then every canned CSV, exit 0
+  srum_dirty    SrumECmd's dirty-database error (no CSV, exit 0) unless ``-f`` is in a folder named
+                ``sru_copy`` holding ``repaired.marker`` (written by a test's fake esentutl): then ok
   hostile       a CSV with a BOM, embedded newlines and quotes, a 1 MB field, invalid UTF-8 and
                 formula-looking values, exit 0
   dirty         the canned CSVs with a truncated last record and ANSI noise on the console, exit 0
@@ -91,6 +95,20 @@ def main(argv: list[str]) -> int:
     if mode == "error0":  # what AppCompatCacheParser does on a file that is not a hive
         print(f"There was an error: {src} is not a Registry hive (bad signature)")
         return 0
+    if mode == "errproc0":  # JLECmd on a damaged jump list: an error line, no CSV, exit 0
+        print(f"Error processing {src}\\x.automaticDestinations-ms. Message: Empty custom destinations jump list")
+        return 0
+    if mode == "errproc_partial":  # one damaged input among good ones: the error line, the CSVs, exit 0
+        print(f"Error processing {src}\\bad.automaticDestinations-ms. Message: Empty custom destinations jump list")
+        mode = "ok"
+    if mode == "srum_dirty":  # SrumECmd on a dirty SRUDB.dat: an error, no CSV, exit 0
+        folder = Path(src).parent
+        if not (folder.name == "sru_copy" and (folder / "repaired.marker").is_file()):
+            print("Error processing file! Message: JET_errDatabaseDirtyShutdown, Database was not shutdown "
+                  "cleanly. The transaction logs were replayed into a copy of the database and, if it was "
+                  "still dirty, the copy was repaired with 'esentutl.exe /p'")
+            return 0
+        mode = "ok"  # a copy the (fake) esentutl repaired: the canned CSVs
     if mode == "hostile":
         (out_dir / _out_name(canned[0], csvf)).write_bytes(_hostile_csv())
         return 0

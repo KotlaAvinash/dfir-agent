@@ -3,141 +3,36 @@ tool (.cmd launcher -> tests/eztools/fake_ez.py) and the synthetic CSVs of tests
 Every path lives under ``tmp_path / "case dir"`` (spaces)."""
 from __future__ import annotations
 
-import json
 import sys
-from datetime import datetime
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/: eztools.fake_ez, toolreg.fakes
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/: eztools.*, toolreg.fakes
 
-from eztools.fake_ez import install_fake_ez  # noqa: E402
+from eztools.steps_env import FIXTURES, env  # noqa: E402,F401  (env: the pytest fixture)
+from eztools.steps_env import FakeTarget as _FakeTarget  # noqa: E402
+from eztools.steps_env import argvs as _argvs  # noqa: E402
+from eztools.steps_env import header as _header  # noqa: E402
+from eztools.steps_env import invocations as _invocations  # noqa: E402
+from eztools.steps_env import map_rows as _map  # noqa: E402
+from eztools.steps_env import outputs as _outputs  # noqa: E402
+from eztools.steps_env import rows_of as _rows  # noqa: E402
+from eztools.steps_env import write_csv as _write_csv  # noqa: E402
 
 from dfir.eztools.catalog import cli_tools  # noqa: E402
-from dfir.intake.manifest import EvidenceItem  # noqa: E402
 from dfir.parsers import dissect_windows as dw  # noqa: E402
 from dfir.parsers.ez_tools_a import (EzAmcacheParser, EzAppCompatCacheParser, EzEvtxECmd,  # noqa: E402
                                      EzMFTECmd, EzRECmd)
-from dfir.pipeline.base import StepContext, get_parser  # noqa: E402
+from dfir.pipeline.base import get_parser  # noqa: E402
 from dfir.pipeline.playbooks import load_playbook  # noqa: E402
 from dfir.settings import Settings  # noqa: E402
 from dfir.toolreg import status as tstatus  # noqa: E402
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="EZ tools are Windows tools")
 
-FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "ez"
 LOGS = "C/Windows/System32/winevt/Logs"
 CONFIG = "C/Windows/System32/config"
-DATA_DIRS = {"EvtxECmd": ["Maps"], "RECmd": ["BatchExamples"]}
-
-
-class _Rec:
-    def __init__(self, d):
-        self.d = d
-
-    def _asdict(self):
-        return dict(self.d)
-
-
-class _FakeTarget:
-    os = "windows"
-    hostname = "FAKEHOST"
-    opened: list = []
-
-    @classmethod
-    def open(cls, path):
-        cls.opened.append(path)
-        return cls()
-
-    def get_function(self, name):
-        return object(), lambda: iter([_Rec({"ts": datetime(2024, 1, 1), "name": name})])
-
-
-@pytest.fixture
-def env(tmp_path, monkeypatch):
-    tstatus.clear_caches()
-    _FakeTarget.opened = []
-    monkeypatch.setattr(dw, "Target", _FakeTarget)
-    base = tmp_path / "case dir"
-    base.mkdir()
-    record = base / "argv log.jsonl"
-    monkeypatch.setenv("FAKE_EZ_RECORD", str(record))
-
-    def make(tool, files, *, mode="ok", installed=True, engine=None, batch="DFIRBatch.reb",
-             batches=("DFIRBatch.reb",)):
-        monkeypatch.setenv("FAKE_EZ_TOOL", tool)
-        monkeypatch.setenv("FAKE_EZ_MODE", mode)
-        tools = base / "dfir tools"
-        cmd = None
-        if installed:
-            folder = tools / "eztools" / tool
-            for d in DATA_DIRS.get(tool, ()):
-                (folder / d).mkdir(parents=True, exist_ok=True)
-            if tool == "RECmd":
-                for b in batches:
-                    (folder / "BatchExamples" / b).write_text("Description: synthetic\n", encoding="utf-8")
-            cmd = install_fake_ez(tools, tool)
-        case = base / "my case"
-        ex = case / "02_extracted" / "E001 label"
-        ex.mkdir(parents=True, exist_ok=True)
-        for rel, data in files.items():
-            p = ex / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(data)
-        work = case / "work" / "E001" / f"ez_{tool.lower()}"
-        work.mkdir(parents=True, exist_ok=True)
-        st = Settings(workers=1, tools={}, tools_dir=tools, artifact_engine=engine or {}, ez_recmd_batch=batch)
-        ctx = StepContext(case, work, st, extract_dir=ex, parsed_dir=case / "03_parsed" / "E001 label",
-                          timeout_s=300)
-        item = EvidenceItem("E001", base / "image.E01", host="HOST1")
-        return item, ctx, cmd
-
-    make.record = record
-    return make
-
-
-def _rows(out):
-    return [json.loads(x) for x in Path(out.rows_file).read_text(encoding="utf-8").splitlines()]
-
-
-def _argvs(env):
-    if not env.record.is_file():
-        return []
-    return [json.loads(x) for x in env.record.read_text(encoding="utf-8").splitlines()]
-
-
-def _outputs(out):
-    return {Path(o.path).name: o for o in out.outputs}
-
-
-def _invocations(step, ctx):
-    st = tstatus.tool_status(step.tool, ctx.settings)
-    assert st.available, st
-    raw = ctx.parsed_dir / "ez" / step.tool
-    return step.invocations(st.exe, step.inputs(ctx, step._roots(ctx)), raw, ctx), raw
-
-
-def _map(step, ctx, csv_path: Path, rel: str = "x.csv"):
-    step.__dict__["_extract_dir"] = ctx.extract_dir
-    return list(step.map_csv(csv_path, rel, "E001", "HOST1"))
-
-
-def _write_csv(path: Path, header: list[str], rows: list[dict]) -> Path:
-    import csv
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="") as fh:
-        w = csv.writer(fh)
-        w.writerow(header)
-        for r in rows:
-            w.writerow([r.get(h, "") for h in header])
-    return path
-
-
-def _header(tool: str, name: str) -> list[str]:
-    import csv
-    with open(FIXTURES / tool / name, encoding="utf-8", newline="") as fh:
-        return next(csv.reader(fh))
 
 
 def test_steps_registered():
@@ -251,6 +146,7 @@ def test_mftecmd_maps_rows(env):
     assert tool["extra"]["ParentPath"] == ".\\Users\\alice\\Downloads"
     assert tool["extra"]["ZoneIdContents"] == "[ZoneTransfer]\nZoneId=3"
     assert gone["ts_utc"] == "2026-01-13T09:00:00+00:00"  # no Created0x10: LastModified0x10
+    assert gone["extra"]["ts_column"] == "LastModified0x10" and "ts_column" not in tool["extra"]
     assert gone["message"].endswith("created= modified=2026-01-13 09:00:00.0000000 size=12 in_use=False")
     usn = raw / "C" / "usn" / "usnjrnl.csv"
     usn.parent.mkdir(parents=True)
@@ -324,9 +220,12 @@ def test_amcacheparser_maps_rows(env):
     assert (a["object_path"], a["process"]) == ("c:\\users\\alice\\downloads\\tool.exe", "tool.exe")
     assert a["message"] == ("amcache.unassociated_file_entries: c:\\users\\alice\\downloads\\tool.exe "
                             "sha1=" + "a" * 40)
+    assert "ts_column" not in a["extra"]  # the first-choice column
     assert b["ts_utc"] == "2025-11-02T08:30:00+00:00"  # no FileKeyLastWriteTimestamp: LinkDate
+    assert b["extra"]["ts_column"] == "LinkDate"
     (p,) = _map(step, ctx, d / "amcache_ProgramEntries.csv")
     assert p["artifact"] == "amcache.program_entries" and p["ts_utc"] == "2026-01-05T12:00:00+00:00"
+    assert "ts_column" not in p["extra"]  # this CSV has no FileKeyLastWriteTimestamp column
     assert p["object_path"] is None and p["process"] == "Synthetic Suite"
     assert p["message"] == "amcache.program_entries: Synthetic Suite sha1="
     assert p["extra"]["UninstallString"] == '"C:\\Program Files\\Synthetic Suite\\uninstall.exe"'
@@ -467,13 +366,38 @@ def test_recmd_end_to_end_fake(env):
     assert key.endswith(":registry=ez:DFIRBatch.reb")
 
 
-def test_recmd_missing_batch_fails_cleanly(env):
+def test_recmd_missing_batch_falls_back_to_dissect(env):
     item, ctx, _cmd = env("RECmd", _HIVES, batch="Missing.reb")
+    raw = ctx.parsed_dir / "ez" / "RECmd"
+    stale = raw / "20250101000000" / "recmd_Old.csv"  # an earlier run's output
+    stale.parent.mkdir(parents=True)
+    stale.write_text("A\n1\n", encoding="utf-8")
+    (raw / "recmd.csv").write_text("A\n1\n", encoding="utf-8")
     out = EzRECmd().run(item, ctx)
-    assert out.status == "failed"
+    assert out.status == "partial", out.notes
     assert out.notes[0].startswith("RECmd batch Missing.reb not found in BatchExamples")
-    assert _argvs(env) == [] and _FakeTarget.opened == []
-    assert (out.tool, out.tool_version) == ("RECmd", "1.0.0")
+    assert out.notes[0].endswith("; parsed with Dissect plugins runkeys, services, userassist, bam instead")
+    assert _argvs(env) == [] and len(_FakeTarget.opened) == 1  # RECmd never ran; Dissect did
+    assert [r["artifact"] for r in _rows(out)] == ["runkeys", "services", "userassist", "bam"]
+    assert out.artifacts["engine"] == "dissect-fallback" and out.artifacts["missing_batch"] == "Missing.reb"
+    assert not stale.exists() and not (raw / "recmd.csv").exists()  # the stale CSVs are gone
+
+
+def test_recmd_missing_batch_and_no_fallback_rows_fails(env, monkeypatch):
+    item, ctx, _cmd = env("RECmd", _HIVES, batch="Missing.reb")
+
+    class _Empty(_FakeTarget):
+        def get_function(self, name):
+            return object(), lambda: iter([])
+
+    monkeypatch.setattr(dw, "Target", _Empty)
+    out = EzRECmd().run(item, ctx)
+    assert out.status == "failed", out.notes
+    assert out.notes[0].startswith("RECmd batch Missing.reb not found in BatchExamples")
+    assert _rows(out) == [] and _argvs(env) == []
+
+
+def test_recmd_missing_batch_only_matters_when_recmd_runs(env):
     # the batch only matters when RECmd runs: not installed -> the usual Dissect fallback
     item, ctx, _cmd = env("RECmd", _HIVES, batch="Missing.reb", installed=False)
     tstatus.clear_caches()
@@ -484,13 +408,13 @@ def test_recmd_missing_batch_fails_cleanly(env):
 
 # ---- playbook and engine hand-over ------------------------------------------------------------
 
-def test_playbook_ez_steps_subset():
+def test_playbook_has_one_step_per_cli_step_tool():
     pb = load_playbook("windows_disk")
     ez = {s.id: s for s in pb.steps if s.parser.startswith("ez_")}
     assert list(ez) == ["ez_pecmd", "ez_evtxecmd", "ez_mftecmd", "ez_amcacheparser",
-                        "ez_appcompatcacheparser", "ez_recmd"]
-    catalog = {t.step for t in cli_tools() if t.step}
-    assert set(ez) <= catalog
+                        "ez_appcompatcacheparser", "ez_recmd", "ez_lecmd", "ez_jlecmd", "ez_sbecmd",
+                        "ez_rbcmd", "ez_srumecmd", "ez_sqlecmd", "ez_wxtcmd", "ez_recentfilecacheparser"]
+    assert set(ez) == {t.step for t in cli_tools() if t.step}
     for sid, s in ez.items():
         assert s.parser == sid and s.needs == []
         assert get_parser(sid).name == sid

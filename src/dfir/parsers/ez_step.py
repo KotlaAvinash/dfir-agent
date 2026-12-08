@@ -42,8 +42,10 @@ _TRUNCATED = "…[truncated]"
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]"
                    r"|[\x00-\x08\x0b-\x1f\x7f]")
 _BRACES = re.compile(r"\{([^{}]*)\}")
-# what the EZ tools print when DoWork catches an exception (AppCompatCacheParser then exits 0)
-_EZ_ERROR = re.compile(r"\bThere was an error\b")
+# what the EZ tools print when they catch an exception and still exit 0: "There was an error"
+# (AppCompatCacheParser on a file that is not a hive), "Error processing <file>. Message: ..."
+# (JLECmd on a damaged jump list), "Error processing file! Message: ..." (SrumECmd)
+_EZ_ERROR = re.compile(r"\bThere was an error\b|\bError processing\b")
 # what an artifact key is called in a "not parsed" note
 _HUMAN = {"jumplist": "jump lists"}
 
@@ -105,6 +107,19 @@ def _clear_csvs(folder: Path) -> None:
             pass
 
 
+def _rows_written(out: StepOutput) -> int:
+    return next((o.rows for o in out.outputs if Path(o.path).name == "rows.jsonl"), 0) or 0
+
+
+def degraded(fb: StepOutput) -> StepOutput:
+    """A Dissect fallback run because the EZ tool could not do its part: ``partial`` when the
+    fallback wrote rows, ``failed`` when it found nothing either (a failure to open the image keeps
+    its own status)."""
+    if fb.status != "failed":
+        fb.status = "partial" if _rows_written(fb) else "failed"
+    return fb
+
+
 class EzStep:
     """Base of the EZ tool steps. Subclasses set ``name`` (the catalog step id) and ``tool`` (the
     registry name), override ``map_csv`` and, when the registry argv is not enough, ``extra_args``
@@ -116,6 +131,8 @@ class EzStep:
     # the runner runs the step again whenever a step it comes after (extract_triage) runs again:
     # its input is the files that step wrote
     follows_inputs = True
+    # one run over the whole extraction instead of one per input folder / file (see invocations)
+    whole_extract = False
 
     # --- what the tool owns --------------------------------------------------------------------
 
@@ -160,10 +177,18 @@ class EzStep:
         return argv
 
     def invocations(self, exe: Path, inputs: list[Path], out_dir: Path, ctx: StepContext) -> list[Invocation]:
-        """``run.input_flag_mode`` dir: one invocation per folder holding inputs; file / each_file:
+        """``whole_extract``: one invocation with ``{input_dir}`` = the whole ``02_extracted/<label>``
+        folder (a tool that recurses and finds its files itself), CSVs in ``out_dir``. Otherwise
+        ``run.input_flag_mode`` dir: one invocation per folder holding inputs; file / each_file:
         one per input file. CSVs go to ``out_dir/<drive>`` (``.../<drive>/<n>`` when a drive has
         several invocations)."""
         entry = self._entry(ctx.settings)
+        if self.whole_extract:
+            if not inputs:
+                return []
+            argv = fill_args(entry.run.args, exe=exe, out_dir=out_dir, name=self.csv_name,
+                             input_dir=Path(ctx.extract_dir))
+            return [Invocation(self.extra_args(argv, ctx=ctx, exe=exe), out_dir, "02_extracted", list(inputs))]
         mode = entry.run.input_flag_mode
         base = ctx.extract_dir
         units: list[Path] = []
@@ -200,6 +225,15 @@ class EzStep:
         """Notes on an invocation that exited 0 (``records``: CSV file name -> records read), e.g.
         inputs the tool skipped without failing. Default: none."""
         return []
+
+    def on_no_records(self, inv: Invocation, output: str, ctx: StepContext, *, log: Path, retried: bool,
+                      timeout_s: float) -> tuple[Invocation | None, list[str], bool]:
+        """An invocation that did not time out or fail to start read no record (``output``: what it
+        printed, ANSI stripped). Returns (an invocation to run once in its place, notes, failed):
+        e.g. SrumECmd repairs a copy of a dirty database and runs on it. ``retried``: this is the
+        retry's outcome (no further retry is run). ``failed`` counts the invocation as failed (the
+        notes say why). Default: nothing to do."""
+        return None, [], False
 
     def read_csv(self, path: Path) -> CsvReader:
         """A CsvReader whose counts the step reports (records, malformed records)."""
@@ -326,7 +360,7 @@ class EzStep:
             return out
         fb = self._fallback(item, ctx, wanted, host, f"{self.tool} failed with no rows", False, raw_dir,
                             out.tool_version)
-        rows = next((o.rows for o in fb.outputs if Path(o.path).name == "rows.jsonl"), 0) or 0
+        rows = _rows_written(fb)
         keep = [o for o in out.outputs if Path(o.path).name != "rows.jsonl"]
         fb.status = "partial" if rows else "failed"
         fb.notes = [*out.notes, *fb.notes]
@@ -381,28 +415,55 @@ class EzStep:
                                  f"({', '.join(x.label for x in left)}): the step's tool time budget of "
                                  f"{budget:.0f}s was used up")
                     break
-                # each invocation may use what is left of the budget (at least _MIN_INVOCATION_S)
-                per = min(budget, max(_MIN_INVOCATION_S, remaining))
-                inv.csv_dir.mkdir(parents=True, exist_ok=True)
-                with open(log, "ab") as lf:
-                    lf.write(f"== {inv.label}: {json.dumps(inv.argv)}\n".encode("utf-8"))
-                offset = log.stat().st_size
-                res = run_tool(inv.argv, cwd=exe.parent, log_path=log, timeout_s=per)
-                csvs = sorted((p for p in inv.csv_dir.rglob("*.csv") if str(p) not in mapped),
-                              key=lambda p: str(p).lower())
-                counts: dict[str, int] = {}
-                for c in csvs:
-                    mapped.add(str(c))
-                    rel = _rel(c, ctx.case_dir)
-                    n, records = self._map_into(c, rel, item, host, out, notes, clock)
-                    n_rows += n
-                    counts[c.name] = counts.get(c.name, 0) + records
-                    outputs.append(declare_file(c, "csv", rows=records))
+                retried = False
+                hook_failed = False
+                while True:
+                    # each invocation may use what is left of the budget (at least _MIN_INVOCATION_S)
+                    per = min(budget, max(_MIN_INVOCATION_S, remaining))
+                    inv.csv_dir.mkdir(parents=True, exist_ok=True)
+                    with open(log, "ab") as lf:
+                        lf.write(f"== {inv.label}: {json.dumps(inv.argv)}\n".encode("utf-8"))
+                    offset = log.stat().st_size
+                    res = run_tool(inv.argv, cwd=exe.parent, log_path=log, timeout_s=per)
+                    csvs = sorted((p for p in inv.csv_dir.rglob("*.csv") if str(p) not in mapped),
+                                  key=lambda p: str(p).lower())
+                    counts: dict[str, int] = {}
+                    for c in csvs:
+                        mapped.add(str(c))
+                        rel = _rel(c, ctx.case_dir)
+                        n, records = self._map_into(c, rel, item, host, out, notes, clock)
+                        n_rows += n
+                        counts[c.name] = counts.get(c.name, 0) + records
+                        outputs.append(declare_file(c, "csv", rows=records))
+                    if sum(counts.values()) or res.timed_out or res.error is not None:
+                        break
+                    # no record read: the step may repair the input and run once more
+                    remaining = deadline - time.monotonic()
+                    try:
+                        retry, more, hook_failed = self.on_no_records(
+                            inv, _tail(log, offset, n=10**6), ctx, log=log, retried=retried,
+                            timeout_s=max(_MIN_INVOCATION_S, remaining))
+                    except Exception as e:  # noqa: BLE001 - a hook must never fail the step
+                        retry, more, hook_failed = None, [f"{self.tool}: {type(e).__name__}: {e}"], True
+                    notes.extend(more)
+                    remaining = deadline - time.monotonic()
+                    if retry is None or retried:
+                        break
+                    if remaining <= 0:
+                        hook_failed = True
+                        notes.append(f"{self.tool}: no time left in the step's tool budget to run {retry.label}")
+                        break
+                    inv, retried = retry, True
+                failed_before = failed
                 if res.returncode == 0 and not res.timed_out and res.error is None and csvs:
                     try:
                         notes.extend(self.after_invocation(inv, counts))
                     except Exception:  # noqa: BLE001 - a note must never fail the step
                         pass
+                    errors = [x for x in _tail(log, offset, n=10**6).split(" / ") if _EZ_ERROR.search(x)]
+                    if errors:  # some inputs failed, the rest were parsed (their rows are kept)
+                        notes.append(f"{self.tool} reported {len(errors)} error(s) on {inv.label} and parsed "
+                                     f"the rest; first: {errors[0][:300]}")
                 if (res.returncode == 0 and not res.timed_out and res.error is None and not csvs
                         and _EZ_ERROR.search(_tail(log, offset, n=10**6))):
                     # an EZ tool that caught an exception (a hive that is not a hive) still exits 0
@@ -420,6 +481,8 @@ class EzStep:
                     failed += 1
                     notes.append(f"{self.tool} exited {res.returncode} on {inv.label}; "
                                  f"log tail: {_tail(log, offset)}")
+                if hook_failed and failed == failed_before:
+                    failed += 1  # the hook's note says why (a limitation)
         # an invocation that exited 0 without a CSV found nothing to parse (not a failure)
         if failed:
             status = "partial" if n_rows else "failed"

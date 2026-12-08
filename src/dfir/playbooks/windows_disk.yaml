@@ -43,6 +43,38 @@ steps:
     parser: ez_recmd
     needs: []
     after: [extract_triage]
+  - id: ez_lecmd
+    parser: ez_lecmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_jlecmd
+    parser: ez_jlecmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_sbecmd
+    parser: ez_sbecmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_rbcmd
+    parser: ez_rbcmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_srumecmd
+    parser: ez_srumecmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_sqlecmd
+    parser: ez_sqlecmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_wxtcmd
+    parser: ez_wxtcmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_recentfilecacheparser
+    parser: ez_recentfilecacheparser
+    needs: []
+    after: [extract_triage]
   - id: hayabusa
     parser: hayabusa
     needs: [dissect_evtx_extract]

@@ -150,7 +150,8 @@ tools:
     family: user_activity
     agent: true
     run:
-      args: ["-d", "{input_dir}", "--csv", "{out_dir}", "-q"]
+      # writes {name}_AutomaticDestinations.csv and {name}_CustomDestinations.csv
+      args: ["-d", "{input_dir}", "--csv", "{out_dir}", "--csvf", "{name}.csv", "-q"]
       input_flag_mode: dir
       inputs: ["Users/*/AppData/Roaming/Microsoft/Windows/Recent/{AutomaticDestinations,CustomDestinations}/*"]
     ez:
@@ -255,7 +256,7 @@ tools:
     family: execution
     agent: true
     run:
-      args: ["-f", "{input}", "--csv", "{out_dir}", "--csvf", "{name}.csv", "-q"]
+      args: ["-f", "{input}", "--csv", "{out_dir}", "--csvf", "{name}.csv"]
       input_flag_mode: file
       inputs: ["Windows/AppCompat/Programs/RecentFileCache.bcf"]
     ez:

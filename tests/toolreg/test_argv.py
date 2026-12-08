@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from dfir.toolreg.argv import fill_args, set_flag
+from dfir.toolreg.argv import fill_args, insert_after, set_flag
 
 
 def test_fill_args_dir_template_with_spaces(tmp_path):
@@ -47,3 +47,12 @@ def test_set_flag_replaces_or_appends():
     assert set_flag(argv, "--bn", "new.reb") == ["x.exe", "--bn", "new.reb", "--csv", "o"]
     assert set_flag(argv, "--nl", "true") == [*argv, "--nl", "true"]
     assert argv == ["x.exe", "--bn", "old.reb", "--csv", "o"]  # never changed in place
+
+
+def test_insert_after_flag_value_or_appends():
+    argv = ["x.exe", "-f", "a b.dat", "--csv", "o"]
+    assert insert_after(argv, "-f", ["-r", "SOFT WARE"]) == ["x.exe", "-f", "a b.dat", "-r", "SOFT WARE",
+                                                             "--csv", "o"]
+    assert insert_after(argv, "-d", ["--hunt"]) == [*argv, "--hunt"]  # flag absent: appended
+    assert insert_after(["x.exe", "-f"], "-f", ["--hunt"]) == ["x.exe", "-f", "--hunt"]  # no value
+    assert argv == ["x.exe", "-f", "a b.dat", "--csv", "o"]  # never changed in place

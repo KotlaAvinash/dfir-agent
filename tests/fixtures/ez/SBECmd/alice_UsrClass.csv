@@ -1,0 +1,5 @@
+BagPath,Slot,NodeSlot,MRUPosition,AbsolutePath,ShellType,Value,ChildBags,CreatedOn,ModifiedOn,AccessedOn,LastWriteTime,MFTEntry,MFTSequenceNumber,ExtensionBlockCount,FirstInteracted,LastInteracted,HasExplored,Miscellaneous
+BagMRU\0,0,1,0,This PC,Root folder: GUID,This PC,1,,,,2026-01-12 14:10:00,,,0,,,True,
+BagMRU\0\0,0,2,0,This PC\C:,Drive letter,C:,1,,,,2026-01-12 14:10:00,,,0,,,True,
+BagMRU\0\0\0,0,3,0,This PC\C:\Temp\stage,Directory,stage,0,2026-01-12 14:00:00,2026-01-12 14:05:00,2026-01-12 14:05:00,2026-01-12 14:09:00,1234,2,1,2026-01-12 14:02:00,2026-01-12 14:08:00,True,
+BagMRU\0\0\1,1,4,1,This PC\C:\Tools,Directory,Tools,0,2026-01-11 10:00:00,2026-01-11 10:00:00,2026-01-11 10:00:00,,1300,1,1,2026-01-11 10:01:00,,False,

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from dfir.toolreg.csvrows import CsvReader, image_path, make_row, parse_ts
+from dfir.toolreg.csvrows import CsvReader, first_ts, image_path, make_row, parse_ts
 
 
 def _write(tmp_path: Path, data: bytes) -> Path:
@@ -126,6 +126,37 @@ def test_make_row_object_path_in_image_raw_kept_in_extra():
                    rec={"SourceFilename": raw}, ts=None, object_path=raw, extract_dir=ex)
     assert row["object_path"] == r"C:\Windows\Prefetch\A.EXE-1.pf"
     assert row["extra"]["SourceFilename"] == raw
+
+
+def test_first_ts_returns_the_column_used():
+    rec = {"A": "", "B": "not a time", "C": "2026-01-02 03:04:05", "D": "2026-01-01 00:00:00"}
+    assert first_ts(rec, "A", "B", "C", "D") == ("2026-01-02T03:04:05+00:00", "C")
+    assert first_ts(rec, "D", "C") == ("2026-01-01T00:00:00+00:00", "D")
+    assert first_ts(rec, "A", "missing") == (None, None)
+    assert first_ts(rec) == (None, None)
+
+
+def test_make_row_ts_from_records_a_fallback_column():
+    def row(rec, **kw):
+        return make_row(evidence_id="E", host="", tool="T", artifact="a", csv_rel="x.csv", line=2,
+                        rec=rec, ts=None, ts_from=("First", "Second"), **kw)
+
+    first = row({"First": "2026-01-01 00:00:00", "Second": "2026-02-02 00:00:00"})
+    assert first["ts_utc"] == "2026-01-01T00:00:00+00:00" and "ts_column" not in first["extra"]
+    second = row({"First": "", "Second": "2026-02-02 00:00:00"})
+    assert second["ts_utc"] == "2026-02-02T00:00:00+00:00"
+    assert second["extra"]["ts_column"] == "Second" and second["ts_source_tz"] == "UTC"
+    # a CSV without the first-choice column: its first candidate column is not a fallback
+    only = row({"Second": "2026-02-02 00:00:00"})
+    assert only["ts_utc"] == "2026-02-02T00:00:00+00:00" and "ts_column" not in only["extra"]
+    none = row({"First": "", "Second": ""})
+    assert none["ts_utc"] is None and "ts_column" not in none["extra"]
+    # a tool column called ts_column is kept apart from the provenance key
+    clash = row({"First": "", "Second": "2026-02-02 00:00:00", "ts_column": "x"})
+    assert clash["extra"]["ts_column"] == "Second" and clash["extra"]["ts_column_col"] == "x"
+    with pytest.raises(ValueError):
+        make_row(evidence_id="E", host="", tool="T", artifact="a", csv_rel="x.csv", line=2, rec={},
+                 ts="2026-01-01T00:00:00+00:00", ts_from=("First",))
 
 
 def test_make_row_message_first_8_columns():

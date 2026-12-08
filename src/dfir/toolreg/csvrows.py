@@ -100,6 +100,15 @@ def parse_ts(value: str | None) -> str | None:
     return dt.isoformat()
 
 
+def first_ts(rec: dict, *cols: str) -> tuple[str | None, str | None]:
+    """(UTC timestamp, column) of the first of ``cols`` whose value is a timestamp; (None, None)."""
+    for col in cols:
+        ts = parse_ts(rec.get(col))
+        if ts:
+            return ts, col
+    return None, None
+
+
 def _win_parts(value: str) -> list[str]:
     s = value.replace("/", "\\")
     if s.startswith("\\\\?\\UNC\\"):
@@ -139,18 +148,33 @@ def make_row(*, evidence_id: str, host: str, tool: str, artifact: str, csv_rel: 
              ts: str | None, event_type: str | None = None, message: str | None = None, user: str | None = None,
              process: str | None = None, object_path: str | None = None, action: str | None = None,
              src_ip: str | None = None, dst_ip: str | None = None, pid=None, source_file: str | None = None,
-             ref_prefix: str = "ez", extract_dir: Path | str | None = None) -> dict:
+             ref_prefix: str = "ez", extract_dir: Path | str | None = None,
+             ts_from: tuple[str, ...] | list[str] | None = None) -> dict:
     """A store event row (the shape of ``dissect_windows.record_to_row``) for one CSV record.
     ``extra`` holds the provenance (tool, csv, line) and every non-empty column as read; a column
     named like a provenance key is kept as ``<name>_col``. With ``extract_dir`` (the
     ``02_extracted/<label>`` folder the tool read), ``object_path`` is given as the path in the image
-    (``image_path``); the raw value stays in ``extra``."""
+    (``image_path``); the raw value stays in ``extra``.
+
+    ``ts_from`` (instead of ``ts``): candidate timestamp columns in order of preference; the first
+    holding a timestamp gives ``ts_utc``. When that is not the first candidate the CSV has (an
+    earlier one was empty or not a time), ``extra["ts_column"]`` names the column used."""
+    ts_column = None
+    if ts_from is not None:
+        if ts is not None:
+            raise ValueError("make_row: give ts or ts_from, not both")
+        present = [c for c in ts_from if c in rec]
+        ts, col = first_ts(rec, *present)
+        if col is not None and col != present[0]:
+            ts_column = col
     if extract_dir is not None:
         object_path = image_path(object_path, extract_dir)
     cols = {str(k): v for k, v in rec.items() if v not in (None, "")}
     extra: dict = {"tool": tool, "csv": csv_rel, "line": line}
     for k, v in cols.items():
-        extra[f"{k}_col" if k in ("tool", "csv", "line") else k] = v
+        extra[f"{k}_col" if k in ("tool", "csv", "line", "ts_column") else k] = v
+    if ts_column is not None:
+        extra["ts_column"] = ts_column
     if message is None:
         message = f"{artifact}: " + " ".join(f"{k}={v}" for k, v in list(cols.items())[:_MAX_MSG_FIELDS])
     return {

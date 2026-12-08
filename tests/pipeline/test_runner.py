@@ -115,8 +115,9 @@ def test_default_playbook_loads():
     pb = load_playbook("windows_disk")
     assert [s.id for s in pb.steps] == ["hash", "dissect_evtx_extract", "extract_triage", *_GROUP_STEPS,
                                        "ez_pecmd", "ez_evtxecmd", "ez_mftecmd", "ez_amcacheparser",
-                                       "ez_appcompatcacheparser", "ez_recmd", "hayabusa", "media_hash",
-                                       "listing_check"]
+                                       "ez_appcompatcacheparser", "ez_recmd", "ez_lecmd", "ez_jlecmd",
+                                       "ez_sbecmd", "ez_rbcmd", "ez_srumecmd", "ez_sqlecmd", "ez_wxtcmd",
+                                       "ez_recentfilecacheparser", "hayabusa", "media_hash", "listing_check"]
     steps = {s.id: s for s in pb.steps}
     assert steps["hayabusa"].needs == ["dissect_evtx_extract"]
     ez = steps["ez_pecmd"]  # ordering only: a failed extraction still lets it fall back to Dissect
@@ -1323,8 +1324,11 @@ def test_ez_resume_key_error_is_empty(monkeypatch, tmp_path):
                               Settings(workers=1, tools={}), {}) == ""
 
 
-def test_dissect_group_resume_key_includes_engine(tmp_path):
+def test_dissect_group_resume_key_includes_engine(tmp_path, monkeypatch):
+    from dfir.parsers import dissect_windows as dw
     from dfir.pipeline.playbooks import PlaybookStep
+    # which EZ steps exist is fixed here (not whatever happens to be registered)
+    monkeypatch.setattr(dw, "_ez_step_registered", lambda step: step in ("ez_pecmd", "ez_amcacheparser"))
     item = EvidenceItem("E001", tmp_path / "img.E01")
     params = {"group": "execution", "plugins": ["prefetch", "amcache.applications", "browser.history"]}
     st = PlaybookStep(id="dissect_execution", parser="dissect_windows", params=params,
@@ -1332,7 +1336,7 @@ def test_dissect_group_resume_key_includes_engine(tmp_path):
     settings = Settings(workers=1, tools={})
     base_key = "params:" + json.dumps(params, sort_keys=True)
     key = runner._resume_key(item, st, settings, {})
-    # the effective hand-over (engine ez AND the EZ step registered): browser's step (ez_sqlecmd) is not yet
+    # the effective hand-over (engine ez AND the EZ step registered): browser's step (ez_sqlecmd) is not here
     assert key == base_key + "|engine:" + json.dumps(
         {"amcache.applications": "ez_amcacheparser", "prefetch": "ez_pecmd"}, sort_keys=True)
     settings.artifact_engine = {**settings.artifact_engine, "prefetch": "both", "amcache": "both"}
@@ -1353,7 +1357,9 @@ def test_dissect_group_resume_key_changes_when_an_ez_step_is_registered(tmp_path
     st = PlaybookStep(id="dissect_execution", parser="dissect_windows",
                       params={"group": "execution", "plugins": ["prefetch", "browser.history"]})
     settings = Settings(workers=1, tools={})
+    monkeypatch.setattr(dw, "_ez_step_registered", lambda step: step == "ez_pecmd")
     before = runner._resume_key(item, st, settings, {})
+    assert before.endswith("|engine:" + json.dumps({"prefetch": "ez_pecmd"}, sort_keys=True))
     monkeypatch.setattr(dw, "_ez_step_registered", lambda step: step in ("ez_pecmd", "ez_sqlecmd"))
     after = runner._resume_key(item, st, settings, {})
     assert after != before
@@ -1371,7 +1377,7 @@ def test_ez_step_reruns_when_the_extraction_it_follows_reruns(env, monkeypatch):
     tstatus.clear_caches()
     record = case.dir.parent / "argv log.jsonl"
     monkeypatch.setenv("FAKE_EZ_MODE", "ok")
-    monkeypatch.setenv("FAKE_EZ_TOOL", "JLECmd")  # no canned CSV: exits 0 with no records
+    monkeypatch.setenv("FAKE_EZ_TOOL", "NoCannedOutput")  # no canned CSV: exits 0 with no records
     monkeypatch.setenv("FAKE_EZ_RECORD", str(record))
     tools = case.dir.parent / "dfir tools"
     install_fake_ez(tools, "JLECmd")

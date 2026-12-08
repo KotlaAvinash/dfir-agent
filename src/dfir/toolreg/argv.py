@@ -53,3 +53,15 @@ def set_flag(argv: list[str], flag: str, value: str) -> list[str]:
             out[i + 1] = value
             return out
     return out + [flag, value]
+
+
+def insert_after(argv: list[str], flag: str, items: list[str]) -> list[str]:
+    """A copy of ``argv`` with ``items`` inserted right after ``flag`` and its value (first
+    occurrence; after the flag alone when it is last), or appended when the flag is absent. For a
+    step's ``extra_args`` hook (SrumECmd ``-r <SOFTWARE>`` after ``-f``, SQLECmd ``--hunt``)."""
+    out = list(argv)
+    for i, a in enumerate(out):
+        if a == flag:
+            at = min(i + 2, len(out))
+            return out[:at] + list(items) + out[at:]
+    return out + list(items)

@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 from typing import Iterator
 
-from dfir.parsers.ez_step import _TRUNCATED, EzStep, Invocation, _rel
+from dfir.parsers.ez_step import _TRUNCATED, EzStep, Invocation, _clear_csvs, _rel, degraded
 from dfir.pipeline.base import StepContext, StepOutput, register
 from dfir.toolreg.argv import fill_args, set_flag
 from dfir.toolreg.csvrows import image_path, parse_ts
@@ -29,6 +29,16 @@ def _cut(value: str | None, n: int) -> str | None:
     if value is not None and len(value) > n:
         return value[:n] + _TRUNCATED
     return value
+
+
+def image_user(path: str | None, extract_dir) -> str | None:
+    """The profile name of a file the tool read from ``02_extracted`` under ``<drive>/Users/<name>/``
+    (taken from the path in the image only: the case folder itself may be under C:\\Users)."""
+    if not path or not extract_dir:
+        return None
+    in_image = image_path(path, extract_dir)
+    m = _USER_HIVE.match(in_image) if in_image and in_image != path else None
+    return m.group(1) if m else None
 
 
 def _snake(text: str | None) -> str:
@@ -132,7 +142,7 @@ class EzMFTECmd(EzStep):
             created = rec.get("Created0x10") or ""
             modified = rec.get("LastModified0x10") or ""
             yield self.row(evidence_id=evidence_id, host=host, artifact="mft", csv_rel=csv_rel, line=line,
-                           rec=rec, ts=parse_ts(created) or parse_ts(modified), object_path=path,
+                           rec=rec, ts=None, ts_from=("Created0x10", "LastModified0x10"), object_path=path,
                            message=(f"mft: {path or ''} created={created} modified={modified} "
                                     f"size={rec.get('FileSize') or ''} in_use={rec.get('InUse') or ''}"))
 
@@ -152,12 +162,12 @@ class EzAmcacheParser(EzStep):
         kind = stem[len(prefix):] if stem.lower().startswith(prefix) else stem
         artifact = f"amcache.{_snake(kind) or 'other'}"
         for line, rec in self.read_csv(csv_path):
-            ts = next((t for t in (parse_ts(rec.get(c)) for c in
-                                   ("FileKeyLastWriteTimestamp", "KeyLastWriteTimestamp", "LinkDate")) if t), None)
             full = rec.get("FullPath") or ""
             name = rec.get("Name") or ""
             yield self.row(evidence_id=evidence_id, host=host, artifact=artifact, csv_rel=csv_rel, line=line,
-                           rec=rec, ts=ts, object_path=full or None, process=name or None,
+                           rec=rec, ts=None,
+                           ts_from=("FileKeyLastWriteTimestamp", "KeyLastWriteTimestamp", "LinkDate"),
+                           object_path=full or None, process=name or None,
                            message=f"{artifact}: {full or name} sha1={rec.get('SHA1') or ''}")
 
 
@@ -188,6 +198,7 @@ class EzRECmd(EzStep):
 
     name = "ez_recmd"
     tool = "RECmd"
+    whole_extract = True
 
     @staticmethod
     def _batch(exe: Path, settings) -> Path:
@@ -198,14 +209,6 @@ class EzRECmd(EzStep):
 
     def extra_args(self, argv: list[str], *, ctx: StepContext, exe: Path) -> list[str]:
         return set_flag(argv, "--bn", str(self._batch(exe, ctx.settings)))
-
-    def invocations(self, exe: Path, inputs: list[Path], out_dir: Path, ctx: StepContext) -> list[Invocation]:
-        if not inputs:
-            return []
-        entry = self._entry(ctx.settings)
-        argv = fill_args(entry.run.args, exe=exe, out_dir=out_dir, name=self.csv_name,
-                         input_dir=Path(ctx.extract_dir))
-        return [Invocation(self.extra_args(argv, ctx=ctx, exe=exe), out_dir, "02_extracted", list(inputs))]
 
     def _missing_batch(self, ctx: StepContext) -> tuple[Path, str] | None:
         """(batch path, tool version) when RECmd would run but the batch file is not there."""
@@ -227,12 +230,18 @@ class EzRECmd(EzStep):
             missing = None
         if missing is None:
             return super().run(item, ctx)
+        # RECmd is there but cannot run as configured: the Dissect fallback for the registry key's
+        # plugins (partial: RECmd's batch output is missing; failed when Dissect finds nothing either)
         batch, version = missing
-        note = (f"RECmd batch {ctx.settings.ez_recmd_batch} not found in BatchExamples ({batch.parent}): "
-                f"set ez_recmd_batch to one of its .reb files; the registry was not parsed")
-        return StepOutput("failed", None, {"host": item.host or "", "raw_dir": str(self._raw_dir(ctx)),
-                                           "engine": "ez"},
-                          [note], tool=self.tool, tool_version=version, command=[])
+        raw_dir = self._raw_dir(ctx)
+        _clear_csvs(raw_dir)  # an earlier run's CSVs are not this run's output
+        why = (f"RECmd batch {ctx.settings.ez_recmd_batch} not found in BatchExamples ({batch.parent}): "
+               f"set ez_recmd_batch to one of its .reb files")
+        ctx.work_dir.mkdir(parents=True, exist_ok=True)
+        out = degraded(self._fallback(item, ctx, self._wanted(ctx.settings), item.host or "", why, False,
+                                      raw_dir, version))
+        out.artifacts = {**(out.artifacts or {}), "missing_batch": str(ctx.settings.ez_recmd_batch)}
+        return out
 
     def map_csv(self, csv_path: Path, csv_rel: str, evidence_id: str, host: str) -> Iterator[dict]:
         reader = self.read_csv(csv_path)
@@ -244,13 +253,11 @@ class EzRECmd(EzStep):
         for line, rec in reader:
             hive = rec.get("HivePath") or ""
             key = rec.get("KeyPath") or ""
-            in_image = image_path(hive, extract_dir) if extract_dir else None
-            m = _USER_HIVE.match(in_image) if in_image and in_image != hive else None
             category = _snake(rec.get("Category"))
             value = (rec.get("ValueData") or "")[:_VALUE_MAX]
             yield self.row(evidence_id=evidence_id, host=host, artifact=f"registry.{category or 'other'}",
                            csv_rel=csv_rel, line=line, rec=rec, ts=parse_ts(rec.get("LastWriteTimestamp")),
-                           user=m.group(1) if m else None,
+                           user=image_user(hive, extract_dir),
                            object_path=(f"{hive}\\{key}" if hive and key else hive or key) or None,
                            message=(f"registry: {rec.get('Description') or ''} {key} "
                                     f"{rec.get('ValueName') or ''}={value}"))

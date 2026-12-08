@@ -139,8 +139,10 @@ def run_doctor(config_dir: Path | None = None, fix: bool = False) -> int:
     required = {d.name: d.required for d in deps.REGISTRY}
     failed_required = False
     for c in checks:
-        print(f"[{'OK' if c.ok else 'FAIL'}] {c.name}: {c.detail}")
-        if not c.ok and required.get(c.name, True):
+        needed = required.get(c.name, True)
+        # a missing optional tool is a warning: it never fails doctor
+        print(f"[{'OK' if c.ok else ('FAIL' if needed else 'WARN')}] {c.name}: {c.detail}")
+        if not c.ok and needed:
             failed_required = True
     for line in defender_lines(settings):  # advisory only: never fails doctor
         print(line)

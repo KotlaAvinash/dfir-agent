@@ -372,10 +372,81 @@ def test_extract_usnjrnl_stream_failure_is_a_failed_row(env, sparse_ok):
     assert not (ex / "C" / "$Extend" / "$J").exists()
 
 
-def test_extract_usnjrnl_absent_is_silent(env, sparse_ok):
-    out, ctx, ex = _run(env, {"Windows/System32/config/SYSTEM": b"hive"})
+_NO_J = "no $UsnJrnl:$J on C: (journal absent or disabled); the file system journal was not examined"
+
+
+def test_extract_usnjrnl_absent_on_ntfs_is_a_note(env, sparse_ok):
+    out, ctx, ex = _run(env, {"Windows/System32/config/SYSTEM": b"hive", "$MFT": b"m"})
+    assert out.status == "done" and sorted(r["path_in_image"] for r in _part(ctx)) == [
+        "C:/$MFT", "C:/Windows/System32/config/SYSTEM"]  # no row for the absent journal
+    assert out.notes.count(_NO_J) == 1
+
+
+def test_extract_usnjrnl_absent_not_ntfs_is_silent(env, sparse_ok):
+    out, ctx, ex = _run(env, {"Windows/System32/config/SYSTEM": b"hive"})  # no $MFT: not NTFS
     assert out.status == "done" and [r["path_in_image"] for r in _part(ctx)] == [
         "C:/Windows/System32/config/SYSTEM"]
+    assert not any("UsnJrnl" in n for n in out.notes)
+
+
+# --- stream routing is confined to the last path segment (fix round 1) ----------------------------
+
+def _files_under(root: Path) -> set[str]:
+    return {f for _, _, fns in os.walk(root) for f in fns}
+
+
+def test_split_stream_rules():
+    from dfir.parsers.extract_triage import _split_stream
+    assert _split_stream("Windows/System32/config/SAM") == ("Windows/System32/config/SAM", "", None)
+    assert _split_stream("$Extend/$UsnJrnl:$J") == ("$Extend/$UsnJrnl", "$J", None)
+    assert _split_stream("$Secure:$SDS") == ("$Secure", "$SDS", None)
+    for bad in ("C:/Windows/System32/config/SAM", "Users/*/a:b/c", "a:../../x", "$Extend/$UsnJrnl:a/b",
+                "$Extend/$UsnJrnl:..", "$Extend/$UsnJrnl:", "$Extend/:$J", "x:a\\b", "x:..\\..\\y",
+                "x:$J*", "x:a?", "x:[ab]", "x:a:b"):
+        path, stream, why = _split_stream(bad)
+        assert why and stream == "", bad
+
+
+def test_drive_letter_target_is_not_routed(env, sparse_ok):
+    out, ctx, ex = _run(env, {"Windows/System32/config/SAM": b"s"},
+                        targets=["C:/Windows/System32/config/SAM"])
+    assert _part(ctx) == []
+    assert any("C:/Windows/System32/config/SAM" in n for n in out.notes)
+    assert _files_under(env) == {"index_part.csv"}
+
+
+def test_colon_in_middle_segment_is_not_routed(env, sparse_ok):
+    out, ctx, ex = _run(env, {"Users/u/a": b""}, targets=["Users/*/a:b/c"],
+                        streams={"Users/u/a": {"b/c": b"x"}})
+    assert _part(ctx) == [] and any("Users/*/a:b/c" in n for n in out.notes)
+    assert _files_under(env) == {"index_part.csv"}
+
+
+def test_stream_dotdot_is_rejected(env, sparse_ok):
+    out, ctx, ex = _run(env, {"a": b""}, targets=["a:../../escaped"],
+                        streams={"a": {"../../escaped": b"x"}})
+    assert _part(ctx) == [] and any("a:../../escaped" in n for n in out.notes)
+    assert "escaped" not in _files_under(env)
+
+
+def test_stream_with_slash_is_rejected(env, sparse_ok):
+    out, ctx, ex = _run(env, {"$Extend/$UsnJrnl": b""}, targets=["$Extend/$UsnJrnl:a/b"],
+                        streams={"$Extend/$UsnJrnl": {"a/b": b"x"}})
+    assert _part(ctx) == [] and any("$Extend/$UsnJrnl:a/b" in n for n in out.notes)
+    assert _files_under(env) == {"index_part.csv"}
+
+
+def test_copy_stream_destination_must_stay_inside_extract_dir(env, sparse_ok):
+    """The last guard, below the name rules: a destination outside extract_dir is skipped."""
+    root = _tree({"a": b""}, streams={"a": {"../../x": b"x"}})
+    rows, written = [], []
+    ex = env / "02_extracted" / "E001_HOST1"
+    ctx = SimpleNamespace(case_dir=env)
+    ExtractTriage._copy_stream(None, root, root.children["a"], ["a"], "../../x", "C", ex, {}, ctx,
+                               rows.append, written)
+    (row,) = rows
+    assert row["status"] == "skipped" and "outside" in row["reason"] and written == []
+    assert "x" not in _files_under(env)
 
 
 def test_extract_usnjrnl_cap_skips(env, sparse_ok):

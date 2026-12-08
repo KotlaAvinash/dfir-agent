@@ -121,6 +121,36 @@ def test_copy_sparse_read_error_leaves_no_file(tmp_path, monkeypatch):
     assert not dest.exists()
 
 
+def test_copy_sparse_read_only_failure_leaves_no_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(ns, "_set_sparse", lambda p: True)
+    real = os.chmod
+
+    def chmod(p, mode):
+        if mode == stat.S_IREAD:
+            raise PermissionError("denied")
+        return real(p, mode)
+
+    monkeypatch.setattr(ns.os, "chmod", chmod)
+    dest = tmp_path / "j"
+    with pytest.raises(PermissionError):
+        copy_sparse_hashed(io.BytesIO(b"z" * CH), dest, None, chunk=CH)
+    assert not dest.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="fsutil is Windows only")
+def test_set_sparse_runs_fsutil_without_stdin(tmp_path, monkeypatch):
+    seen = {}
+
+    def run(argv, **kw):
+        seen.update(argv=argv, **kw)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(ns.subprocess, "run", run)
+    assert ns._set_sparse(tmp_path / "a b" / "j") is True
+    assert isinstance(seen["argv"], list) and seen["argv"][0].lower().endswith("fsutil.exe")
+    assert seen["argv"][1:3] == ["sparse", "setflag"] and seen["stdin"] is ns.subprocess.DEVNULL
+
+
 class _Rec:
     """Imitates dissect.ntfs MftRecord.open(name): a named $DATA stream, FileNotFoundError if absent."""
 

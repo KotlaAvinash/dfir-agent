@@ -7,6 +7,7 @@ Only the evidence is read. Every file written is declared as an output; the inde
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 from pathlib import Path
 
@@ -109,6 +110,33 @@ def _bad_path(dest, rel):
     return bad_path(dest, rel, long_paths=True)
 
 
+_NO_STREAM_CHARS = set("/\\*?[]:")
+_NO_USN = "no $UsnJrnl:$J on {drive}: (journal absent or disabled); the file system journal was not examined"
+
+
+def _split_stream(pat: str) -> tuple[str, str, str | None]:
+    """(path, stream, why refused) of a triage target. ``file:stream`` (a named NTFS $DATA stream)
+    is allowed in the last path segment only; any other ``:`` and any stream name that could
+    leave its folder or is a glob is refused."""
+    if ":" not in pat:
+        return pat, "", None
+    head, sep, last = pat.rpartition("/")
+    name, _, stream = last.partition(":")
+    if ":" in head or not name:
+        return pat, "", "':' is allowed only as file:stream in the last path segment"
+    if not stream or ".." in stream or _NO_STREAM_CHARS & set(stream):
+        return pat, "", f"invalid stream name {stream!r}"
+    return head + sep + name, stream, None
+
+
+def _inside(p: Path, base: Path) -> bool:
+    a, b = os.path.normcase(os.path.abspath(p)), os.path.normcase(os.path.abspath(base))
+    try:
+        return a != b and os.path.commonpath([a, b]) == b
+    except ValueError:  # another drive
+        return False
+
+
 @register
 class ExtractTriage:
     name = "extract_triage"
@@ -130,6 +158,13 @@ class ExtractTriage:
         caps = ctx.settings.extract_max_bytes
         patterns = [p for t in ctx.settings.triage_targets for p in expand_braces(t)]
         notes: list[str] = []
+        specs: list[tuple[str, str]] = []  # (path glob, named stream or "")
+        for p in patterns:
+            path, stream, why = _split_stream(p)
+            if why:
+                notes.append(f"triage target {p} ignored: {why}")
+            else:
+                specs.append((path, stream))
         rows: list[dict] = []
         written: list[Path] = []
         seen: set[str] = set()
@@ -146,14 +181,17 @@ class ExtractTriage:
             return StepOutput("failed", notes=notes + [f"system volume unreadable: {e}"],
                               tool="dissect.target", tool_version=_version(), command=command)
         for drive, root in roots:
-            for pat in patterns:
-                pat, _, stream = pat.partition(":")  # path:stream = a named NTFS $DATA stream
+            for pat, stream in specs:
                 segs = [s for s in pat.split("/") if s]
                 try:
                     hits = list(_walk(root, segs, []))
                 except Exception as e:  # noqa: BLE001
                     notes.append(f"{drive}:/{pat} not searched: {e}")
                     continue
+                if (stream == "$J" and not hits and pat.lower() == "$extend/$usnjrnl"
+                        and _NO_USN.format(drive=drive) not in notes
+                        and any(_walk(root, ["$MFT"], []))):  # NTFS volume without a journal
+                    notes.append(_NO_USN.format(drive=drive))
                 for node, rel in hits:
                     key = f"{drive}/{'/'.join(rel)}{':' + stream if stream else ''}".lower()
                     if key in seen:
@@ -219,7 +257,8 @@ class ExtractTriage:
         out_rel = [*rel[:-1], stream]
         dest = extract_dir.joinpath(drive, *out_rel)
         times = stat_times(node)
-        reason = _bad_path(dest, out_rel)
+        reason = (None if _inside(dest, extract_dir) else "destination outside the extract folder"
+                  ) or _bad_path(dest, out_rel)
         if reason:
             add({"path_in_image": in_image, "status": "skipped", "reason": reason, **times})
             return

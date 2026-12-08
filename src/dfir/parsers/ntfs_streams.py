@@ -46,6 +46,7 @@ def _set_sparse(dest: Path) -> bool:
     fsutil = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "fsutil.exe")
     try:
         r = subprocess.run([fsutil, "sparse", "setflag", str(dest)], capture_output=True,
+                           stdin=subprocess.DEVNULL,
                            timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         return False
@@ -88,11 +89,12 @@ def copy_sparse_hashed(src, dest: Path, cap_bytes: int | None,
                 # `fsutil sparse queryrange` reported the whole extension as allocated)
                 fo.seek(n - 1)
                 fo.write(b"\0")
+        os.chmod(dest, stat.S_IREAD)  # inside the cleanup scope: a failure here leaves no file
     except BaseException:
         try:
+            os.chmod(dest, stat.S_IWRITE | stat.S_IREAD)
             dest.unlink()
         except OSError:
             pass
         raise
-    os.chmod(dest, stat.S_IREAD)
     return h.hexdigest(), n, m.hexdigest(), written

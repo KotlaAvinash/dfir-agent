@@ -72,14 +72,15 @@ def test_only_unknown_and_text_children_are_listed(tmp_path):
     m, case, limits, _ = _intake(tmp_path, ev)
     st = {i.path.name: (i.kind, i.status) for i in m.items if i.parent_evidence}
     assert st["blob.bin"][1] == "listed" and st["readme.txt"][1] == "listed"
-    assert st["ram.mem"] == ("memory", "unsupported")
+    assert st["ram.mem"] == ("memory", "pending")  # routed to the memory playbook
+    assert next(i for i in m.items if i.path.name == "ram.mem").playbook == "memory"
     assert st["img.E02"][1] == "unsupported"
     arch = next(i for i in m.items if i.kind == "archive")
     assert arch.status == "unpacked" and not any("no M1 playbook" in n for n in arch.notes)
     from dfir.report.markdown import _limitations
     from dfir.agents.loop import AgentResult
     lims = _limitations(m, [], AgentResult("done", "x", 1), 0, [])
-    assert any("ram.mem" in l and "unsupported" in l for l in lims)
+    assert not any("ram.mem" in l and "unsupported" in l for l in lims)
     assert any("img.E02" in l and "unsupported" in l for l in lims)
     assert not any("blob.bin" in l or "readme.txt" in l for l in lims)
 

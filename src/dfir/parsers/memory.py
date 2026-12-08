@@ -2,8 +2,9 @@
 
 ``memory_info`` runs ``windows.info.Info`` once, before the parallel plugin steps: it finds the
 kernel and gets its symbol table (downloaded from the Microsoft symbol server unless offline, then
-cached by Volatility), writes one ``memory.info`` event and reads the host name from the first
-``COMPUTERNAME`` environment variable (``windows.envars.Envars``, stopped as soon as it is found).
+cached by Volatility), writes one ``memory.info`` event (flushed first, with the fallback host)
+and then reads the host name from the first ``COMPUTERNAME`` environment variable
+(``windows.envars.Envars``, stopped as soon as it is found); the row is then rewritten with it.
 
 ``volatility`` runs the plugins of one ``settings.memory_plugin_groups`` group (playbook params)
 and maps each plugin row to an event row (``vol_row``; ``malfind`` rows are detections).
@@ -22,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import importlib.metadata
 import json
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,7 +45,6 @@ NO_KERNEL_LIMITATION = (
     "no Windows kernel found in this memory image (not Windows, or an unsupported format; "
     "Linux/macOS memory needs symbol tables built for that kernel and is not supported yet)")
 MISSING_LIMITATION = "volatility3 is not available ({detail}): run dfir doctor --fix"
-LIMITATION_REASONS = ("symbols", "no_kernel", "missing")
 
 MALFIND_RULE = ("memory.malfind", "Injected code candidate (malfind)", ["T1055"])
 
@@ -328,32 +329,57 @@ class MemoryInfo:
             plog.write(f"plugin={INFO_PLUGIN} rows={n_info} status=ok reason=-\n")
             plog.flush()
 
+            # the info row reaches the disk before envars runs: a stall there until the step
+            # timeout still loads it (the runner keeps the complete lines of a killed step)
+            fallback = item.host or item.label or item.evidence_id
+            status, written = "done", 1
+            try:
+                self._write_row(rows_file, self._info_row(item, values, fallback))
+            except OSError as e:
+                status, written = "partial", 0
+                notes.append(f"could not write rows: {e}")
+
             host, env_line, env_note = self._hostname(backend, item, settings, framework_log)
             plog.write(env_line + "\n")
             if host is None:
                 notes.append(env_note)
+
+        if written and host is not None and host != fallback:
+            try:  # the row is replaced whole (tmp + rename): a failure keeps the fallback row
+                self._write_row(rows_file, self._info_row(item, values, host), replace=True)
+            except OSError as e:
+                notes.append(f"memory.info row keeps host {fallback}: could not rewrite it ({e})")
 
         build = values.get("NtBuildLab") or values.get("NTBuildLab")
         if not build and values.get("NtMajorVersion") is not None \
                 and values.get("NtMinorVersion") is not None:
             build = f"{values['NtMajorVersion']}.{values['NtMinorVersion']}"
         artifacts = {"host": host, "os": "windows", "build": None if build is None else str(build)}
-
-        row = vol_row(INFO_PLUGIN, values, item.evidence_id,
-                      host or item.host or item.label or item.evidence_id, 0,
-                      source_file=item.path.name)
-        status, written = "done", 1
-        try:
-            with rows_file.open("w", encoding="utf-8", newline="\n") as out:
-                out.write(json.dumps(row, ensure_ascii=True) + "\n")
-        except OSError as e:
-            status, written = "partial", 0
-            notes.insert(0, f"could not write rows: {e}")
         return StepOutput(status, rows_file if written else None, artifacts, notes, **meta,
                           outputs=_declared((rows_file, "jsonl", written),
                                             (plugin_log, "text", None),
                                             (framework_log, "text", None)),
                           log_file=plugin_log)
+
+    @staticmethod
+    def _info_row(item: EvidenceItem, values: dict, host: str) -> dict:
+        return vol_row(INFO_PLUGIN, values, item.evidence_id, host, 0, source_file=item.path.name)
+
+    @staticmethod
+    def _write_row(rows_file: Path, row: dict, replace: bool = False) -> None:
+        """Write rows.jsonl holding ``row`` (flushed when this returns). ``replace``: write a
+        temporary file and rename it over rows.jsonl, so the old row stays if anything fails."""
+        line = json.dumps(row, ensure_ascii=True) + "\n"
+        target = rows_file.with_name(rows_file.name + ".tmp") if replace else rows_file
+        try:
+            with target.open("w", encoding="utf-8", newline="\n") as out:
+                out.write(line)
+            if replace:
+                os.replace(target, rows_file)
+        finally:
+            if replace and target.exists():
+                with contextlib.suppress(OSError):
+                    target.unlink()
 
     @staticmethod
     def _hostname(backend, item, settings, framework_log) -> tuple[str | None, str, str]:
@@ -453,7 +479,6 @@ class Volatility:
         names: dict[int, str] = {}
         total = 0
         problems = False
-        failures: list[VolError] = []
         write_error: BaseException | None = None
         with rows_file.open("w", encoding="utf-8", newline="\n", buffering=1) as out, \
                 plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog:
@@ -470,7 +495,6 @@ class Volatility:
                     state, reason = "rows_skipped", skip.split(": ", 1)[1]
                 if err is not None:
                     problems = True
-                    failures.append(err)
                     note = _error_note(plugin, err, n, settings)
                     if note not in notes:  # a limitation is said once, not per plugin
                         notes.append(note)

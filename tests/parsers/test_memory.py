@@ -223,11 +223,52 @@ def test_memory_info_no_kernel_and_missing_backend(tmp_path):
 
 
 def test_memory_info_no_hostname_note(tmp_path):
-    out = MemoryInfo().run(_item(_image(tmp_path, "nohost.mem")), _ctx(tmp_path))
+    out = MemoryInfo().run(_item(_image(tmp_path, "nohost.mem"), label="M001_ram"), _ctx(tmp_path))
     assert out.status == "done"
     assert out.artifacts["host"] is None
     assert "hostname not found in memory" in out.notes
-    assert len(_rows(out)) == 1
+    rows = _rows(out)
+    assert len(rows) == 1 and rows[0]["host"] == "M001_ram"  # host fallback, as for plugin rows
+
+
+def test_memory_info_row_on_disk_before_envars(tmp_path, monkeypatch):
+    """The info row is written and flushed before the envars stream starts, so a stall there
+    (killed at the step timeout; the runner keeps complete lines) still loads it."""
+    ctx = _ctx(tmp_path)
+    rows_file = ctx.work_dir / "rows.jsonl"
+    seen: list[list[tuple[str, str]]] = []
+
+    def backend(image, plugin, **kw):
+        if plugin != memory.ENVARS_PLUGIN:
+            yield from fake_vol.run_plugin(image, plugin, **kw)
+            return
+        for depth, row in fake_vol.run_plugin(image, plugin, **kw):
+            text = rows_file.read_text(encoding="utf-8") if rows_file.exists() else ""
+            seen.append([(r["artifact"], r["host"])
+                         for r in map(json.loads, text.splitlines())])
+            yield depth, row
+
+    monkeypatch.setattr(memory, "load_backend", lambda spec: backend)
+    out = MemoryInfo().run(_item(_image(tmp_path)), ctx)
+    assert seen, "envars was not streamed"
+    assert all(s == [("memory.info", "E001")] for s in seen), seen
+    assert out.status == "done" and out.artifacts["host"] == "WS-TEST01"
+    rows = _rows(out)
+    assert [(r["artifact"], r["host"]) for r in rows] == [("memory.info", "WS-TEST01")]
+
+
+def test_memory_info_envars_crash_keeps_info_row(tmp_path, monkeypatch):
+    def backend(image, plugin, **kw):
+        if plugin == memory.ENVARS_PLUGIN:
+            raise RuntimeError("synthetic envars crash")
+        yield from fake_vol.run_plugin(image, plugin, **kw)
+
+    monkeypatch.setattr(memory, "load_backend", lambda spec: backend)
+    out = MemoryInfo().run(_item(_image(tmp_path)), _ctx(tmp_path))
+    assert out.status == "done"
+    assert out.artifacts["host"] is None
+    assert any("synthetic envars crash" in n for n in out.notes)
+    assert [r["artifact"] for r in _rows(out)] == ["memory.info"]
 
 
 def test_memory_info_envars_give_up_after_deadline(tmp_path, monkeypatch):

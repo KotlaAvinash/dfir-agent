@@ -175,7 +175,7 @@ def _stat(p: Path, notes: list[str]) -> tuple[int, int]:
         return 0, 0
 
 
-MOVABLE_KINDS = DISK_KINDS | {"memory", "archive"}  # matched by content when their path changes
+MOVABLE_KINDS = DISK_KINDS | {"memory", "pcap", "archive"}  # matched by content when their path changes
 MISSING_NOTE = "evidence missing: not found on this run"
 
 
@@ -296,6 +296,10 @@ def build_manifest(inputs: list[Path], existing: Manifest | None = None,
             notes.append("encrypted: keys required (not supported in M1)")
         elif idn.kind in DISK_KINDS:
             status, playbook = "pending", "windows_disk"
+        elif idn.kind == "memory":
+            status, playbook = "pending", "memory"
+        elif idn.kind == "pcap":
+            status, playbook = "pending", "pcap"
         elif idn.kind == "text_document":
             status = "listed"  # a readme/notes file: shown in the register, nothing to parse
             notes.append("text document: listed, not parsed")

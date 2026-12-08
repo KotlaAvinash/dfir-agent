@@ -243,7 +243,7 @@ def test_no_model_credentials_skips_ai_analysis_up_front(env, monkeypatch, team)
     # the warning comes before intake starts
     assert res.stderr.index(warn[0]) < res.stderr.index("[intake] start")
     lims = _report(tmp_path).split("## Limitations", 1)[1]
-    assert ("AI analysis skipped: no model credentials (set ANTHROPIC_API_KEY or run `ant auth login`)"
+    assert ("AI analysis skipped: no model credentials (set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN)"
             in lims)
     assert "Lead agent status" not in lims
     recs = [json.loads(l) for l in (tmp_path / "cases" / "t 1" / "logs" / "activity.jsonl")

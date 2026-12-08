@@ -14,7 +14,7 @@ from pathlib import Path
 import yaml
 
 NO_CREDENTIALS = ("AI analysis skipped: no model credentials "
-                  "(set ANTHROPIC_API_KEY or run `ant auth login`)")
+                  "(set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN)")
 AUTH_FAILED = "AI analysis failed: the model provider rejected the credentials (401)"
 MISSING_EVENT_MESSAGE = (
     "no model credentials: the AI analysis stage will be skipped. Set ANTHROPIC_API_KEY (or "

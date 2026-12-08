@@ -111,5 +111,5 @@ def test_other_failures_are_left_alone(err):
 
 def test_messages():
     assert cr.NO_CREDENTIALS == ("AI analysis skipped: no model credentials "
-                                 "(set ANTHROPIC_API_KEY or run `ant auth login`)")
+                                 "(set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN)")
     assert cr.AUTH_FAILED == "AI analysis failed: the model provider rejected the credentials (401)"

@@ -75,7 +75,7 @@ def _model_credentials_ok(config: Path, activity) -> bool:
         return True
     if not ok:
         _say("warning: no model credentials: the AI analysis stage will be skipped "
-             "(set ANTHROPIC_API_KEY or run `ant auth login`; see README Install)")
+             "(set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN; see README Install)")
         activity.event("analysis", "model_credentials_missing", _ACTOR, "model_credentials",
                        status="skipped", message=model_credentials.MISSING_EVENT_MESSAGE)
     return ok

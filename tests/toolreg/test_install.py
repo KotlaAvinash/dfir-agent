@@ -1,5 +1,12 @@
 import hashlib
+import json
 import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -394,6 +401,194 @@ def test_install_pip_entry(d, monkeypatch):
     assert (res.ok, res.action) == (False, "failed") and "no matching dist" in res.detail
     assert calls[0][1:] == ["-m", "pip", "install", "nothing-xyz>=1,<2", "--no-index", "--find-links",
                             str(d / "wheels")]
+
+
+# --- fix round 1: rollback, root lock, unique names, PowerShell path, reserved dirs ----------------
+
+def _install_v1_then_v2(d):
+    root, off = d / "root", d / "off"
+    write_zip(off / "PECmd.zip", {"PECmd.exe": PECMD_EXE})
+    assert install_tool(ez_entry("PECmd"), root, offline_dir=off, verifier=valid_verifier(),
+                        prober=runs_prober()).action == "installed"
+    write_zip(off / "PECmd.zip", {"PECmd.exe": b"MZ PECmd version two"})
+    return root, off
+
+
+def test_lock_write_failure_restores_old_install(d, monkeypatch):
+    root, off = _install_v1_then_v2(d)
+    before = read_lock(root)
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(inst, "write_lock_entry", boom)
+    res = install_tool(ez_entry("PECmd"), root, offline_dir=off, verifier=valid_verifier(), prober=runs_prober())
+    assert (res.ok, res.action) == (False, "failed")
+    assert "disk full" in res.detail and "lock" in res.detail
+    assert (root / "eztools" / "PECmd" / "PECmd.exe").read_bytes() == PECMD_EXE
+    assert read_lock(root) == before
+    assert not [p for p in (root / "eztools").iterdir() if p.name.startswith(".old-")]
+    monkeypatch.undo()
+    status.clear_caches()
+    assert status.tool_status("PECmd", settings_for(root)).reason in ("ok", "runtime_missing")
+    assert status.tool_status("PECmd", settings_for(root)).exe_sha256 == sha256(PECMD_EXE)
+
+
+def test_lock_write_failure_on_fresh_install_leaves_nothing(d, monkeypatch):
+    write_zip(d / "off" / "PECmd.zip", {"PECmd.exe": PECMD_EXE})
+    monkeypatch.setattr(inst, "write_lock_entry", lambda *a, **k: (_ for _ in ()).throw(OSError("denied")))
+    res = install_tool(ez_entry("PECmd"), d / "root", offline_dir=d / "off", verifier=valid_verifier(),
+                       prober=runs_prober())
+    assert res.action == "failed" and "denied" in res.detail
+    assert not (d / "root" / "eztools" / "PECmd").exists()
+
+
+def test_exe_hashed_in_staging_before_swap(d, monkeypatch):
+    seen = []
+    real = inst._hashes
+
+    def spy(path):
+        seen.append(Path(path))
+        return real(path)
+
+    monkeypatch.setattr(inst, "_hashes", spy)
+    write_zip(d / "off" / "PECmd.zip", {"PECmd.exe": PECMD_EXE})
+    assert install_tool(ez_entry("PECmd"), d / "root", offline_dir=d / "off", verifier=valid_verifier(),
+                        prober=runs_prober()).action == "installed"
+    exe_hashes = [p for p in seen if p.name == "PECmd.exe"]
+    assert exe_hashes and all(".staging" in p.parts for p in exe_hashes)
+
+
+def _hold_lock(root):
+    """Hold the root lock in another thread (as another installer would); returns release()."""
+    held, release = threading.Event(), threading.Event()
+
+    def holder():
+        with inst._root_lock(root):
+            held.set()
+            release.wait(30)
+
+    t = threading.Thread(target=holder, daemon=True)
+    t.start()
+    assert held.wait(10)
+
+    def done():
+        release.set()
+        t.join(10)
+    return done
+
+
+def test_root_lock_busy_returns_failed(d, monkeypatch):
+    root = d / "root"
+    monkeypatch.setattr(inst, "LOCK_WAIT_S", 0.3)
+    write_zip(d / "off" / "PECmd.zip", {"PECmd.exe": PECMD_EXE})
+    exe = root / "hayabusa" / "hayabusa.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ")
+    monkeypatch.setattr(inst, "_hayabusa_version", lambda exe: "4.5.1")
+    release = _hold_lock(root)
+    try:
+        res = install_tool(ez_entry("PECmd"), root, offline_dir=d / "off", verifier=valid_verifier(),
+                           prober=runs_prober())
+        assert (res.ok, res.action) == (False, "failed") and "another install is running" in res.detail
+        assert f"pid {os.getpid()}" in res.detail
+        assert not (root / "eztools").exists()
+        assert all(r.action == "failed" and "another install is running" in r.detail
+                   for r in adopt_existing(settings_for(root), names=["PECmd"], verifier=valid_verifier()))
+        res = inst.record_hayabusa(settings_for(root, tools={"hayabusa": exe}))
+        assert res.action == "failed" and "another install is running" in res.detail
+    finally:
+        release()
+    assert install_tool(ez_entry("PECmd"), root, offline_dir=d / "off", verifier=valid_verifier(),
+                        prober=runs_prober()).action == "installed"
+
+
+def test_root_lock_stale_guard_file_does_not_block(d, monkeypatch):
+    """A guard file left by a crashed installer (dead pid) holds no OS lock: it is taken at once."""
+    root = d / "root"
+    root.mkdir()
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    (root / inst.GUARD_NAME).write_text(json.dumps({"pid": dead.pid, "created": time.time() - 86400}),
+                                        encoding="utf-8")
+    monkeypatch.setattr(inst, "LOCK_WAIT_S", 0.3)
+    write_zip(d / "off" / "PECmd.zip", {"PECmd.exe": PECMD_EXE})
+    res = install_tool(ez_entry("PECmd"), root, offline_dir=d / "off", verifier=valid_verifier(),
+                       prober=runs_prober())
+    assert res.action == "installed", res.detail
+    with inst._root_lock(root):  # released afterwards
+        pass
+
+
+def test_concurrent_installs_keep_every_lock_entry(d):
+    root, off = d / "root", d / "off"
+    entries = []
+    for i in range(6):
+        data = write_zip(off / f"tool{i}-v1.0.0-windows.zip", {f"tool{i}.exe": f"MZ {i}"})
+        entries.append(pinned_entry(f"tool{i}", sha256(data), exe=f"tool{i}.exe"))
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda e: install_tool(e, root, offline_dir=off, verifier=valid_verifier(),
+                                                       prober=runs_prober()), entries))
+    assert [r.action for r in results] == ["installed"] * 6, [r.detail for r in results]
+    assert set(read_lock(root)["tools"]) == {f"tool{i}" for i in range(6)}
+    assert not list(root.glob("*.tmp"))
+    assert not list((root / ".staging").glob("*")) if (root / ".staging").exists() else True
+
+
+def test_unique_temp_and_staging_names_and_replace_retry(d, monkeypatch):
+    sources, fails = [], {"n": 0}
+    real = inst._os_replace
+
+    def flaky(src, dst):
+        sources.append(Path(src))
+        if Path(dst).name == "tools-lock.json" and fails["n"] < 2:
+            fails["n"] += 1
+            raise PermissionError(13, "Access is denied")
+        return real(src, dst)
+
+    monkeypatch.setattr(inst, "_os_replace", flaky)
+    staged = []
+
+    def prober(exe):
+        staged.append(exe)
+        return True, "ok"
+
+    write_zip(d / "off" / "PECmd.zip", {"PECmd.exe": PECMD_EXE})
+    res = install_tool(ez_entry("PECmd"), d / "root", offline_dir=d / "off", verifier=valid_verifier(),
+                       prober=prober)
+    assert res.action == "installed", res.detail
+    assert fails["n"] == 2
+    tmp = [p for p in sources if p.name.endswith(".tmp")]
+    assert tmp and all(re.fullmatch(rf"tools-lock\.json\.{os.getpid()}\.[0-9a-f]{{8,}}\.tmp", p.name) for p in tmp)
+    stage_dir = staged[0].parent
+    assert re.fullmatch(rf"PECmd-{os.getpid()}-[0-9a-f]{{8,}}", stage_dir.name)
+
+
+def test_powershell_called_by_absolute_path(d, monkeypatch):
+    seen = []
+
+    class R:
+        returncode, stdout, stderr = 0, '{"status":"Valid","signer_cn":"x","version":""}', ""
+
+    monkeypatch.setattr(inst.subprocess, "run", lambda argv, **kw: (seen.append(argv), R())[1])
+    monkeypatch.setattr(inst.os, "name", "nt")
+    monkeypatch.setenv("SystemRoot", str(d / "Win Dir"))
+    inst.authenticode(d / "a.exe")
+    assert seen[-1][0] == str(d / "Win Dir" / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    monkeypatch.delenv("SystemRoot")
+    inst.authenticode(d / "a.exe")
+    assert seen[-1][0] == "powershell"
+
+
+@pytest.mark.parametrize("folder", [".cache", ".staging", ".old-PECmd-1", "tools-lock.json", ".install.lock",
+                                    "hayabusa", "HayaBusa/sub", ".Cache/x"])
+def test_reserved_install_dir_refused(d, folder):
+    data = write_zip(d / "off" / "tool-v1.0.0-windows.zip", {"tool.exe": b"MZ"})
+    entry = pinned_entry("tool", sha256(data), exe="tool.exe", dir=folder)
+    root = d / "root"
+    res = install_tool(entry, root, offline_dir=d / "off", verifier=valid_verifier(), prober=runs_prober())
+    assert (res.ok, res.action) == (False, "failed") and "reserved" in res.detail
+    assert not root.exists()  # refused before any download, extraction or lock
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Authenticode is Windows only")

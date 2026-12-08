@@ -14,15 +14,18 @@ reported instead.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.metadata
 import importlib.util
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
@@ -53,6 +56,13 @@ NOT_DOTNET = "You must install or update .NET"
 SYNC_TOOLS = ("EvtxECmd", "SQLECmd", "RECmd")   # EZ tools whose maps/batch files `--sync` refreshes
 RULES_LICENCE_NOTE = "rule licences are listed per source repository inside the rule file comments"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+GUARD_NAME = ".install.lock"   # per-root guard file; the OS lock on it serialises installers
+LOCK_WAIT_S = 60               # how long to wait for another installer before giving up
+_LOCK_OFFSET = 1 << 30         # the locked byte (past the pid text, so waiters can still read it)
+REPLACE_TRIES = 8              # os.replace retries on PermissionError (AV scanners, open handles)
+# first install.dir components the installer itself uses under the tools root
+RESERVED_DIRS = (".cache", ".staging", ".logs", LOCK_NAME, GUARD_NAME, "hayabusa")
+_os_replace = os.replace
 
 
 @dataclass
@@ -78,6 +88,118 @@ class _Failed(Exception):
     """Could not complete (archive absent, network, disk): keep the old install."""
 
 
+class _Busy(Exception):
+    """Another installer holds the tools root lock."""
+
+
+# --- tools-root lock, atomic replace ------------------------------------------------------------
+
+_HELD = threading.local()
+
+
+def _try_lock(fd: int) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _holder(guard: Path) -> str:
+    try:
+        info = json.loads(guard.read_text(encoding="utf-8"))
+        return f" by pid {int(info['pid'])}"
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
+@contextlib.contextmanager
+def _root_lock(root: Path):
+    """Exclusive lock on one tools root (install, adopt, sync, hayabusa record), re-entrant per
+    thread. An OS byte-range lock (msvcrt / flock) on `<root>/.install.lock`: a crashed holder's
+    lock dies with its process, so a stale guard file never blocks. Waits up to LOCK_WAIT_S, then
+    raises _Busy. The guard file is never deleted (deleting would race other waiters)."""
+    root = Path(root)
+    key = os.path.normcase(os.path.abspath(root))
+    depth = getattr(_HELD, "depth", None)
+    if depth is None:
+        depth = _HELD.depth = {}
+    if depth.get(key):
+        depth[key] += 1
+        try:
+            yield
+        finally:
+            depth[key] -= 1
+        return
+    root.mkdir(parents=True, exist_ok=True)
+    guard = root / GUARD_NAME
+    fd = os.open(guard, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
+    try:
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while not _try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise _Busy(f"another install is running (lock {guard} held{_holder(guard)}); "
+                            f"try again when it finishes")
+            time.sleep(0.1)
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, json.dumps({"pid": os.getpid(), "created": time.time()}).encode("utf-8"))
+        except OSError:
+            pass
+        depth[key] = 1
+        try:
+            yield
+        finally:
+            depth.pop(key, None)
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def _token() -> str:
+    return f"{os.getpid()}.{secrets.token_hex(4)}"
+
+
+def _replace(src: Path, dst: Path) -> None:
+    """os.replace, retried briefly on PermissionError (a scanner or reader holding the target)."""
+    for i in range(REPLACE_TRIES):
+        try:
+            _os_replace(src, dst)
+            return
+        except PermissionError:
+            if i == REPLACE_TRIES - 1:
+                raise
+            time.sleep(0.05 * (i + 1))
+
+
+def _reserved(entry: ToolEntry) -> str | None:
+    first = entry.install.dir.split("/")[0].lower()
+    if first.startswith(".old-") or first in {r.lower() for r in RESERVED_DIRS}:
+        return (f"install.dir {entry.install.dir!r} is reserved: the installer uses {first!r} under the "
+                f"tools root")
+    return None
+
+
 # --- Authenticode -----------------------------------------------------------------------------
 
 # The path reaches PowerShell in an environment variable, never inside the script text:
@@ -95,6 +217,15 @@ _SIG_SCRIPT = (
     "[pscustomobject]@{status=[string]$s.Status;signer_cn=[string]$cn;version=$v}|ConvertTo-Json -Compress")
 
 
+def _powershell_exe() -> str:
+    """Windows PowerShell by absolute path: a PATH search could pick a planted powershell.exe
+    (venv Scripts, current folder) that would then decide every signature check."""
+    system_root = os.environ.get("SystemRoot")
+    if not system_root:
+        return "powershell"
+    return str(Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+
+
 def authenticode(path: Path) -> Signature:
     """Authenticode status, signer CN and FileVersion of one file (one PowerShell call)."""
     if os.name != "nt":
@@ -104,7 +235,8 @@ def authenticode(path: Path) -> Signature:
     env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
     env["DFIR_AUTHENTICODE_PATH"] = str(path)
     try:
-        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _SIG_SCRIPT], env=env,
+        r = subprocess.run([_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", _SIG_SCRIPT],
+                           env=env,
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=SIGN_TIMEOUT_S, stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
@@ -161,15 +293,19 @@ def _hashes(path: Path) -> tuple[str, str]:
 
 
 def write_lock_entry(root: Path, name: str, record: dict) -> None:
-    """Set one tool's lock entry; the file is rewritten atomically (.tmp, then os.replace)."""
+    """Set one tool's lock entry under the root lock (re-entrant): read, modify, write a unique
+    .tmp, then os.replace (retried on PermissionError)."""
     root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
-    tools = dict(load_lock(root).get("tools") or {})
-    tools[name] = record
-    data = {"schema": LOCK_SCHEMA, "tools": dict(sorted(tools.items(), key=lambda kv: kv[0].lower()))}
-    tmp = root / (LOCK_NAME + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, root / LOCK_NAME)
+    with _root_lock(root):
+        tools = dict(load_lock(root).get("tools") or {})
+        tools[name] = record
+        data = {"schema": LOCK_SCHEMA, "tools": dict(sorted(tools.items(), key=lambda kv: kv[0].lower()))}
+        tmp = root / f"{LOCK_NAME}.{_token()}.tmp"
+        try:
+            tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            _replace(tmp, root / LOCK_NAME)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def _rel(path: Path, base: Path) -> str:
@@ -218,7 +354,7 @@ def _fetch(entry: ToolEntry, root: Path, offline_dir: Path | None, opener, etag:
     cache = root / ".cache" / entry.name
     cache.mkdir(parents=True, exist_ok=True)
     out = cache / want
-    part = cache / (want + ".part")
+    part = cache / f"{want}.{_token()}.part"
     try:
         with opener(urllib.request.Request(url, headers=headers), timeout=HTTP_TIMEOUT_S) as resp:
             if getattr(resp, "status", 200) == 304:
@@ -242,7 +378,10 @@ def _fetch(entry: ToolEntry, root: Path, offline_dir: Path | None, opener, etag:
     except BaseException:
         part.unlink(missing_ok=True)
         raise
-    os.replace(part, out)
+    try:
+        _replace(part, out)
+    finally:
+        part.unlink(missing_ok=True)
     return out, "url", new_etag, True
 
 
@@ -299,21 +438,35 @@ def _extract(archive: Path, staging: Path) -> None:
                     dst.write(chunk)
 
 
-def _swap(staging: Path, dest: Path, name: str) -> None:
-    """Move staging into dest; the old folder is renamed aside first and restored on failure."""
+def _swap(staging: Path, dest: Path, name: str) -> Path | None:
+    """Move staging into dest. The old folder is renamed aside (and put back if the move fails);
+    its path is returned so the caller deletes it only once the lock entry is written."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     old = None
     if dest.exists():
-        old = dest.parent / f".old-{name}-{time.strftime('%Y%m%dT%H%M%S')}-{time.monotonic_ns()}"
-        os.replace(dest, old)
+        old = dest.parent / f".old-{name}-{time.strftime('%Y%m%dT%H%M%S')}-{_token()}"
+        _replace(dest, old)
     try:
-        os.replace(staging, dest)
+        _replace(staging, dest)
     except OSError:
         if old is not None:
-            os.replace(old, dest)
+            _replace(old, dest)
         raise
-    if old is not None:
-        shutil.rmtree(old, ignore_errors=True)
+    return old
+
+
+def _unswap(dest: Path, old: Path | None, name: str) -> str:
+    """Undo _swap: the new folder is removed and the old one put back. Returns a problem, or ""."""
+    try:
+        if dest.exists():
+            trash = dest.parent / f".old-{name}-failed-{_token()}"
+            _replace(dest, trash)
+            shutil.rmtree(trash, ignore_errors=True)
+        if old is not None:
+            _replace(old, dest)
+        return ""
+    except OSError as e:
+        return f"; could not restore the previous install ({e}): it is kept at {old}"
 
 
 def _write_notice(entry: ToolEntry, staging: Path, url: str | None, sha: str) -> None:
@@ -452,23 +605,34 @@ def _install_archive(entry: ToolEntry, root: Path, staging: Path, offline_dir, o
             runtime = f"{need[0]} {need[1]}" if need else "none"
             runs, runs_detail = _probe(entry, exe, prober)
         exe_rel = exe.relative_to(staging).as_posix() if exe is not None else None
-        _swap(staging, dest, name)
+        # hash in staging (the same bytes the swap moves): nothing that can fail runs between
+        # the swap and the lock write except the write itself
+        exe_sha, exe_md5 = _hashes(exe) if exe is not None else (None, None)
     except _Rejected:
         if downloaded:
             archive.unlink(missing_ok=True)
         raise
-    exe_final = dest / exe_rel if exe_rel else None
-    exe_sha, exe_md5 = _hashes(exe_final) if exe_final is not None else (None, None)
     version = (sig.version if sig is not None and sig.version else "") or entry.version or ""
     verified_by = f"authenticode:{sig.signer_cn}" if sig is not None else "sha256"
-    write_lock_entry(root, name, {
+    record = {
         "name": name, "kind": entry.kind, "version": version,
         "source": source, "url": entry.archive_url(), "etag": new_etag if source == "url" else None,
         "archive": archive.name, "archive_sha256": sha, "archive_md5": md5,
         "path": entry.install.dir, "exe": exe_rel, "exe_sha256": exe_sha, "exe_md5": exe_md5,
         "verified_by": verified_by, "signature": sig.status if sig is not None else None,
         "runtime": runtime, "runs": runs, "runs_detail": runs_detail,
-        "rules_files": rules_count, "installed_utc": _now()})
+        "rules_files": rules_count, "installed_utc": _now()}
+    old = _swap(staging, dest, name)
+    try:
+        write_lock_entry(root, name, record)
+    except Exception as e:  # noqa: BLE001 - put the old install back so the lock still describes it
+        problem = _unswap(dest, old, name)
+        _status.clear_caches()
+        restored = "the previous install is kept" if old is not None else "nothing was installed"
+        return InstallResult(name, False, "failed", f"could not write the {LOCK_NAME} entry "
+                                                    f"({type(e).__name__}: {e}); {restored}{problem}")
+    if old is not None:
+        shutil.rmtree(old, ignore_errors=True)
     _status.clear_caches()
     detail = f"{version or 'unversioned'}; verified by {verified_by}"
     if rules_count is not None:
@@ -480,13 +644,20 @@ def _install_archive(entry: ToolEntry, root: Path, staging: Path, offline_dir, o
 
 def install_tool(entry: ToolEntry, root: Path, *, offline_dir: Path | None = None,
                  opener=urllib.request.urlopen, verifier=authenticode, prober=None) -> InstallResult:
-    """Install or update one registry tool under `root`. Never raises."""
+    """Install or update one registry tool under `root`, holding the tools-root lock. Never raises."""
     root = Path(root)
-    staging = root / ".staging" / entry.name
+    staging = root / ".staging" / f"{entry.name}-{_token().replace('.', '-')}"
     try:
-        if entry.kind == "pip":
-            return _install_pip(entry, root, offline_dir)
-        return _install_archive(entry, root, staging, offline_dir, opener, verifier, prober)
+        if entry.kind != "pip":
+            reserved = _reserved(entry)
+            if reserved:
+                return InstallResult(entry.name, False, "failed", reserved)
+        with _root_lock(root):
+            if entry.kind == "pip":
+                return _install_pip(entry, root, offline_dir)
+            return _install_archive(entry, root, staging, offline_dir, opener, verifier, prober)
+    except _Busy as e:
+        return InstallResult(entry.name, False, "failed", str(e))
     except _Rejected as e:
         return InstallResult(entry.name, False, "rejected", str(e))
     except _Failed as e:
@@ -510,10 +681,25 @@ def install_all(settings, *, offline_dir: Path | None = None, names: list[str] |
                 with_optional: bool = False, include_gui: bool = True, opener=urllib.request.urlopen,
                 verifier=authenticode, prober=None) -> list[InstallResult]:
     """Install every registry tool (or just `names`). Optional tools need `with_optional` unless
-    named; GUIs are skipped with include_gui=False."""
+    named; GUIs are skipped with include_gui=False. The tools-root lock is held for the whole run."""
     reg, root = load_registry(settings), tools_root(settings)
+    selected = _select(reg, names)
+    try:
+        with _root_lock(root):
+            return _install_selected(selected, root, offline_dir, with_optional, include_gui, opener,
+                                     verifier, prober)
+    except _Busy as e:
+        return [InstallResult(entry.name if entry else name, False, "failed", str(e))
+                for entry, name, _named in selected]
+    except Exception as e:  # noqa: BLE001 - the root itself is unusable (permissions, disk)
+        return [InstallResult(entry.name if entry else name, False, "failed", f"{type(e).__name__}: {e}")
+                for entry, name, _named in selected]
+
+
+def _install_selected(selected, root, offline_dir, with_optional, include_gui, opener, verifier,
+                      prober) -> list[InstallResult]:
     results = []
-    for entry, name, named in _select(reg, names):
+    for entry, name, named in selected:
         if entry is None:
             results.append(InstallResult(name, False, "failed", f"unknown tool {name!r}: not in the tool registry"))
         elif entry.optional and not (with_optional or named):
@@ -570,17 +756,31 @@ def adopt_existing(settings, *, names=None, verifier=authenticode) -> list[Insta
     Authenticode signature. sha256-pinned tools and rule sets are skipped: only their archive can
     be verified."""
     reg, root = load_registry(settings), tools_root(settings)
+    selected = _select(reg, names)
     results = []
-    for entry, name, _named in _select(reg, names):
-        if entry is None:
-            results.append(InstallResult(name, False, "failed", f"unknown tool {name!r}: not in the tool registry"))
-            continue
-        try:
-            results.append(_adopt_one(entry, root, verifier))
-        except _Rejected as e:
-            results.append(InstallResult(entry.name, False, "rejected", str(e)))
-        except Exception as e:  # noqa: BLE001
-            results.append(InstallResult(entry.name, False, "failed", f"{type(e).__name__}: {e}"))
+    try:
+        with _root_lock(root):
+            for entry, name, _named in selected:
+                if entry is None:
+                    results.append(InstallResult(name, False, "failed",
+                                                 f"unknown tool {name!r}: not in the tool registry"))
+                    continue
+                reserved = _reserved(entry) if entry.kind != "pip" else None
+                if reserved:
+                    results.append(InstallResult(entry.name, False, "failed", reserved))
+                    continue
+                try:
+                    results.append(_adopt_one(entry, root, verifier))
+                except _Rejected as e:
+                    results.append(InstallResult(entry.name, False, "rejected", str(e)))
+                except Exception as e:  # noqa: BLE001
+                    results.append(InstallResult(entry.name, False, "failed", f"{type(e).__name__}: {e}"))
+    except _Busy as e:
+        return [InstallResult(entry.name if entry else name, False, "failed", str(e))
+                for entry, name, _named in selected]
+    except Exception as e:  # noqa: BLE001 - the root itself is unusable (permissions, disk)
+        return [InstallResult(entry.name if entry else name, False, "failed", f"{type(e).__name__}: {e}")
+                for entry, name, _named in selected]
     return results
 
 
@@ -610,21 +810,24 @@ def record_hayabusa(settings) -> InstallResult:
         sha, md5 = _hashes(exe)
         version = _hayabusa_version(exe) or deps.HAYABUSA_TAG.lstrip("v")
         fingerprint = deps.rules_fingerprint(exe.parent / "rules")
-        prev = lock_entry(root, name)
-        if prev and (prev.get("exe_sha256"), prev.get("version"), prev.get("rules_fingerprint")) == (
-                sha, version, fingerprint):
-            return InstallResult(name, True, "unchanged", f"{version} already recorded")
         os_name = "windows" if os.name == "nt" else "linux"
-        write_lock_entry(root, name, {
-            "name": name, "kind": "cli", "version": version, "source": "deps",
-            "url": f"https://github.com/{deps.HAYABUSA_REPO}/releases/tag/{deps.HAYABUSA_TAG}", "etag": None,
-            "archive": None, "archive_sha256": deps.HAYABUSA_ZIP_SHA256.get(os_name), "archive_md5": None,
-            "path": _rel(exe.parent, root), "exe": exe.name, "exe_sha256": sha, "exe_md5": md5,
-            "verified_by": "sha256:pinned-release (dfir.deps installer)", "signature": None,
-            "runtime": "none", "runs": None, "runs_detail": "", "rules_files": None,
-            "rules_fingerprint": fingerprint, "installed_utc": _now()})
+        with _root_lock(root):
+            prev = lock_entry(root, name)
+            if prev and (prev.get("exe_sha256"), prev.get("version"), prev.get("rules_fingerprint")) == (
+                    sha, version, fingerprint):
+                return InstallResult(name, True, "unchanged", f"{version} already recorded")
+            write_lock_entry(root, name, {
+                "name": name, "kind": "cli", "version": version, "source": "deps",
+                "url": f"https://github.com/{deps.HAYABUSA_REPO}/releases/tag/{deps.HAYABUSA_TAG}",
+                "etag": None, "archive": None, "archive_sha256": deps.HAYABUSA_ZIP_SHA256.get(os_name),
+                "archive_md5": None, "path": _rel(exe.parent, root), "exe": exe.name, "exe_sha256": sha,
+                "exe_md5": md5, "verified_by": "sha256:pinned-release (dfir.deps installer)",
+                "signature": None, "runtime": "none", "runs": None, "runs_detail": "", "rules_files": None,
+                "rules_fingerprint": fingerprint, "installed_utc": _now()})
         return InstallResult(name, True, "updated" if prev else "installed",
                              f"{version}; rules {fingerprint[:12]}")
+    except _Busy as e:
+        return InstallResult(name, False, "failed", str(e))
     except Exception as e:  # noqa: BLE001
         return InstallResult(name, False, "failed", f"{type(e).__name__}: {e}")
 
@@ -642,10 +845,19 @@ def sync_maps(settings, *, runner=run_tool) -> list[InstallResult]:
     """`<exe> --sync` for EvtxECmd, SQLECmd and RECmd (refreshes their maps / batch files from
     GitHub); the lock entry gets the new data fingerprint. Never raises."""
     reg, root = load_registry(settings), tools_root(settings)
+    names = [n for n in SYNC_TOOLS if reg.get(n) is not None]
+    try:
+        with _root_lock(root):
+            return _sync_locked(settings, root, names, runner)
+    except _Busy as e:
+        return [InstallResult(n, False, "failed", str(e)) for n in names]
+    except Exception as e:  # noqa: BLE001
+        return [InstallResult(n, False, "failed", f"{type(e).__name__}: {e}") for n in names]
+
+
+def _sync_locked(settings, root: Path, names: list[str], runner) -> list[InstallResult]:
     results = []
-    for name in SYNC_TOOLS:
-        if reg.get(name) is None:
-            continue
+    for name in names:
         try:
             st = tool_status(name, settings)
             if not st.available:

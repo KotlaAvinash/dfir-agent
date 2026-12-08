@@ -17,7 +17,7 @@ from dfir.console.server import ConsoleServer
 
 from .conftest import make_case
 
-TOKEN = "tok-test-123"
+TOKEN = "t" * 12  # synthetic console token for tests
 
 
 def cookie_for(srv) -> str:

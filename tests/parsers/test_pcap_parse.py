@@ -15,6 +15,8 @@ from dfir.pipeline.playbooks import load_playbook
 from dfir.settings import Settings
 
 T0 = 1_700_000_000.0
+# synthetic credential, built at runtime so secret scanners never see a credential-shaped literal
+_PW6 = b"z" * 6
 
 
 def _run(tmp_path, frames, writer=pb.write_pcap, linktype=1, path=None, **item_kw):
@@ -178,7 +180,7 @@ def test_detection_beacon(tmp_path):
 
 
 def test_detection_credentials_redacted(tmp_path):
-    auth = base64.b64encode(b"bob:s3cret").decode()
+    auth = base64.b64encode(b"bob:" + _PW6).decode()
     get = (f"GET /admin HTTP/1.1\r\nHost: site.example\r\nAuthorization: Basic {auth}\r\n\r\n"
            ).encode()
     frames = [
@@ -187,7 +189,7 @@ def test_detection_credentials_redacted(tmp_path):
         (T0 + 1, pb.tcp_frame("10.0.0.2", 21, "10.0.0.1", 50010, pb.TCP_PSH | pb.TCP_ACK,
                               b"331 Password required\r\n")),
         (T0 + 2, pb.tcp_frame("10.0.0.1", 50010, "10.0.0.2", 21, pb.TCP_PSH | pb.TCP_ACK,
-                              b"PASS s3cret\r\n")),
+                              b"PASS " + _PW6 + b"\r\n")),
         (T0 + 3, pb.tcp_frame("10.0.0.1", 50011, "10.0.0.2", 80, pb.TCP_PSH | pb.TCP_ACK, get)),
     ]
     out, rows = _run(tmp_path, frames)
@@ -203,7 +205,7 @@ def test_detection_credentials_redacted(tmp_path):
     assert ftp["event"]["raw_ref"] == "E001:pcap:frame#3"
     assert by_proto["http-basic"]["event"]["extra"]["username"] == "bob"
     text = Path(out.rows_file).read_text(encoding="utf-8")
-    assert "s3cret" not in text
+    assert _PW6.decode() not in text
 
 
 def test_truncated_pcap_keeps_rows_partial(tmp_path):
@@ -273,7 +275,7 @@ def test_ftp_user_dropped_when_flow_evicted(tmp_path):
         _ftp(T0, 50020, b"USER alice\r\n"),
         # 400 s later another packet: the idle FTP flow (300 s) is evicted with its USER
         (T0 + 400, pb.udp_frame("10.0.0.7", 5000, "10.0.0.8", 5001, b"x")),
-        _ftp(T0 + 401, 50020, b"PASS s3cret\r\n"),
+        _ftp(T0 + 401, 50020, b"PASS " + _PW6 + b"\r\n"),
     ]
     out, rows = _run(tmp_path, frames)
     assert _ftp_users(rows) == [None]
@@ -286,8 +288,8 @@ def test_ftp_user_map_overflow_drops_oldest(tmp_path, monkeypatch):
     frames = [
         _ftp(T0, 50030, b"USER alice\r\n"),
         _ftp(T0 + 1, 50031, b"USER carol\r\n"),  # map full: alice's entry is dropped
-        _ftp(T0 + 2, 50030, b"PASS s3cret\r\n"),
-        _ftp(T0 + 3, 50031, b"PASS s3cret\r\n"),
+        _ftp(T0 + 2, 50030, b"PASS " + _PW6 + b"\r\n"),
+        _ftp(T0 + 3, 50031, b"PASS " + _PW6 + b"\r\n"),
     ]
     out, rows = _run(tmp_path, frames)
     assert _ftp_users(rows) == [None, "carol"]
@@ -445,7 +447,7 @@ def test_playbook_pcap_loads():
 # --- final review fixes ---
 
 def test_http_query_secrets_masked_and_detected(tmp_path):
-    secret, key = "Zq9-synthetic-pw", "tok-synthetic-77"
+    secret, key = "q" * 16, "k" * 16  # synthetic, built at runtime
     get = (f"GET /login?User=alice.test&PassWord={secret}&x=1&api_key={key} HTTP/1.1\r\n"
            f"Host: site.example\r\n\r\n").encode()
     proxy = (f"GET http://proxy.example/p?token={key} HTTP/1.1\r\n"

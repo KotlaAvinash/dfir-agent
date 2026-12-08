@@ -114,9 +114,11 @@ _GROUP_STEPS = ["dissect_evtx", "dissect_execution", "dissect_persistence", "dis
 def test_default_playbook_loads():
     pb = load_playbook("windows_disk")
     assert [s.id for s in pb.steps] == ["hash", "dissect_evtx_extract", "extract_triage", *_GROUP_STEPS,
-                                       "hayabusa", "media_hash", "listing_check"]
+                                       "ez_pecmd", "hayabusa", "media_hash", "listing_check"]
     steps = {s.id: s for s in pb.steps}
     assert steps["hayabusa"].needs == ["dissect_evtx_extract"]
+    ez = steps["ez_pecmd"]  # ordering only: a failed extraction still lets it fall back to Dissect
+    assert (ez.parser, ez.needs, ez.after) == ("ez_pecmd", [], ["extract_triage"])
     mh = steps["media_hash"]  # verified after parsing, only when the image has an acquisition log
     assert (mh.needs, mh.after, mh.when, mh.timeout_s) == (
         ["hash"], [*_GROUP_STEPS, "extract_triage"], "acquisition_log", None)
@@ -689,10 +691,12 @@ def test_extract_dir_set_from_label(env):
     run_pipeline(case, manifest, settings, con)
     art = case.load_state("artifacts")["E001"]["c"]
     assert art["extract_dir"] == str(case.extracted_dir / "E001_HOST1")
+    assert art["parsed_dir"] == str(case.parsed_dir / "E001_HOST1")
     manifest.items[0].label = None  # old manifests: fall back to the evidence id
     case.save_state("steps", {})
     run_pipeline(case, manifest, settings, con)
     assert case.load_state("artifacts")["E001"]["c"]["extract_dir"] == str(case.extracted_dir / "E001")
+    assert case.load_state("artifacts")["E001"]["c"]["parsed_dir"] == str(case.parsed_dir / "E001")
 
 
 def test_extraction_steps_merge_index_and_load_artifacts(env):
@@ -1242,3 +1246,94 @@ def test_loader_spills_under_case_tmp_with_configured_limit(env):
     assert con.execute("SELECT current_setting('temp_directory')").fetchone()[0].replace("\\", "/") \
         == str(case.dir / "_system" / "tmp").replace("\\", "/")
     assert "488" in con.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+
+
+def _tests_on_path():
+    import sys
+    from pathlib import Path
+    tests = str(Path(__file__).resolve().parents[1])
+    if tests not in sys.path:
+        sys.path.insert(0, tests)  # eztools.fake_ez, toolreg.fakes
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="EZ tools are Windows tools")
+def test_ez_resume_key_changes_with_tool_version(tmp_path):
+    _tests_on_path()
+    from eztools.fake_ez import install_fake_ez
+    from dfir.pipeline.playbooks import PlaybookStep
+    from dfir.toolreg import status as tstatus
+    tstatus.clear_caches()
+    tools = tmp_path / "dfir tools"
+    st = PlaybookStep(id="ez_pecmd", parser="ez_pecmd", after=["extract_triage"])
+    item = EvidenceItem("E001", tmp_path / "img.E01")
+    settings = Settings(workers=1, tools={}, tools_dir=tools)
+    missing = runner._resume_key(item, st, settings, {})
+    assert missing == "ez:PECmd:unavailable:not_installed:prefetch=ez"
+    install_fake_ez(tools, version="1.0")
+    k1 = runner._resume_key(item, st, settings, {})
+    assert k1.startswith("ez:PECmd:1.0:") and k1.endswith(":prefetch=ez:")
+    install_fake_ez(tools, version="1.0.1")
+    k2 = runner._resume_key(item, st, settings, {})
+    assert k2.startswith("ez:PECmd:1.0.1:") and k2 != k1
+    settings.artifact_engine = {**settings.artifact_engine, "prefetch": "both"}
+    assert runner._resume_key(item, st, settings, {}).endswith(":prefetch=both:")
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="EZ tools are Windows tools")
+def test_ez_step_runs_through_the_pipeline_and_reuses_until_the_tool_changes(env, monkeypatch):
+    _tests_on_path()
+    from eztools.fake_ez import install_fake_ez
+    from dfir.toolreg import status as tstatus
+    case, manifest, settings, con, pbdir, _ = env
+    tstatus.clear_caches()
+    manifest.items[0].label = "E001 label"
+    manifest.items[0].host = "HOST1"
+    monkeypatch.setenv("FAKE_EZ_MODE", "ok")
+    monkeypatch.delenv("FAKE_EZ_RECORD", raising=False)
+    tools = case.dir.parent / "dfir tools"
+    install_fake_ez(tools)
+    settings.tools_dir = tools
+    pre = case.extracted_dir / "E001 label" / "C" / "Windows" / "Prefetch"
+    pre.mkdir(parents=True)
+    (pre / "ALPHA.EXE-0000AAAA.pf").write_bytes(b"SCCA synthetic")
+    _write_pb(pbdir, "t", [("ez_pecmd", "ez_pecmd", [])])
+    recs = run_pipeline(case, manifest, settings, con)
+    assert recs[0].status == "done", recs[0].notes
+    assert _count(con) == 10
+    assert (case.parsed_dir / "E001 label" / "ez" / "PECmd" / "C" / "pecmd.csv").is_file()
+    run_pipeline(case, manifest, settings, con)  # same tool: reused
+    install_fake_ez(tools, version="1.0.1")  # new tool version: parsed again, no duplicates
+    run_pipeline(case, manifest, settings, con)
+    runs = [r["args"][0] for r in _custody(case) if r["action"] == "parse"]
+    assert runs.count("ez_pecmd") == 2 and _count(con) == 10
+
+
+def test_ez_resume_key_error_is_empty(monkeypatch, tmp_path):
+    from dfir.parsers import ez_step
+    from dfir.pipeline.playbooks import PlaybookStep
+
+    def boom(self, item, settings):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(ez_step.EzStep, "resume_key", boom)
+    st = PlaybookStep(id="ez_pecmd", parser="ez_pecmd")
+    assert runner._resume_key(EvidenceItem("E001", tmp_path / "i"), st,
+                              Settings(workers=1, tools={}), {}) == ""
+
+
+def test_dissect_group_resume_key_includes_engine(tmp_path):
+    from dfir.pipeline.playbooks import PlaybookStep
+    item = EvidenceItem("E001", tmp_path / "img.E01")
+    params = {"group": "execution", "plugins": ["prefetch", "amcache.applications"]}
+    st = PlaybookStep(id="dissect_execution", parser="dissect_windows", params=params,
+                      expanded_from="dissect_windows")
+    settings = Settings(workers=1, tools={})
+    key = runner._resume_key(item, st, settings, {})
+    assert key == ("params:" + json.dumps(params, sort_keys=True) + "|engine:"
+                   + json.dumps({"amcache": "ez", "prefetch": "ez"}, sort_keys=True))
+    settings.artifact_engine = {**settings.artifact_engine, "prefetch": "dissect"}
+    assert runner._resume_key(item, st, settings, {}) != key
+    plain = PlaybookStep(id="dissect_accounts", parser="dissect_windows",
+                         params={"group": "accounts", "plugins": ["users"]})
+    assert runner._resume_key(item, plain, settings, {}) == "params:" + json.dumps(
+        {"group": "accounts", "plugins": ["users"]}, sort_keys=True)

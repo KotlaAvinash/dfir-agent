@@ -153,12 +153,17 @@ def _gen_boom():
     raise RuntimeError("corrupt hive")
 
 
-def _setup(tmp_path, plugins, monkeypatch, osname="windows", logs=True):
+def _setup(tmp_path, plugins, monkeypatch, osname="windows", logs=True, engine="dissect"):
+    """``engine``: artifact_engine for every key (these tests exercise the Dissect plugin machinery,
+    so by default Dissect owns every artifact; the EZ composition tests pass their own)."""
+    from dfir.eztools.catalog import DEFAULT_ARTIFACT_ENGINE
     _FakeTarget.plugins = plugins
     _FakeTarget.os = osname
     _FakeTarget.with_logs = logs
     monkeypatch.setattr(dw, "Target", _FakeTarget)
-    st = Settings(workers=1, tools={}, dissect_plugin_groups={"all": list(plugins)} if plugins else {})
+    engines = engine if isinstance(engine, dict) else {k: engine for k in DEFAULT_ARTIFACT_ENGINE}
+    st = Settings(workers=1, tools={}, dissect_plugin_groups={"all": list(plugins)} if plugins else {},
+                  artifact_engine=engines)
     ctx = StepContext(case_dir=tmp_path, work_dir=tmp_path / "work", settings=st,
                       params={"group": "all", "plugins": list(plugins)})
     item = EvidenceItem(evidence_id="E001", path=tmp_path / "x.E01")
@@ -491,3 +496,40 @@ def test_evtx_extract_writes_into_extract_dir(tmp_path, monkeypatch):
         for p in ctx.extract_dir.rglob("*"):
             if p.is_file():
                 os.chmod(p, 0o600)
+
+
+# ---- composition with the EZ steps (settings.artifact_engine) ----
+
+def test_group_skips_ez_owned_plugins(tmp_path, monkeypatch):
+    item, ctx = _setup(tmp_path, {"prefetch": _gen_ok, "users": _gen_ok}, monkeypatch,
+                       engine={"prefetch": "ez"})
+    out = DissectWindows().run(item, ctx)
+    assert out.status == "done", out.notes
+    rows = [json.loads(x) for x in out.rows_file.read_text(encoding="utf-8").splitlines()]
+    assert {r["artifact"] for r in rows} == {"users"}
+    assert "prefetch parsed by step ez_pecmd (artifact_engine prefetch: ez)" in out.notes
+    log = (ctx.work_dir / "dissect.log").read_text(encoding="utf-8")
+    assert "plugin=prefetch records=0 status=owned_by_ez" in log
+    assert DissectWindows().describe(item, ctx)["command"][-1] == "plugins=users"
+    # a group left with no plugins is done with no rows, without opening the image
+    item, ctx = _setup(tmp_path / "b", {"prefetch": _gen_ok}, monkeypatch, engine={"prefetch": "ez"})
+    monkeypatch.setattr(_FakeTarget, "open", classmethod(lambda cls, p: (_ for _ in ()).throw(
+        AssertionError("image opened"))))
+    out = DissectWindows().run(item, ctx)
+    assert (out.status, out.notes) == ("done", ["prefetch parsed by step ez_pecmd (artifact_engine prefetch: ez)"])
+    assert out.rows_file.read_text(encoding="utf-8") == ""
+
+
+def test_group_runs_plugins_when_engine_both(tmp_path, monkeypatch):
+    item, ctx = _setup(tmp_path, {"prefetch": _gen_ok}, monkeypatch, engine={"prefetch": "both"})
+    out = DissectWindows().run(item, ctx)
+    assert out.status == "done" and not any("parsed by step" in n for n in out.notes)
+    assert len(out.rows_file.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_group_keeps_keys_whose_ez_step_is_not_registered(tmp_path, monkeypatch):
+    # an EZ tool without a registered step yet keeps its artifact with Dissect (nothing is lost)
+    monkeypatch.setattr(dw, "_ez_step_registered", lambda step: step != "ez_pecmd")
+    item, ctx = _setup(tmp_path, {"prefetch": _gen_ok}, monkeypatch, engine={"prefetch": "ez"})
+    out = DissectWindows().run(item, ctx)
+    assert out.status == "done" and len(out.rows_file.read_text(encoding="utf-8").splitlines()) == 2

@@ -1,0 +1,132 @@
+"""A fake Eric Zimmerman command-line tool for tests (synthetic output only).
+
+Run as a script through a per-test ``<Tool>.cmd`` launcher (``install_fake_ez``). It understands
+the EZ flags the steps pass (``-d``/``-f``, ``--csv``, ``--csvf``, ``-q``) and writes the canned
+CSVs of ``tests/fixtures/ez/<tool>/`` (``FAKE_EZ_TOOL``, default PECmd) into ``--csv``.
+
+``FAKE_EZ_MODE``:
+  ok            every canned CSV, exit 0
+  exit2_partial the first canned CSV, coloured error lines on the console, exit 2
+  sleep         half of the first canned CSV (flushed), then sleep 600 s (killed on timeout)
+  nocsv         no CSV at all, exit 0
+  crash         no CSV, an error line on stderr, exit 3
+  hostile       a CSV with a BOM, embedded newlines and quotes, a 1 MB field, invalid UTF-8 and
+                formula-looking values, exit 0
+  dirty         the canned CSVs with a truncated last record and ANSI noise on the console, exit 0
+
+``FAKE_EZ_RECORD``: when set, each run appends its argv (JSON) to that file.
+
+Importing this module (tests) only gives the helpers; nothing runs.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "ez"
+BIG = 1 << 20
+FORMULA = "=cmd|' /C calc'!A0"
+
+
+def _opt(argv: list[str], flag: str) -> str | None:
+    for i, a in enumerate(argv[:-1]):
+        if a.lower() == flag.lower():
+            return argv[i + 1]
+    return None
+
+
+def _out_name(canned: Path, csvf: str | None) -> str:
+    """The name the real tool gives a canned file: ``--csvf x.csv`` renames the main file to
+    ``x.csv`` and its companions to ``x_<suffix>.csv`` (PECmd's ``_Timeline``)."""
+    if not csvf:
+        return canned.name
+    stem = Path(csvf).stem
+    tool_stem = canned.stem.split("_", 1)
+    return f"{stem}_{tool_stem[1]}.csv" if len(tool_stem) == 2 else f"{stem}.csv"
+
+
+def _hostile_csv() -> bytes:
+    header = "Note,SourceFilename,ExecutableName,RunCount,LastRun,FilesLoaded,Directories\r\n"
+    rows = [
+        ',"C:\\Windows\\Prefetch\\Q.EXE-1.pf","Q ""quoted"" .EXE",1,2026-02-01 00:00:00,'
+        '"line one\r\nline two",x\r\n',
+        f',C:\\Windows\\Prefetch\\F.EXE-2.pf,{FORMULA},2,2026-02-02 00:00:00,"{"y" * BIG}",z\r\n',
+    ]
+    return ("\ufeff" + header + "".join(rows)).encode("utf-8") + \
+        b",C:\\Windows\\Prefetch\\BAD\xff.EXE-3.pf,BAD\xfe.EXE,3,2026-02-03 00:00:00,,\r\n"
+
+
+def main(argv: list[str]) -> int:
+    rec = os.environ.get("FAKE_EZ_RECORD")
+    if rec:
+        with open(rec, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(argv) + "\n")
+    mode = os.environ.get("FAKE_EZ_MODE", "ok")
+    tool = os.environ.get("FAKE_EZ_TOOL", "PECmd")
+    out = _opt(argv, "--csv")
+    src = _opt(argv, "-d") or _opt(argv, "-f")
+    if out is None or src is None or not Path(src).exists():
+        print(f"fake {tool}: bad arguments {argv}", file=sys.stderr)
+        return 1
+    out_dir = Path(out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    canned = sorted((FIXTURES / tool).glob("*.csv"), key=lambda p: (len(p.name), p.name))
+    csvf = _opt(argv, "--csvf")
+    print(f"fake {tool} processing {src}")
+    if mode == "nocsv":
+        print("No files found")
+        return 0
+    if mode == "crash":
+        print("fatal: synthetic crash", file=sys.stderr)
+        return 3
+    if mode == "hostile":
+        (out_dir / _out_name(canned[0], csvf)).write_bytes(_hostile_csv())
+        return 0
+    if mode == "sleep":
+        lines = canned[0].read_bytes().splitlines(keepends=True)
+        with open(out_dir / _out_name(canned[0], csvf), "wb") as fh:
+            fh.write(b"".join(lines[: 1 + (len(lines) - 1) // 2]))
+            fh.flush()
+            os.fsync(fh.fileno())
+        print("working...", flush=True)
+        time.sleep(600)
+        return 0
+    if mode == "exit2_partial":
+        (out_dir / _out_name(canned[0], csvf)).write_bytes(canned[0].read_bytes())
+        for i in range(12):
+            print(f"\x1b[31mError\x1b[0m line {i}: something broke", flush=True)
+        return 2
+    for c in canned:
+        data = c.read_bytes()
+        if mode == "dirty":
+            lines = data.splitlines(keepends=True)  # last record cut short (its last field gone)
+            data = b"".join(lines[:-1]) + b",".join(lines[-1].rstrip(b"\r\n").split(b",")[:-1]) + b"\r\n"
+        (out_dir / _out_name(c, csvf)).write_bytes(data)
+    if mode == "dirty":
+        print("\x1b[33mWarning\x1b[0m \x1b]0;title\x07odd output\x08", flush=True)
+    return 0
+
+
+# --- test helpers (import only) -----------------------------------------------------------------
+
+def install_fake_ez(root: Path, tool: str = "PECmd", *, version: str = "1.0.0",
+                    signature: str = "Valid") -> Path:
+    """Write ``<root>/eztools/<tool>/<tool>.cmd`` (launching this script) and a lock entry for it
+    (signature Valid, the launcher's real sha256). Returns the launcher path."""
+    from toolreg.fakes import sha256, write_lock  # tests/ is on sys.path for every test module
+
+    folder = Path(root) / "eztools" / tool
+    folder.mkdir(parents=True, exist_ok=True)
+    cmd = folder / f"{tool}.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{Path(__file__).resolve()}" %*\r\n',
+                   encoding="utf-8")
+    write_lock(root, {tool: {"exe": cmd.name, "signature": signature, "version": version,
+                             "exe_sha256": sha256(cmd.read_bytes())}})
+    return cmd
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

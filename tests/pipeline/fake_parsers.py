@@ -231,6 +231,7 @@ class CtxParser:
     def run(self, item, ctx):
         return StepOutput("done", None, {"work_dir": str(ctx.work_dir), "case_dir": str(ctx.case_dir),
                                          "extract_dir": str(ctx.extract_dir),
+                                         "parsed_dir": str(ctx.parsed_dir),
                                          "dep": ctx.dep_artifacts}, [])
 
 

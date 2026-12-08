@@ -13,6 +13,7 @@ from dissect.target.exceptions import UnsupportedPluginError
 from dissect.target.target import Target
 
 from dfir.activity import declare_file
+from dfir.eztools.catalog import ENGINE_KEYS, TOOLS, engine_for, engine_key_for_plugin
 from dfir.intake.manifest import EvidenceItem
 from dfir.pipeline.base import StepContext, StepOutput, register
 from dfir.store.artifacts import copy_hashed, stat_times, write_index_part
@@ -260,12 +261,52 @@ class DissectEvtxExtract:
             _close_all(holder)
 
 
-def _plugins(ctx: StepContext) -> list[str]:
+def _all_plugins(ctx: StepContext) -> list[str]:
     """The step's plugin group (playbook params); without one, every configured plugin in order."""
     plugins = (ctx.params or {}).get("plugins")
     if plugins:
         return list(plugins)
     return list(dict.fromkeys(p for group in ctx.settings.dissect_plugin_groups.values() for p in group))
+
+
+def _ez_step_registered(step: str | None) -> bool:
+    """Is the EZ pipeline step a registered parser? (An EZ tool whose step does not exist yet keeps
+    its artifacts with Dissect, so nothing goes unparsed.)"""
+    if not step:
+        return False
+    from dfir.pipeline.base import _REGISTRY
+    if step not in _REGISTRY:
+        try:
+            import dfir.parsers  # noqa: F401 - registers the built-in steps
+        except Exception:  # noqa: BLE001
+            return False
+    return step in _REGISTRY
+
+
+def _split_owned(plugins: list[str], settings) -> tuple[list[str], dict[str, tuple[str, list[str]]]]:
+    """(plugins Dissect runs, {artifact key: (EZ step, its plugins)}) for ``settings.artifact_engine``:
+    a plugin whose key's engine is ``ez`` is parsed by that key's EZ step instead (``both``: by both)."""
+    kept: list[str] = []
+    owned: dict[str, tuple[str, list[str]]] = {}
+    for p in plugins:
+        key = engine_key_for_plugin(p)
+        if key is not None and engine_for(key, settings) == "ez":
+            step = TOOLS[ENGINE_KEYS[key][0]].step
+            if _ez_step_registered(step):
+                owned.setdefault(key, (step, []))[1].append(p)
+                continue
+        kept.append(p)
+    return kept, owned
+
+
+def _owned_notes(owned: dict[str, tuple[str, list[str]]]) -> list[str]:
+    return [f"{', '.join(ps)} parsed by step {step} (artifact_engine {key}: ez)"
+            for key, (step, ps) in owned.items()]
+
+
+def _plugins(ctx: StepContext) -> list[str]:
+    """The plugins this step runs: its group minus those the EZ steps own."""
+    return _split_owned(_all_plugins(ctx), ctx.settings)[0]
 
 
 class _UnsplitCommands:
@@ -390,14 +431,32 @@ class DissectWindows:
     def _run(self, item: EvidenceItem, ctx: StepContext, holder: list) -> StepOutput:
         info = self.describe(item, ctx)
         version, tool, command = info["tool_version"], info["tool"], info["command"]
-        plugins = _plugins(ctx)
-        target, host, failure = _open_windows(item, holder, command)
-        if failure is not None:
-            return failure
-
+        plugins, owned = _split_owned(_all_plugins(ctx), ctx.settings)
+        owned_notes = _owned_notes(owned)
         ctx.work_dir.mkdir(parents=True, exist_ok=True)
         rows_file = ctx.work_dir / "rows.jsonl"
         plugin_log = ctx.work_dir / "dissect.log"  # one line per plugin
+
+        def log_owned(plog) -> None:
+            for key, (_step, ps) in owned.items():
+                for p in ps:
+                    plog.write(f"plugin={p} records=0 status=owned_by_ez reason=artifact_engine {key}: ez\n")
+
+        if not plugins:  # every plugin of the group is parsed by an EZ step: the image is not opened
+            rows_file.write_text("", encoding="utf-8")
+            with plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog:
+                log_owned(plog)
+            return StepOutput("done", rows_file, {}, owned_notes, tool=tool, tool_version=version,
+                              command=command,
+                              outputs=[declare_file(rows_file, "jsonl", rows=0),
+                                       declare_file(plugin_log, "text")],
+                              log_file=plugin_log)
+
+        target, host, failure = _open_windows(item, holder, command)
+        if failure is not None:
+            failure.notes = [*owned_notes, *failure.notes]
+            return failure
+
         notes: list[str] = []
         total = 0
         skipped = False
@@ -406,6 +465,7 @@ class DissectWindows:
         with rows_file.open("w", encoding="utf-8", newline="\n") as out, \
                 plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog, \
                 _UnsplitCommands() as unsplit:
+            log_owned(plog)
             for plugin in plugins:
                 before = unsplit.count
                 n, state, reason = _run_plugin(target, plugin, item.evidence_id, host, out, notes)
@@ -426,6 +486,7 @@ class DissectWindows:
             status = "failed"
         else:
             status = "partial" if skipped else "done"
+        notes = [*owned_notes, *notes]
         return StepOutput(status, rows_file, {"host": host}, notes,
                           tool=tool, tool_version=version, command=command,
                           outputs=[declare_file(rows_file, "jsonl", rows=total),

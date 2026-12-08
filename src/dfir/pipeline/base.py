@@ -20,6 +20,9 @@ class StepContext:
     params: dict = field(default_factory=dict)  # the step's playbook params (e.g. a plugin group)
     # effective step timeout in seconds (None: no limit / unknown); tools get a bit less than this
     timeout_s: float | None = None
+    # 03_parsed/<label>: where a step keeps a tool's raw output (ez/<tool>/, tools/<tool>/); the
+    # CSV export never prunes those folders
+    parsed_dir: Path | None = None
 
 
 @dataclass
@@ -39,7 +42,8 @@ class StepOutput:
 
 class Parser(Protocol):
     """Must be picklable, importable at module top level, and side-effect free
-    outside ``ctx.work_dir`` (extraction steps may also write under ``ctx.extract_dir``).
+    outside ``ctx.work_dir`` (extraction steps may also write under ``ctx.extract_dir``, tool steps
+    their raw output under ``ctx.parsed_dir``).
 
     A parser that writes its rows incrementally to ``ctx.work_dir / "rows.jsonl"`` (and flushes
     as it goes) keeps them on a timeout: the runner loads the complete lines already written and

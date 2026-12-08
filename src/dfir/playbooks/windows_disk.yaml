@@ -17,6 +17,12 @@ steps:
     needs: []
     expand: dissect_plugin_groups
     expand_id: "dissect_{group}"
+  # Eric Zimmerman tools: one step per tool on the files extract_triage copied (ordering only:
+  # a failed extraction still lets the step fall back to Dissect).
+  - id: ez_pecmd
+    parser: ez_pecmd
+    needs: []
+    after: [extract_triage]
   - id: hayabusa
     parser: hayabusa
     needs: [dissect_evtx_extract]

@@ -422,6 +422,53 @@ def test_volatility_one_plugin_fails_partial(tmp_path):
     assert log[1].startswith("plugin=windows.pstree.PsTree rows=1 status=failed reason=plugin")
 
 
+# --- benchmark2 B4: svcscan repeats the same _SERVICE_RECORD many times ---
+
+def _svc(offset, name, pid=None, state="SERVICE_STOPPED", binary=None, start="SERVICE_DEMAND_START"):
+    return (0, {"Offset": offset, "Order": 7, "PID": pid, "Start": start, "State": state,
+                "Type": "SERVICE_WIN32_OWN_PROCESS", "Name": name, "Display": name.upper(),
+                "Binary": binary, "Binary (Registry)": None, "Dll": None})
+
+
+def test_svcscan_duplicates_are_dropped_and_counted(tmp_path, monkeypatch):
+    # Volatility 3's svcscan walks the service list again from every header its scan finds; its
+    # "seen" check never matches a record holding absent values (renderers.NotApplicableValue
+    # has no __eq__), so each service comes back once per header (43,221 rows for ~650 services)
+    a, b = _svc(0x1000, "alpha"), _svc(0x2000, "bravo", pid=600, state="SERVICE_RUNNING",
+                                         binary=r"C:\Windows\system32\svchost.exe -k x")
+    b_copy = _svc(0x2800, "bravo", pid=600, state="SERVICE_RUNNING",
+                  binary=r"C:\Windows\system32\svchost.exe -k x")  # same service, second structure
+    other = _svc(0x3000, "bravo", pid=600, state="SERVICE_RUNNING",
+                 binary=r"C:\Windows\system32\svchost.exe -k x", start="SERVICE_AUTO_START")
+    monkeypatch.setitem(fake_vol.ROWS, "windows.svcscan.SvcScan",
+                        [a, b, a, b, b_copy, a, b, other, a])
+    ctx = _ctx(tmp_path, step="volatility_services", params={"plugins": ["windows.svcscan.SvcScan"]})
+    out = Volatility().run(_item(_image(tmp_path)), ctx)
+    assert out.status == "done", out.notes
+    rows = _rows(out)
+    # first-seen order kept; a record that differs in anything but its offset is its own row
+    assert [(r["extra"]["Name"], r["extra"]["Start"]) for r in rows] == [
+        ("alpha", "SERVICE_DEMAND_START"), ("bravo", "SERVICE_DEMAND_START"),
+        ("bravo", "SERVICE_AUTO_START")]
+    alpha, bravo, auto = rows
+    assert alpha["extra"]["duplicates"] == 3 and "duplicate_offsets" not in alpha["extra"]
+    assert bravo["extra"]["duplicates"] == 3 and bravo["extra"]["duplicate_offsets"] == ["0x2800"]
+    assert "duplicates" not in auto["extra"]
+    assert bravo["extra"]["Offset"] == 0x2000 and bravo["raw_ref"].startswith("E001:memory.svcscan:0x2000#")
+    assert "windows.svcscan.SvcScan: 6 duplicate record(s) dropped" in " ".join(out.notes)
+    log = (ctx.work_dir / "volatility.log").read_text(encoding="utf-8")
+    assert "plugin=windows.svcscan.SvcScan rows=3 status=ok" in log
+    assert {o.file: o.rows for o in out.outputs}["rows.jsonl"] == 3
+
+
+def test_other_plugins_are_not_deduplicated(tmp_path, monkeypatch):
+    rows = [(0, {"PID": 7, "Process": "a.exe", "Args": "a.exe"})] * 2
+    monkeypatch.setitem(fake_vol.ROWS, "windows.cmdline.CmdLine", rows)
+    out = Volatility().run(_item(_image(tmp_path)),
+                           _ctx(tmp_path, step="vc", params={"plugins": ["windows.cmdline.CmdLine"]}))
+    assert len(_rows(out)) == 2 and not any("duplicate" in n for n in out.notes)
+
+
 # --- extra volatility step coverage ---
 
 def test_volatility_host_fallbacks(tmp_path):

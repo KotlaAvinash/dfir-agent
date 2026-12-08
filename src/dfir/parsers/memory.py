@@ -450,6 +450,34 @@ class MemoryInfo:
 
 # ---------------------------------------------------------------------------- volatility
 
+# Plugins whose output repeats the same record (benchmark 2, B4). Volatility 3's svcscan walks the
+# service list again from every service header its scan finds and stops at a record it has "seen";
+# that check compares row tuples, and a row holding an absent value (renderers.NotApplicableValue
+# for a stopped service's PID, UnreadableValue for registry fields) never equals an earlier one, so
+# each service comes back once per header found (43,221 rows for 727 records on a Windows 10 image).
+_DEDUPE_PLUGINS = frozenset({"svcscan"})
+_DEDUPE_IGNORE = frozenset({"Offset"})  # the same service in a second structure is a duplicate too
+
+
+def _dedupe_key(values: dict) -> tuple:
+    """Identity of a record for ``_DEDUPE_PLUGINS``: every value but its offset (name, PID, state,
+    start type, binary paths, ...). Deterministic: absent values compare as None."""
+    return tuple(sorted((str(k), json.dumps(_json_safe(v), sort_keys=True))
+                        for k, v in values.items() if k not in _DEDUPE_IGNORE))
+
+
+def _count_duplicate(row: dict, values: dict) -> None:
+    """Count a dropped repeat on the kept row: ``extra.duplicates`` and, when the repeat sits at
+    another offset, ``extra.duplicate_offsets`` (hex, sorted)."""
+    extra = (row["event"] if row.get("kind") == "detection" else row)["extra"]
+    extra["duplicates"] = int(extra.get("duplicates") or 0) + 1
+    off, kept = values.get("Offset"), extra.get("Offset")
+    if isinstance(off, int) and not isinstance(off, bool) and off != kept:
+        offs = set(extra.get("duplicate_offsets") or [])
+        offs.add(hex(off))
+        extra["duplicate_offsets"] = sorted(offs, key=lambda h: int(h, 16))
+
+
 def _plugins(ctx: StepContext) -> list[str]:
     """The step's plugin group (playbook params); without one, every configured plugin in order."""
     plugins = (ctx.params or {}).get("plugins")
@@ -519,10 +547,14 @@ class Volatility:
         with rows_file.open("w", encoding="utf-8", newline="\n", buffering=1) as out, \
                 plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog:
             for plugin in plugins:
-                n, bad, first_bad, err, write_error = self._plugin(
+                n, bad, first_bad, err, write_error, dups = self._plugin(
                     backend, item, plugin, host, out, names, settings, framework_log)
                 total += n
                 state, reason = "ok", "-"
+                if dups:  # not a problem: the same record reported again (count kept in extra)
+                    notes.append(f"{plugin}: {dups} duplicate record(s) dropped (the same record "
+                                 f"reported again by the plugin; each kept row counts its repeats "
+                                 f"in extra.duplicates)")
                 if bad:
                     problems = True
                     skip = (f"{plugin}: {bad} row(s) skipped "
@@ -563,30 +595,54 @@ class Volatility:
         """Stream one plugin into ``out``.
 
         Returns (rows written, rows skipped, first skip error, VolError or None, write error or
-        None). A row that cannot be converted is counted and skipped; a VolError (or any other
-        error from the backend) ends the plugin, keeping the rows before it."""
-        n = bad = 0
+        None, duplicates dropped). A row that cannot be converted is counted and skipped; a
+        VolError (or any other error from the backend) ends the plugin, keeping the rows before
+        it. Plugins in ``_DEDUPE_PLUGINS`` are held until the plugin ends (see ``_dedupe_key``)."""
+        n = bad = dups = 0
         first_bad: BaseException | None = None
         err: VolError | None = None
+        held: dict[tuple, dict] | None = {} if short_name(plugin) in _DEDUPE_PLUGINS else None
+
+        def write(line: str) -> None:
+            try:
+                out.write(line)
+            except Exception as e:
+                raise _WriteError(e) from e
+
         try:
-            with _plugin_rows(backend, item, plugin, settings, framework_log) as rows:
-                for depth, values in rows:
-                    try:
-                        row = vol_row(plugin, values, item.evidence_id, host, n + bad, depth,
-                                      names, item.path.name)
-                        line = json.dumps(row, ensure_ascii=True) + "\n"
-                    except Exception as e:  # one bad row must not cost the plugin's other rows
-                        bad += 1
-                        first_bad = first_bad or e
-                        continue
-                    try:
-                        out.write(line)
-                    except Exception as e:
-                        raise _WriteError(e) from e
+            try:
+                with _plugin_rows(backend, item, plugin, settings, framework_log) as rows:
+                    for depth, values in rows:
+                        key = None
+                        try:
+                            if held is not None:
+                                key = _dedupe_key(values)
+                                if key in held:
+                                    _count_duplicate(held[key], values)
+                                    dups += 1
+                                    continue
+                            row = vol_row(plugin, values, item.evidence_id, host, n + bad, depth,
+                                          names, item.path.name)
+                            line = json.dumps(row, ensure_ascii=True) + "\n"
+                        except Exception as e:  # one bad row must not cost the plugin's other rows
+                            bad += 1
+                            first_bad = first_bad or e
+                            continue
+                        if key is not None:
+                            held[key] = row
+                        else:
+                            write(line)
+                        n += 1
+                        _remember(names, values)
+            except _WriteError:
+                raise
+            except Exception as e:
+                err = _as_vol_error(e)
+            if held:  # first-seen order; the rows before an error are kept as for the others
+                n = 0
+                for row in held.values():
+                    write(json.dumps(row, ensure_ascii=True) + "\n")
                     n += 1
-                    _remember(names, values)
         except _WriteError as e:
-            return n, bad, first_bad, None, e.__cause__ or e
-        except Exception as e:
-            err = _as_vol_error(e)
-        return n, bad, first_bad, err, None
+            return n, bad, first_bad, None, e.__cause__ or e, dups
+        return n, bad, first_bad, err, None, dups

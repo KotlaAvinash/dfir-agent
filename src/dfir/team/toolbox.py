@@ -34,8 +34,8 @@ class TeamContext:
 
 class TeamToolBox(ToolBox):
     def __init__(self, con, settings, role: Role, instance: str, ctx: TeamContext, *,
-                 round: int = 1, activity=None):
-        super().__init__(con, settings, instance, round=round, activity=activity)
+                 round: int = 1, activity=None, case=None):
+        super().__init__(con, settings, instance, round=round, activity=activity, case=case)
         self.role = role
         self.instance = instance
         self.ctx = ctx

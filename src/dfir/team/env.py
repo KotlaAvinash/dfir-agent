@@ -99,7 +99,7 @@ class TeamEnv:
         transcript: Path | None = None
         try:  # a failure building the toolbox or transcript is a failed run, never an exception
             toolbox = TeamToolBox(self.con, self.settings, role, instance, self.ctx,
-                                  round=self.round, activity=self.activity)
+                                  round=self.round, activity=self.activity, case=self.case)
             transcript = self._transcript(instance)
             model = MeteredModel(self.models.model(role.name), self.budget, instance)
             system = (load_prompt(role) + "\n\n# Skills you can load\n"

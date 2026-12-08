@@ -9,12 +9,12 @@ from dfir.eztools.catalog import DEFAULT_ARTIFACT_ENGINE, check_artifact_engine
 
 
 DEFAULT_TRIAGE_TARGETS = [
-    "Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}",
-    "Windows/AppCompat/Programs/Amcache.hve",
-    "Users/*/NTUSER.DAT",
-    "Users/*/AppData/Local/Microsoft/Windows/UsrClass.dat",
+    "Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}{,.LOG1,.LOG2}",
+    "Windows/AppCompat/Programs/{Amcache.hve,Amcache.hve.LOG1,Amcache.hve.LOG2,RecentFileCache.bcf}",
+    "Users/*/{NTUSER.DAT,NTUSER.DAT.LOG1,NTUSER.DAT.LOG2}",
+    "Users/*/AppData/Local/Microsoft/Windows/{UsrClass.dat,UsrClass.dat.LOG1,UsrClass.dat.LOG2}",
     "Windows/Prefetch/*.pf",
-    "Windows/System32/sru/SRUDB.dat",
+    "Windows/System32/sru/*",
     "$MFT",
     "Users/*/AppData/Roaming/Microsoft/Windows/Recent/*.lnk",
     "Users/*/AppData/Roaming/Microsoft/Windows/Recent/AutomaticDestinations/*",
@@ -25,6 +25,10 @@ DEFAULT_TRIAGE_TARGETS = [
     "Users/*/AppData/Roaming/Mozilla/Firefox/Profiles/*/places.sqlite",
     "Users/*/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt",
     "Windows/System32/wbem/Repository/*",
+    "$LogFile",
+    "$Extend/$UsnJrnl:$J",  # a named stream: written sparse to <drive>/$Extend/$J (MFTECmd's input)
+    "$Recycle.Bin/*/$I*",
+    "Users/*/AppData/Local/ConnectedDevicesPlatform/*/{ActivitiesCache.db,ActivitiesCache.db-wal}",
 ]
 
 # Dissect record plugins, one pipeline step per group (`dissect_<group>`, all run in parallel).
@@ -136,7 +140,7 @@ class Settings:
     probe_timeout_s: int = 120
     triage_targets: list[str] = field(default_factory=lambda: list(DEFAULT_TRIAGE_TARGETS))
     extract_max_bytes: dict[str, int] = field(
-        default_factory=lambda: {"$MFT": 4294967296, "*": 2147483648})
+        default_factory=lambda: {"$MFT": 4294967296, "$J": 4294967296, "*": 2147483648})
     log_json_array_max_bytes: int = 268435456
     archive_max_total_bytes: int = 21474836480
     archive_max_files: int = 200000

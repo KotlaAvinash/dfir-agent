@@ -42,12 +42,12 @@ tools:
 # Files copied out of Windows images into 02_extracted (globs relative to the system volume;
 # {a,b} sets are expanded by the parser). Over-cap files are skipped and noted in _index.csv.
 # triage_targets:
-#   - Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}
-#   - Windows/AppCompat/Programs/Amcache.hve
-#   - Users/*/NTUSER.DAT
-#   - Users/*/AppData/Local/Microsoft/Windows/UsrClass.dat
+#   - Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}{,.LOG1,.LOG2}
+#   - Windows/AppCompat/Programs/{Amcache.hve,Amcache.hve.LOG1,Amcache.hve.LOG2,RecentFileCache.bcf}
+#   - Users/*/{NTUSER.DAT,NTUSER.DAT.LOG1,NTUSER.DAT.LOG2}
+#   - Users/*/AppData/Local/Microsoft/Windows/{UsrClass.dat,UsrClass.dat.LOG1,UsrClass.dat.LOG2}
 #   - Windows/Prefetch/*.pf
-#   - Windows/System32/sru/SRUDB.dat
+#   - Windows/System32/sru/*
 #   - $MFT
 #   - Users/*/AppData/Roaming/Microsoft/Windows/Recent/*.lnk
 #   - Users/*/AppData/Roaming/Microsoft/Windows/Recent/AutomaticDestinations/*
@@ -58,8 +58,13 @@ tools:
 #   - Users/*/AppData/Roaming/Mozilla/Firefox/Profiles/*/places.sqlite
 #   - Users/*/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt
 #   - Windows/System32/wbem/Repository/*
-# extract_max_bytes:
+#   - $LogFile
+#   - $Extend/$UsnJrnl:$J   # path:stream = a named NTFS stream, written sparse to <drive>/$Extend/$J
+#   - $Recycle.Bin/*/$I*
+#   - Users/*/AppData/Local/ConnectedDevicesPlatform/*/{ActivitiesCache.db,ActivitiesCache.db-wal}
+# extract_max_bytes:   # by file name ("$J": bytes actually written, holes excluded)
 #   "$MFT": 4294967296
+#   "$J": 4294967296
 #   "*": 2147483648
 # log_json_array_max_bytes: 268435456
 # Event category per artifact name (prefix match on the dotted name, longest wins; unknown -> other)

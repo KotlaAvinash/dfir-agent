@@ -19,11 +19,30 @@ T0 = 1709287200.0  # 2024-03-01T10:00:00Z
 class _N:
     """Minimal in-memory dissect-like path: name, is_dir, iterdir, open, stat."""
 
-    def __init__(self, name, children=None, data=None, bad=False):
+    def __init__(self, name, children=None, data=None, bad=False, streams=None):
         self.name, self.children, self.data, self.bad = name, children, data, bad
+        self.streams = streams or {}  # named $DATA streams of the record
 
     def is_dir(self):
         return self.children is not None
+
+    def joinpath(self, *parts):
+        cur = self
+        for p in parts:
+            cur = next(k for k in cur.children.values() if k.name.lower() == p.lower())
+        return cur
+
+    def get(self):
+        """Imitates TargetPath.get(): a RootFilesystemEntry whose ``entries`` hold the layered entries;
+        the NTFS one has ``fs.__type__ == "ntfs"`` and ``entry`` (the MftRecord) with ``open(name)``."""
+        rec = SimpleNamespace(open=self._open_stream)
+        return SimpleNamespace(entries=[SimpleNamespace(fs=SimpleNamespace(__type__="ntfs"), entry=rec)])
+
+    def _open_stream(self, name=""):
+        import io
+        if name not in self.streams:
+            raise FileNotFoundError(f"no $DATA stream named {name}")
+        return io.BytesIO(self.streams[name])
 
     def iterdir(self):
         return iter(self.children.values())
@@ -39,14 +58,15 @@ class _N:
                                st_ctime=T0 + 2)
 
 
-def _tree(files: dict, bad=()):
+def _tree(files: dict, bad=(), streams=None):
     root = _N("sysvol", {})
     for path, data in files.items():
         cur = root
         parts = path.split("/")
         for p in parts[:-1]:
             cur = cur.children.setdefault(p, _N(p, {}))
-        cur.children[parts[-1]] = _N(parts[-1], None, data, bad=path in bad)
+        cur.children[parts[-1]] = _N(parts[-1], None, data, bad=path in bad,
+                                     streams=(streams or {}).get(path))
     return root
 
 
@@ -82,8 +102,8 @@ def env(tmp_path, monkeypatch):
     _clear_ro(tmp_path)
 
 
-def _run(tmp_path, files, targets=None, caps=None, bad=(), extract_dir=None):
-    _Target.root = _tree(files, bad)
+def _run(tmp_path, files, targets=None, caps=None, bad=(), extract_dir=None, streams=None):
+    _Target.root = _tree(files, bad, streams)
     kw = {}
     if targets is not None:
         kw["triage_targets"] = targets
@@ -205,10 +225,10 @@ def test_one_unreadable_file_does_not_stop_others(env):
     assert not (ex / "C/Windows/System32/config/SYSTEM").exists()
 
 
-def test_nothing_found_is_failed_and_mentions_usnjrnl(env):
+def test_nothing_found_is_failed(env):
     out, ctx, ex = _run(env, {"Other/x": b"1"})
     assert out.status == "failed" and _part(ctx) == []
-    assert any("UsnJrnl" in n for n in out.notes)
+    assert not any("UsnJrnl" in n for n in out.notes)  # $J is extracted now: no "out of scope" note
 
 
 def test_bad_path_skips_reserved_names_and_deep_folders(tmp_path):
@@ -251,3 +271,122 @@ def test_destination_between_260_and_32k_is_extracted_via_long_path(env):
         top = env / ("d" * 50)
         if top.exists():
             shutil.rmtree(long_path(top), onexc=onexc)
+
+
+# --- EZ inputs and $UsnJrnl:$J (task 4) ---------------------------------------------------------
+
+def _seg_overlap(a: str, b: str) -> bool:
+    """Some file name matches both single-segment globs (enough for the shapes the catalog uses)."""
+    import fnmatch
+    a, b = a.lower(), b.lower()
+    return (fnmatch.fnmatchcase(a.replace("*", "x"), b) or fnmatch.fnmatchcase(b.replace("*", "x"), a)
+            or fnmatch.fnmatchcase(a.replace("*", ""), b) or fnmatch.fnmatchcase(b.replace("*", ""), a))
+
+
+def _overlap(a: list[str], b: list[str]) -> bool:
+    """Some path matches both segment lists; ``**`` stands for zero or more folders."""
+    if not a and not b:
+        return True
+    if a and a[0] == "**":
+        return _overlap(a[1:], b) or (bool(b) and _overlap(a, b[1:]))
+    if b and b[0] == "**":
+        return _overlap(a, b[1:]) or (bool(a) and _overlap(a[1:], b))
+    if not a or not b:
+        return False
+    return _seg_overlap(a[0], b[0]) and _overlap(a[1:], b[1:])
+
+
+def test_default_targets_cover_ez_inputs():
+    from dfir.eztools.catalog import cli_tools
+    from dfir.parsers.extract_triage import expand_braces
+    from dfir.settings import DEFAULT_TRIAGE_TARGETS
+    targets = [t.split("/") for p in DEFAULT_TRIAGE_TARGETS for t in expand_braces(p)]
+    checked = 0
+    for tool in cli_tools():
+        for glob in tool.inputs:
+            if glob == "$Extend/$J" or glob.lower().endswith(".evtx"):
+                continue  # $J comes from $Extend/$UsnJrnl:$J; event logs from the evtx step
+            for one in expand_braces(glob):
+                checked += 1
+                assert any(_overlap(one.split("/"), t) for t in targets), f"{tool.name}: {one}"
+    assert checked >= 10
+    assert "$Extend/$UsnJrnl:$J" in DEFAULT_TRIAGE_TARGETS
+
+
+def test_default_targets_and_caps_values():
+    from dfir.settings import DEFAULT_TRIAGE_TARGETS
+    st = Settings(workers=1, tools={})
+    assert st.extract_max_bytes["$J"] == 4294967296 and st.extract_max_bytes["$MFT"] == 4294967296
+    for t in ("Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}{,.LOG1,.LOG2}",
+              "Windows/AppCompat/Programs/{Amcache.hve,Amcache.hve.LOG1,Amcache.hve.LOG2,RecentFileCache.bcf}",
+              "Users/*/{NTUSER.DAT,NTUSER.DAT.LOG1,NTUSER.DAT.LOG2}",
+              "Users/*/AppData/Local/Microsoft/Windows/{UsrClass.dat,UsrClass.dat.LOG1,UsrClass.dat.LOG2}",
+              "Windows/System32/sru/*", "$LogFile", "$Extend/$UsnJrnl:$J", "$Recycle.Bin/*/$I*",
+              "Users/*/AppData/Local/ConnectedDevicesPlatform/*/{ActivitiesCache.db,ActivitiesCache.db-wal}"):
+        assert t in DEFAULT_TRIAGE_TARGETS, t
+    assert DEFAULT_TRIAGE_TARGETS.index("Windows/Prefetch/*.pf") < DEFAULT_TRIAGE_TARGETS.index("$MFT")
+    assert not any(t in DEFAULT_TRIAGE_TARGETS for t in (
+        "Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}", "Users/*/NTUSER.DAT",
+        "Windows/System32/sru/SRUDB.dat", "Windows/AppCompat/Programs/Amcache.hve"))
+
+
+@pytest.fixture
+def sparse_ok(monkeypatch):
+    from dfir.parsers import ntfs_streams
+    monkeypatch.setattr(ntfs_streams, "_set_sparse", lambda p: True)
+
+
+def test_extract_usnjrnl_stream(env, sparse_ok):
+    import dfir.parsers.extract_triage as et
+    assert not hasattr(et, "_NOTE_USN")
+    j = bytes(3 << 20) + b"USN-record" * 10  # a sparse head of zeros, then records
+    out, ctx, ex = _run(env, {"Windows/System32/config/SYSTEM": b"hive",
+                              "Windows/System32/config/SYSTEM.LOG1": b"log1",
+                              "$Extend/$UsnJrnl": b"", "$LogFile": b"lf",
+                              "$Recycle.Bin/S-1-5-21-1/$IABC.txt": b"i"},
+                        streams={"$Extend/$UsnJrnl": {"$J": j, "$Max": b"m"}})
+    assert out.status == "done"
+    dest = ex / "C" / "$Extend" / "$J"  # MFTECmd's $Extend/$J input
+    assert dest.read_bytes() == j
+    assert not (ex / "C" / "$Extend" / "$UsnJrnl").exists()
+    rows = {r["path_in_image"]: r for r in _part(ctx)}
+    row = rows["C:/$Extend/$UsnJrnl:$J"]
+    assert row["status"] == "done" and row["size_bytes"] == str(len(j))
+    assert row["sha256"] == hashlib.sha256(j).hexdigest() and row["md5"] == hashlib.md5(j).hexdigest()
+    assert row["mtime_utc"] == "2024-03-01T10:00:00Z" and row["step"] == "extract_triage"
+    assert row["extracted_path"].replace("\\", "/").endswith("C/$Extend/$J")
+    assert {"C:/Windows/System32/config/SYSTEM.LOG1", "C:/$LogFile",
+            "C:/$Recycle.Bin/S-1-5-21-1/$IABC.txt"} <= set(rows)
+    assert {o.file: o.format for o in out.outputs}["$J"] == "binary"
+    assert not any("UsnJrnl" in n for n in out.notes)
+
+
+def test_extract_usnjrnl_stream_failure_is_a_failed_row(env, sparse_ok):
+    out, ctx, ex = _run(env, {"Windows/System32/config/SYSTEM": b"hive", "$Extend/$UsnJrnl": b""},
+                        streams={"$Extend/$UsnJrnl": {"$Max": b"m"}})  # the record has no $J stream
+    rows = {r["path_in_image"]: r for r in _part(ctx)}
+    row = rows["C:/$Extend/$UsnJrnl:$J"]
+    assert row["status"] == "failed" and "FileNotFoundError" in row["reason"] and "$J" in row["reason"]
+    assert rows["C:/Windows/System32/config/SYSTEM"]["status"] == "done"  # the extraction went on
+    assert out.status == "partial"
+    assert not (ex / "C" / "$Extend" / "$J").exists()
+
+
+def test_extract_usnjrnl_absent_is_silent(env, sparse_ok):
+    out, ctx, ex = _run(env, {"Windows/System32/config/SYSTEM": b"hive"})
+    assert out.status == "done" and [r["path_in_image"] for r in _part(ctx)] == [
+        "C:/Windows/System32/config/SYSTEM"]
+
+
+def test_extract_usnjrnl_cap_skips(env, sparse_ok):
+    j = bytes(1 << 20) + b"r" * 100
+    out, ctx, ex = _run(env, {"$Extend/$UsnJrnl": b""}, targets=["$Extend/$UsnJrnl:$J"],
+                        caps={"$J": 50, "*": 1 << 30}, streams={"$Extend/$UsnJrnl": {"$J": j}})
+    (row,) = _part(ctx)
+    assert row["status"] == "skipped" and "cap" in row["reason"] and "50" in row["reason"]
+    assert not (ex / "C" / "$Extend" / "$J").exists()
+    # the cap is on bytes written, not on the (sparse) logical size
+    out, ctx, ex = _run(env, {"$Extend/$UsnJrnl": b""}, targets=["$Extend/$UsnJrnl:$J"],
+                        caps={"$J": 1 << 20, "*": 10}, streams={"$Extend/$UsnJrnl": {"$J": j}})
+    (row,) = _part(ctx)
+    assert row["status"] == "done" and row["size_bytes"] == str(len(j))

@@ -13,6 +13,7 @@ from pathlib import Path
 from dfir.activity import declare_file
 from dfir.intake.manifest import EvidenceItem
 from dfir.parsers.dissect_windows import _close_all, _open_windows, _rel, _version
+from dfir.parsers.ntfs_streams import CapExceeded, copy_sparse_hashed, open_named_stream
 from dfir.pathsafe import bad_path
 from dfir.pipeline.base import StepContext, StepOutput, register
 from dfir.store.artifacts import copy_hashed, stat_times, write_index_part
@@ -21,7 +22,6 @@ _MAX_DEPTH = 40
 _HIVES = {"system", "software", "sam", "security", "default", "amcache.hve", "ntuser.dat",
           "usrclass.dat"}
 _SQLITE = {"history", "cookies", "web data", "login data", "places.sqlite"}
-_NOTE_USN = "$UsnJrnl:$J is not extracted (out of scope); the file system journal was not examined"
 
 
 def expand_braces(pattern: str) -> list[str]:
@@ -129,7 +129,7 @@ class ExtractTriage:
         extract_dir = ctx.extract_dir or ctx.work_dir / "extracted"
         caps = ctx.settings.extract_max_bytes
         patterns = [p for t in ctx.settings.triage_targets for p in expand_braces(t)]
-        notes: list[str] = [_NOTE_USN]
+        notes: list[str] = []
         rows: list[dict] = []
         written: list[Path] = []
         seen: set[str] = set()
@@ -147,6 +147,7 @@ class ExtractTriage:
                               tool="dissect.target", tool_version=_version(), command=command)
         for drive, root in roots:
             for pat in patterns:
+                pat, _, stream = pat.partition(":")  # path:stream = a named NTFS $DATA stream
                 segs = [s for s in pat.split("/") if s]
                 try:
                     hits = list(_walk(root, segs, []))
@@ -154,11 +155,15 @@ class ExtractTriage:
                     notes.append(f"{drive}:/{pat} not searched: {e}")
                     continue
                 for node, rel in hits:
-                    key = f"{drive}/{'/'.join(rel)}".lower()
+                    key = f"{drive}/{'/'.join(rel)}{':' + stream if stream else ''}".lower()
                     if key in seen:
                         continue
                     seen.add(key)
-                    self._copy(node, rel, drive, extract_dir, caps, ctx, add, written)
+                    if stream:
+                        self._copy_stream(target, root, node, rel, stream, drive, extract_dir, caps,
+                                          ctx, add, written)
+                    else:
+                        self._copy(node, rel, drive, extract_dir, caps, ctx, add, written)
         part = ctx.work_dir / "index_part.csv"
         write_index_part(part, rows)
         if counts["skipped"]:
@@ -199,6 +204,34 @@ class ExtractTriage:
         try:
             sha, n, md5 = copy_hashed(node, dest)
         except Exception as e:  # noqa: BLE001 - one unreadable file must not stop the rest
+            add({"path_in_image": in_image, "status": "failed", **times,
+                 "reason": f"{type(e).__name__}: {e}"})
+            return
+        written.append(dest)
+        add({"path_in_image": in_image, "extracted_path": _rel(dest, ctx.case_dir),
+             "size_bytes": n, "sha256": sha, "md5": md5, "status": "done", **times})
+
+    @staticmethod
+    def _copy_stream(target, root, node, rel, stream, drive, extract_dir, caps, ctx, add, written) -> None:
+        """``rel:stream`` (e.g. $Extend/$UsnJrnl:$J) -> ``<drive>/<folder of rel>/<stream>``, sparse.
+        The cap (keyed by the stream name) counts the bytes written, not the holes."""
+        in_image = f"{drive}:/" + "/".join(rel) + ":" + stream
+        out_rel = [*rel[:-1], stream]
+        dest = extract_dir.joinpath(drive, *out_rel)
+        times = stat_times(node)
+        reason = _bad_path(dest, out_rel)
+        if reason:
+            add({"path_in_image": in_image, "status": "skipped", "reason": reason, **times})
+            return
+        cap = _cap(caps, stream)
+        try:
+            with open_named_stream(target, root, rel, stream) as fh:
+                sha, n, md5, _ = copy_sparse_hashed(fh, dest, cap)
+        except CapExceeded:
+            add({"path_in_image": in_image, "status": "skipped", **times,
+                 "reason": f"data written exceeds the extract cap of {cap} bytes"})
+            return
+        except Exception as e:  # noqa: BLE001 - one unreadable stream must not stop the rest
             add({"path_in_image": in_image, "status": "failed", **times,
                  "reason": f"{type(e).__name__}: {e}"})
             return

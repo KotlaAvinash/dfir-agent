@@ -51,11 +51,16 @@ idna==3.20
 iniconfig==2.3.1
 ipython==9.19.1
 ipython_pygments_lexers==1.2.0
+jaraco.classes==3.4.0
+jaraco.context==6.1.2
+jaraco.functools==4.6.0
 jedi==0.20.1
 jiter==0.19.0
+keyring==25.7.0
 markdown-it-py==4.3.0
 matplotlib-inline==0.2.2
 mdurl==0.1.2
+more-itertools==11.2.1
 msgpack==1.2.4
 openai==3.63.0
 opentelemetry-api==1.45.3
@@ -71,6 +76,7 @@ pydantic==2.14.4
 pydantic_core==2.50.5
 Pygments==2.21.0
 pytest==9.2.0
+pywin32-ctypes==0.2.3
 PyYAML==6.0.4
 rich==15.0.0
 ruamel.yaml==0.19.1

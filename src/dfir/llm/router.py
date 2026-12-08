@@ -7,6 +7,7 @@ from pathlib import Path
 
 import yaml
 
+from . import keystore
 from .anthropic_backend import AnthropicModel
 from .openai_backend import OpenAICompatModel
 from .types import Exchange, ModelError, ToolResult, ToolSpec, Turn
@@ -21,10 +22,16 @@ class _Missing(Exception):
 
 
 def _resolve(entry: dict) -> dict:
-    """Expand ${VAR} values and *_env keys from the environment; raise _Missing if unset."""
+    """Expand ${VAR} values and *_env keys from the environment; raise _Missing if unset. The API
+    key (api_key_env) is resolved through keystore: that variable, else the stored key."""
     cfg: dict = {}
     for k, v in entry.items():
-        if k.endswith("_env"):
+        if k == "api_key_env":
+            val = keystore.get(str(entry.get("provider", "")), (v,))
+            if not val:
+                raise _Missing(f"env {v} not set and no stored key")
+            cfg["api_key"] = val
+        elif k.endswith("_env"):
             val = os.environ.get(v)
             if not val:
                 raise _Missing(f"env {v} not set")

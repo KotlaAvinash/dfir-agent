@@ -109,6 +109,43 @@ def test_other_failures_are_left_alone(err):
     assert cr.explain_model_error(err) == err
 
 
+def test_stored_key_counts_as_credentials(tmp_path):
+    from dfir.llm import keystore
+    keystore.set("anthropic", "k" * 40)
+    st = cr.models_yaml_status(_models(tmp_path))
+    assert st[0].ok is True and st[0].source == "credential-manager" and cr.any_usable(st)
+    assert cr.any_usable(cr.router_status(Router(_models(tmp_path))))
+
+
+def test_env_source_reported(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", _fake_key())
+    assert cr.models_yaml_status(_models(tmp_path))[0].source == "env"
+
+
+def test_openai_compat_key_from_the_store(tmp_path, monkeypatch):
+    from dfir.llm import keystore
+    monkeypatch.setenv("DFIR_ALT_MODEL", "alt")
+    monkeypatch.setenv("DFIR_ALT_BASE_URL", "http://localhost:1")
+    keystore.set("openai_compat", "k" * 40)
+    st = cr.models_yaml_status(_models(tmp_path))
+    assert st[1].ok is True and st[1].source == "credential-manager"
+
+
+def test_key_status_per_provider(tmp_path, monkeypatch):
+    from dfir.llm import keystore
+    keystore.set("openai_compat", "k" * 40)
+    ks = cr.key_status(_models(tmp_path))
+    assert [(k.name, k.present, k.source) for k in ks] == [
+        ("anthropic", False, None), ("openai_compat", True, "credential-manager")]
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", _fake_key())
+    assert cr.key_status(_models(tmp_path))[0].source == "env"
+    assert _fake_key() not in repr(cr.key_status(_models(tmp_path)))
+
+
+def test_configured_providers(tmp_path):
+    assert cr.configured_providers(_models(tmp_path)) == ["anthropic", "openai_compat"]
+
+
 def test_messages():
     assert cr.NO_CREDENTIALS == ("AI analysis skipped: no model credentials "
                                  "(set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN)")

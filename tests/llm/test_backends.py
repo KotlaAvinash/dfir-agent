@@ -279,6 +279,75 @@ def test_max_tokens_tool_use_gets_not_executed_results_then_note():
     assert last["content"][-1] == {"type": "text", "text": "shorter"}
 
 
+@pytest.fixture
+def no_key_env(monkeypatch):
+    for v in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DFIR_ALT_API_KEY"):
+        monkeypatch.delenv(v, raising=False)
+
+
+def test_anthropic_key_from_the_store_passed_explicitly(monkeypatch, no_key_env):
+    import os
+    from dfir.llm import keystore
+    key = "k" * 40
+    keystore.set("anthropic", key)
+    seen = {}
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: seen.update(kw) or object())
+    before = dict(os.environ)
+    AnthropicModel("m").client
+    assert seen["api_key"] == key and "auth_token" not in seen
+    assert dict(os.environ) == before  # never exported into the environment
+
+
+def test_anthropic_env_key_and_token_passed_explicitly(monkeypatch, no_key_env):
+    seen = {}
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: seen.update(kw) or object())
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "t" * 40)
+    AnthropicModel("m").client
+    assert seen["auth_token"] == "t" * 40 and seen.get("api_key") is None
+    seen.clear()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "a" * 40)
+    AnthropicModel("m").client
+    assert seen["api_key"] == "a" * 40 and "auth_token" not in seen
+
+
+def test_anthropic_model_repr_and_missing_message_hold_no_key(monkeypatch, no_key_env):
+    from dfir.llm import keystore
+    keystore.set("anthropic", "k" * 40)
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: object())
+    m = AnthropicModel("m")
+    m.client
+    assert "k" * 40 not in repr(m) and "k" * 40 not in repr(vars(m))
+    keystore.delete("anthropic")
+    with pytest.raises(ModelError, match="dfir keys set"):
+        AnthropicModel("m").client
+
+
+def test_openai_compat_key_from_the_store_through_the_router(tmp_path, monkeypatch, no_key_env):
+    import openai
+    from dfir.llm import keystore
+    from dfir.llm.router import Router
+    monkeypatch.setenv("DFIR_ALT_BASE_URL", "http://localhost:1")
+    keystore.set("openai_compat", "k" * 40)
+    (tmp_path / "models.yaml").write_text(
+        "roles:\n  lead:\n    - {provider: openai_compat, model: alt, base_url_env: DFIR_ALT_BASE_URL, "
+        "api_key_env: DFIR_ALT_API_KEY}\n", encoding="utf-8")
+    seen = {}
+
+    class Client:
+        def __init__(self, **kw):
+            seen.update(kw)
+            self.chat = NS(completions=NS(create=lambda **k: oai_resp(content="hi")))
+    monkeypatch.setattr(openai, "OpenAI", Client)
+    conv = Router(tmp_path / "models.yaml").for_role("lead").start("s", [])
+    assert conv.step(user_text="go").text == "hi"
+    assert seen["api_key"] == "k" * 40 and seen["base_url"] == "http://localhost:1"
+
+
+def test_openai_model_holds_key_privately():
+    m = OpenAICompatModel("m", "u", "k" * 40)
+    assert "k" * 40 not in repr(m) and not hasattr(m, "api_key")
+
+
 def test_client_max_retries_from_constructor(monkeypatch):
     seen = {}
     monkeypatch.setenv("ANTHROPIC_API_KEY", "k")

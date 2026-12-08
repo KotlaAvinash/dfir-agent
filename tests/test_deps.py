@@ -254,6 +254,13 @@ def test_memory_pcap_deps_registered_and_optional_tools():
     assert deps.PINS["volatility3"] == "volatility3>=2.28.2,<2.29" and deps.PINS["dpkt"] == "dpkt>=1.9.8,<1.10"
 
 
+def test_keyring_is_pinned_registered_and_locked():
+    assert deps.PINS["keyring"] == "keyring>=25.7,<26"
+    assert "keyring" in {d.name for d in deps.REGISTRY}
+    lock = (Path(__file__).resolve().parents[1] / "requirements.lock").read_text(encoding="utf-8")
+    assert "keyring==25.7.0" in lock.splitlines()
+
+
 def test_volatility_symbols_check(tmp_path, monkeypatch):
     monkeypatch.setattr(deps, "_volatility_default_symbol_dirs", lambda: [])
     s = Settings(workers=1, tools={}, volatility_symbols_dir=tmp_path, volatility_offline=True)

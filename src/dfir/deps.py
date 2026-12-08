@@ -41,6 +41,7 @@ PINS = {
     "psutil": "psutil>=7.2.2,<8",
     "volatility3": "volatility3>=2.28.2,<2.29",
     "dpkt": "dpkt>=1.9.8,<1.10",
+    "keyring": "keyring>=25.7,<26",
 }
 
 
@@ -360,7 +361,8 @@ def _register_builtins() -> None:
     register_dependency(Dependency("python", _python_check))
     for name, module in [("dissect", "dissect.target"), ("duckdb", "duckdb"), ("pyyaml", "yaml"),
                          ("typer", "typer"), ("anthropic", "anthropic"), ("openai", "openai"),
-                         ("psutil", "psutil"), ("volatility3", "volatility3"), ("dpkt", "dpkt")]:
+                         ("psutil", "psutil"), ("volatility3", "volatility3"), ("dpkt", "dpkt"),
+                         ("keyring", "keyring")]:
         register_dependency(_package_dep(name, module))
     register_dependency(Dependency("volatility_symbols", _volatility_symbols_check, required=False))
     for tool in ("tshark", "zeek"):

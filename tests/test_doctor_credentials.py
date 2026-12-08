@@ -28,7 +28,7 @@ def _cfg(tmp_path):
 def test_no_credentials_warns(tmp_path):
     lines = doctor.model_credentials_lines(_cfg(tmp_path))
     assert ("[WARN] model_credentials: no credentials for anthropic: the AI analysis stage will be "
-            "skipped; set ANTHROPIC_API_KEY") in lines
+            "skipped; run `dfir keys set anthropic` or set ANTHROPIC_API_KEY") in lines
     assert any(l.startswith("[WARN] model_credentials: no credentials for openai_compat") for l in lines)
     assert not any("[FAIL]" in l for l in lines)
 
@@ -37,12 +37,31 @@ def test_credentials_present(tmp_path, monkeypatch):
     key = _fake_key()
     monkeypatch.setenv("ANTHROPIC_API_KEY", key)
     lines = doctor.model_credentials_lines(_cfg(tmp_path))
-    assert "[OK] model_credentials: anthropic: credentials present" in lines
+    assert "[OK] model_credentials: anthropic: credentials present (environment variable)" in lines
     # the alternative is unused while anthropic works: not the "stage will be skipped" warning
     alt = [l for l in lines if "openai_compat" in l]
     assert alt and "will be skipped" not in alt[0]
     text = "\n".join(lines)
     assert key not in text and key[:4] not in text and str(len(key)) not in text
+
+
+def test_stored_key_is_named_by_its_source(tmp_path):
+    from dfir.llm import keystore
+    key = "k" * 40
+    keystore.set("anthropic", key)
+    lines = doctor.model_credentials_lines(_cfg(tmp_path))
+    assert (f"[OK] model_credentials: anthropic: credentials present ({keystore.store_name()})"
+            in lines)
+    text = "\n".join(lines)
+    assert key[:4] not in text and "40" not in text
+
+
+def test_no_credential_store_is_reported(tmp_path, monkeypatch):
+    from keyring.backends import fail
+    from dfir.llm import keystore
+    monkeypatch.setattr(keystore, "_BACKEND", fail.Keyring())
+    lines = doctor.model_credentials_lines(_cfg(tmp_path))
+    assert any("no secure credential store" in l and "environment variables only" in l for l in lines)
 
 
 def test_missing_models_yaml_is_a_warning(tmp_path):

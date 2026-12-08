@@ -117,6 +117,7 @@ def model_credentials_lines(config_dir: Path) -> list[str]:
     (WARN, never FAIL: the pipeline runs without a key and skips the AI analysis). Only variable
     names are printed, never a key's value, prefix, length or hash. Never raises."""
     from dfir.llm import credentials as cr
+    from dfir.llm import keystore
 
     name = "model_credentials"
     try:
@@ -132,12 +133,17 @@ def model_credentials_lines(config_dir: Path) -> list[str]:
         if s.ok is None:
             lines.append(f"[WARN] {name}: {s.provider}: credentials not checked (unknown provider)")
         elif s.ok:
-            lines.append(f"[OK] {name}: {s.provider}: credentials present")
+            lines.append(f"[OK] {name}: {s.provider}: credentials present "
+                         f"({keystore.describe_source(s.source)})")
         else:
             effect = ("this provider will not be used" if usable
                       else "the AI analysis stage will be skipped")
+            how = f"run `dfir keys set {s.provider}` or set" if keystore.known(s.provider) else "set"
             lines.append(f"[WARN] {name}: no credentials for {s.provider}: {effect}; "
-                         f"set {s.missing_hint}")
+                         f"{how} {s.missing_hint}")
+    if not keystore.available():
+        lines.append(f"[WARN] {name}: no secure credential store available on this system; "
+                     "API keys come from environment variables only")
     return lines
 
 

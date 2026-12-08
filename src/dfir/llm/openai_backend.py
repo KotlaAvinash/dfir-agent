@@ -5,6 +5,7 @@ import re
 
 import openai
 
+from .keystore import Credential
 from .types import Exchange, ModelError, ToolCall, ToolResult, ToolSpec, Turn
 
 _STOP = {"tool_calls": "tool_use", "stop": "end", "length": "max_tokens",
@@ -169,14 +170,17 @@ class OpenAICompatModel:
         if tool_mode not in ("native", "json"):
             raise ValueError(f"tool_mode must be native|json, got {tool_mode!r}")
         self.model, self.base_url, self.tool_mode, self.max_tokens = model, base_url, tool_mode, max_tokens
-        self.api_key, self.max_retries = api_key, max_retries
+        self.max_retries = max_retries
+        # held in a wrapper whose repr never shows the key; resolved by the router through keystore
+        self._key = Credential(api_key, "config", "api_key")
         self.name = f"openai_compat:{model}"
         self._client = client
 
     @property
     def client(self):
         if self._client is None:
-            self._client = openai.OpenAI(base_url=self.base_url, api_key=self.api_key, max_retries=self.max_retries)
+            self._client = openai.OpenAI(base_url=self.base_url, api_key=self._key.value,
+                                         max_retries=self.max_retries)
         return self._client
 
     def start(self, system: str, tools: list[ToolSpec]) -> OpenAIConversation:

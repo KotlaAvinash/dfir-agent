@@ -256,6 +256,97 @@ def test_no_model_credentials_skips_ai_analysis_up_front(env, monkeypatch, team)
     assert ev_[0]["seq"] < seq_intake
 
 
+def _ask(monkeypatch, value, interactive=True):
+    """Pretend stdin is a terminal and the hidden prompt returns value; returns the prompts asked."""
+    from dfir import keys_cli
+    from types import SimpleNamespace
+    prompts = []
+    monkeypatch.setattr(cli, "_interactive", lambda: interactive)
+    monkeypatch.setattr(keys_cli, "read_secret", lambda p: prompts.append(p) or value)
+    real_check = cli.check_case_folder
+
+    def no_warnings(*a, **kw):  # a long temp path would otherwise ask "Continue?" interactively
+        r = real_check(*a, **kw)
+        return SimpleNamespace(errors=r.errors, warnings=[], in_repo=r.in_repo)
+    monkeypatch.setattr(cli, "check_case_folder", no_warnings)
+    for v in _CRED_VARS:
+        monkeypatch.delenv(v, raising=False)
+    return prompts
+
+
+def test_run_asks_for_a_missing_key_and_saves_it(env, monkeypatch, memory_keyring):
+    tmp_path, ev, brief, cfg = env
+    key = "k" * 40
+    prompts = _ask(monkeypatch, key)
+    _anthropic_config(cfg)
+    used = []
+    _spy_factories(monkeypatch, lambda c: used.append(1) or _good_model())
+    res = CliRunner().invoke(app, ["run", "--config", str(cfg), "--case-dir", "cases/t 1", str(ev)],
+                             input="y\n")
+    assert res.exit_code == 0, res.output
+    assert len(prompts) == 1 and prompts[0].startswith("No API key found for Anthropic. Enter it now")
+    assert "press Enter to skip" in prompts[0]
+    assert "Save it securely in" in res.output and "[Y/n]" in res.output
+    assert memory_keyring.store[("dfir-agent", "anthropic")] == key
+    assert "no model credentials" not in res.stderr and used
+    case = tmp_path / "cases" / "t 1"
+    for p in case.rglob("*"):  # the key never reaches a case file
+        if p.is_file():
+            assert key.encode() not in p.read_bytes(), p
+
+
+def test_run_key_for_this_run_only(env, monkeypatch, memory_keyring):
+    tmp_path, ev, brief, cfg = env
+    key = "q" * 40
+    _ask(monkeypatch, key)
+    _anthropic_config(cfg)
+    used = []
+    _spy_factories(monkeypatch, lambda c: used.append(1) or _good_model())
+    res = CliRunner().invoke(app, ["run", "--config", str(cfg), "--case-dir", "cases/t 1", str(ev)],
+                             input="n\n")
+    assert res.exit_code == 0, res.output
+    assert memory_keyring.store == {} and used
+    assert "no model credentials" not in res.stderr
+    for p in (tmp_path / "cases" / "t 1").rglob("*"):
+        if p.is_file():
+            assert key.encode() not in p.read_bytes(), p
+
+
+def test_run_enter_skips_the_key(env, monkeypatch, memory_keyring):
+    tmp_path, ev, brief, cfg = env
+    prompts = _ask(monkeypatch, "")
+    _anthropic_config(cfg)
+    _spy_factories(monkeypatch, lambda c: pytest.fail("no model call without credentials"))
+    res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
+    assert res.exit_code == 0, res.output
+    assert len(prompts) == 1 and memory_keyring.store == {}
+    assert "no model credentials" in res.stderr
+
+
+@pytest.mark.parametrize("interactive,flag", [(False, []), (True, ["--no-prompt"])])
+def test_run_does_not_ask_without_a_terminal_or_with_no_prompt(env, monkeypatch, interactive, flag):
+    tmp_path, ev, brief, cfg = env
+    prompts = _ask(monkeypatch, "k" * 40, interactive=interactive)
+    _anthropic_config(cfg)
+    _spy_factories(monkeypatch, lambda c: pytest.fail("no model call without credentials"))
+    res = _run(cfg, *flag, "--case-dir", "cases/t 1", str(ev))
+    assert res.exit_code == 0, res.output
+    assert not prompts
+    assert "no model credentials" in res.stderr
+
+
+def test_run_does_not_ask_when_a_key_is_stored(env, monkeypatch):
+    from dfir.llm import keystore
+    tmp_path, ev, brief, cfg = env
+    prompts = _ask(monkeypatch, "")
+    keystore.set("anthropic", "k" * 40)
+    _anthropic_config(cfg)
+    _spy_factories(monkeypatch, lambda c: _good_model())
+    res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
+    assert res.exit_code == 0, res.output
+    assert not prompts and "no model credentials" not in res.stderr
+
+
 def test_rejected_credentials_are_said_plainly(env, monkeypatch):
     tmp_path, ev, brief, cfg = env
     for v in _CRED_VARS:

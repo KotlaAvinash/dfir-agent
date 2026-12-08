@@ -41,6 +41,8 @@ from dfir.intake.log_sources import (Hints, apply_log_sources, check_tz, check_y
 from dfir.intake.manifest import DISK_KINDS, Manifest, apply_os_routing, build_manifest
 from dfir.intake.probe import needs_probe, note_gave_up, probe_disk, record_probe
 from dfir.intake.register import write_member_lists, write_register
+from dfir import keys_cli
+from dfir.keys_cli import keys_app
 from dfir.logs.profiles import load_profiles
 from dfir.llm import credentials as model_credentials
 from dfir.llm.router import Router
@@ -52,7 +54,9 @@ from dfir.store.schema import open_agent_store, open_store
 from dfir.verify.deterministic import verify_findings
 
 app = typer.Typer(add_completion=False, no_args_is_help=True,
+                  pretty_exceptions_show_locals=False,  # a crash must never print a key held in a local
                   help="Autonomous DFIR agent: process evidence and write a cited report.")
+app.add_typer(keys_app, name="keys")
 
 
 def make_router(config_dir: Path) -> Router:
@@ -75,10 +79,22 @@ def _model_credentials_ok(config: Path, activity) -> bool:
         return True
     if not ok:
         _say("warning: no model credentials: the AI analysis stage will be skipped "
-             "(set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN; see README Install)")
+             "(run `dfir keys set`, or set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN; see README Install)")
         activity.event("analysis", "model_credentials_missing", _ACTOR, "model_credentials",
                        status="skipped", message=model_credentials.MISSING_EVENT_MESSAGE)
     return ok
+
+
+def _offer_api_key(config: Path) -> None:
+    """Interactive run with no model credentials at all: ask for the Anthropic key before anything
+    else happens (hidden input; saved to the credential store or kept in memory for this run)."""
+    try:
+        statuses = model_credentials.router_status(make_router(config))
+    except Exception:  # noqa: BLE001 - an unusable models.yaml is reported by the lead stage itself
+        return
+    if model_credentials.any_usable(statuses) or not any(s.provider == "anthropic" for s in statuses):
+        return
+    keys_cli.prompt_for_key("anthropic", _say)
 
 
 def _data_fingerprint(con, records: list[StepRecord], brief: str) -> str:
@@ -218,6 +234,9 @@ def run(
     log_year: Optional[List[str]] = typer.Option(
         None, "--log-year", help="SUBSTRING=YYYY: year for year-less timestamps of matching "
                                  "log sources (repeatable)."),
+    no_prompt: bool = typer.Option(
+        False, "--no-prompt", help="Do not ask for a missing model API key (the AI analysis stage "
+                                   "is then skipped with a warning)."),
 ) -> None:
     """Run the whole investigation for EVIDENCE and write <case folder>/07_reports/final/report.md."""
     from dfir import doctor as _doctor
@@ -242,6 +261,8 @@ def run(
         raise typer.Exit(1)
 
     interactive = _interactive()
+    if interactive and not no_prompt:
+        _offer_api_key(config)  # before intake: never ask hours into a run
     root = Path(cases_dir) if cases_dir is not None else default_cases_root(settings)
     if case_dir is not None:
         folder = Path(case_dir).expanduser().resolve()

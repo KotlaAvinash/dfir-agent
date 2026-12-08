@@ -9,8 +9,12 @@ from pathlib import Path
 from dfir import deps
 from dfir.deps import ToolCheck, fix_missing
 from dfir.settings import Settings, load_settings
+from dfir.toolreg.bundle import offline_archive_dir
+from dfir.toolreg.install import install_all, record_hayabusa
+from dfir.toolreg.registry import load_registry
+from dfir.toolreg.status import tool_status
 
-__all__ = ["ToolCheck", "check_tools", "python_version_ok", "run_doctor", "main"]
+__all__ = ["ToolCheck", "check_tools", "python_version_ok", "registry_lines", "run_doctor", "main"]
 
 
 def python_version_ok(v: tuple[int, int]) -> bool:
@@ -122,8 +126,61 @@ def default_config_dir() -> Path:
     return Path.cwd() / "config"
 
 
-def run_doctor(config_dir: Path | None = None, fix: bool = False) -> int:
-    """Print one line per dependency; return 1 if a required check fails (or config is unusable)."""
+# tool_status reason -> doctor tag
+_TAGS = {"ok": "OK", "missing": "MISSING", "not_installed": "MISSING", "bad_signature": "BAD-SIGNATURE",
+         "hash_mismatch": "HASH", "changed": "HASH", "runtime_missing": "RUNTIME",
+         "optional_absent": "OPTIONAL", "not_windows": "SKIP"}
+
+
+def registry_lines(settings: Settings) -> list[str]:
+    """One line per tool-registry entry, `[WARN] registry: ...` per user-entry problem and the
+    `dotnet` line. Advisory only: a registry tool never fails doctor (Dissect and the other
+    parsers are the fallback)."""
+    try:
+        reg = load_registry(settings)
+    except Exception as e:  # noqa: BLE001 - a broken built-in file: report it, keep going
+        return [f"[WARN] registry: cannot load the tool registry: {type(e).__name__}: {e}"]
+    lines = [f"[WARN] registry: {p}" for p in reg.problems]
+    for entry in reg.entries.values():
+        try:
+            st = tool_status(entry.name, settings)
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"[WARN] tool:{entry.name}: status failed: {type(e).__name__}: {e}")
+            continue
+        tag = _TAGS.get(st.reason, "WARN")
+        if entry.optional and st.reason == "not_installed":
+            tag = "OPTIONAL"
+        version = st.version or entry.version or ""
+        head = f"[{tag}] tool:{entry.name}" + (f" {version}" if version else "")
+        lines.append(head if tag == "OK" else f"{head}: {st.detail}")
+    try:
+        ok, detail = deps.dotnet_summary(settings)
+        lines.append(f"[{'OK' if ok else 'WARN'}] dotnet: {detail}")
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"[WARN] dotnet: cannot list the .NET runtimes: {type(e).__name__}: {e}")
+    return lines
+
+
+def _fix_tools(settings: Settings, offline: Path | None) -> list[str]:
+    """doctor --fix for the registry: record the Hayabusa that deps just installed, then install
+    every registry tool (from `offline` when given). One line per result; never raises."""
+    lines = []
+    hb = record_hayabusa(settings)
+    lines.append(f"[fix] hayabusa: {hb.action} {hb.detail}".rstrip())
+    offline_dir = offline_archive_dir(offline) if offline is not None else None
+    try:
+        results = install_all(settings, offline_dir=offline_dir)
+    except Exception as e:  # noqa: BLE001 - install_all never raises; belt and braces
+        return lines + [f"[fix] tools: install failed: {type(e).__name__}: {e}"]
+    for r in results:
+        lines.append(f"[fix] tool:{r.name}: {r.action} {r.detail}".rstrip())
+    return lines
+
+
+def run_doctor(config_dir: Path | None = None, fix: bool = False, offline: Path | None = None) -> int:
+    """Print one line per dependency and per registry tool; return 1 if a required check fails
+    (or config is unusable). Registry tools and .NET never fail doctor. With `fix`, install what is
+    missing (registry tools from `offline` when given), then re-check."""
     config_dir = Path(config_dir) if config_dir is not None else default_config_dir()
     settings_path = config_dir / "settings.yaml"
     if not settings_path.is_file():
@@ -135,13 +192,24 @@ def run_doctor(config_dir: Path | None = None, fix: bool = False) -> int:
         print(f"error: cannot load {settings_path}: {e}", file=sys.stderr)
         return 1
 
-    checks = fix_missing(settings, allow_install=True) if fix else check_tools(settings)
+    deps.register_registry_tools(settings)  # user entries too (never raises)
+    fix_lines: list[str] = []
+    if fix:
+        core = [d for d in deps.REGISTRY if not deps.is_registry_dependency(d.name)]
+        checks = fix_missing(settings, core, allow_install=True)
+        fix_lines = _fix_tools(settings, Path(offline) if offline is not None else None)
+    else:
+        checks = check_tools(settings)
     required = {d.name: d.required for d in deps.REGISTRY}
     failed_required = False
     for c in checks:
+        if deps.is_registry_dependency(c.name):
+            continue  # printed by the registry section, with its own tags
         print(f"[{'OK' if c.ok else 'FAIL'}] {c.name}: {c.detail}")
         if not c.ok and required.get(c.name, True):
             failed_required = True
+    for line in fix_lines + registry_lines(settings):  # advisory only: never fails doctor
+        print(line)
     for line in defender_lines(settings):  # advisory only: never fails doctor
         print(line)
     return 1 if failed_required else 0
@@ -150,9 +218,11 @@ def run_doctor(config_dir: Path | None = None, fix: bool = False) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="dfir.doctor", description="Check (and optionally install) dependencies")
     ap.add_argument("--fix", action="store_true", help="install anything missing, then re-check")
+    ap.add_argument("--offline", type=Path, default=None, metavar="DIR",
+                    help="with --fix: take tool archives from this folder (or expanded bundle), never download")
     ap.add_argument("--config", type=Path, default=None, help="config directory containing settings.yaml")
     args = ap.parse_args(argv)
-    return run_doctor(args.config, args.fix)
+    return run_doctor(args.config, args.fix, args.offline)
 
 
 if __name__ == "__main__":

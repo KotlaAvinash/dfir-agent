@@ -252,3 +252,27 @@ def test_tools_root_relative(tmp_path):
     absolute = tmp_path / "elsewhere"
     f.write_text(f"workers: 1\ntools_dir: '{absolute.as_posix()}'\n", encoding="utf-8")
     assert tools_root(load_settings(f)) == absolute
+
+
+def test_builtin_registry_files_tracked():
+    """Every shipped built-in registry file is in git (a `*.yaml` ignore rule must never swallow
+    them). Skipped outside a git checkout or without git."""
+    import shutil
+    import subprocess
+
+    from dfir.toolreg.registry import BUILTIN_DIR
+    repo = Path(__file__).resolve().parents[2]
+    git = shutil.which("git")
+    if git is None or not (repo / ".git").exists():
+        pytest.skip("not inside a git checkout, or git is unavailable")
+    try:
+        r = subprocess.run([git, "ls-files", "src/dfir/toolreg/builtin"], cwd=repo, capture_output=True,
+                           text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        pytest.skip(f"git unavailable: {e}")
+    if r.returncode != 0:
+        pytest.skip(f"git ls-files failed: {r.stderr.strip()}")
+    tracked = {Path(line).name for line in r.stdout.splitlines() if line.strip()}
+    shipped = {p.name for p in BUILTIN_DIR.glob("*.yaml")}
+    assert shipped, BUILTIN_DIR
+    assert shipped <= tracked, f"untracked built-in registry files: {sorted(shipped - tracked)}"

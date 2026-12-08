@@ -201,7 +201,11 @@ def test_doctor_exit_codes(env, monkeypatch):
     res = CliRunner().invoke(app, ["doctor", "--config", str(cfg)])
     assert res.exit_code == 1
     assert "[FAIL] hayabusa: not found" in res.stdout
-    monkeypatch.setattr(doctor, "fix_missing", lambda s, allow_install=False: list(ALL_OK) if allow_install else pytest.fail("doctor --fix must allow install"))
+    monkeypatch.setattr(doctor, "fix_missing", lambda s, deps=None, allow_install=False: list(ALL_OK) if allow_install else pytest.fail("doctor --fix must allow install"))
+    monkeypatch.setattr(doctor, "install_all", lambda s, **kw: [])  # registry tools: no downloads here
+    from dfir.toolreg.install import InstallResult
+    monkeypatch.setattr(doctor, "record_hayabusa",
+                        lambda s: InstallResult("hayabusa", False, "skipped", "not installed"))
     res = CliRunner().invoke(app, ["doctor", "--config", str(cfg), "--fix"])
     assert res.exit_code == 0, res.output
 

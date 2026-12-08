@@ -1236,9 +1236,146 @@ def doctor(
     config: Optional[Path] = typer.Option(
         None, "--config", help="Directory with settings.yaml (default: the repo's config/, else ./config)."),
     fix: bool = typer.Option(False, "--fix", help="Install anything missing, then re-check."),
+    offline: Optional[Path] = typer.Option(
+        None, "--offline", help="With --fix: take tool archives from this folder (or an expanded bundle)."),
 ) -> None:
     """Check external dependencies; exit 1 if a required one fails."""
-    raise typer.Exit(run_doctor(config, fix))
+    raise typer.Exit(run_doctor(config, fix, offline))
+
+
+tools_app = typer.Typer(add_completion=False, no_args_is_help=True,
+                        help="Analysis tools of the tool registry: install/update, list, offline bundle.")
+app.add_typer(tools_app, name="tools")
+
+
+def _tools_settings(config: Optional[Path]):
+    """Settings for a `dfir tools` command, or exit 2 with one line."""
+    from dfir import doctor as _doctor
+    folder = Path(config) if config is not None else _doctor.default_config_dir()
+    path = folder / "settings.yaml"
+    try:
+        return load_settings(path)
+    except Exception as e:  # noqa: BLE001 - missing or corrupt settings: one line, not a traceback
+        raise _fail(f"cannot load {path}: {' '.join(str(e).split()) or type(e).__name__}")
+
+
+def _names(tools: Optional[str]) -> Optional[list[str]]:
+    names = [n.strip() for n in (tools or "").split(",") if n.strip()]
+    return names or None
+
+
+def _tools_update(config, offline, names, with_optional, no_gui, adopt, sync_maps) -> int:
+    from dfir.toolreg import install as inst
+    from dfir.toolreg.bundle import offline_archive_dir
+    from dfir.toolreg.registry import load_registry, tools_root
+
+    settings = _tools_settings(config)
+    for problem in load_registry(settings).problems:
+        typer.echo(f"[WARN] registry: {problem}")
+    if adopt:
+        results = inst.adopt_existing(settings, names=names)
+    elif sync_maps:
+        results = inst.sync_maps(settings)
+    else:
+        reg_names = [n for n in names if n.lower() != "hayabusa"] if names else None
+        results = [] if names and not reg_names else inst.install_all(
+            settings, offline_dir=offline_archive_dir(offline) if offline is not None else None,
+            names=reg_names, with_optional=with_optional, include_gui=not no_gui)
+        if names is None or len(reg_names or []) != len(names):
+            results.append(inst.record_hayabusa(settings))
+    typer.echo(f"tools root: {tools_root(settings)}")
+    for r in results:
+        typer.echo(f"  {r.name:<24} {r.action:<9} {r.detail}")
+    wanted = {n.lower() for n in names} if names else None
+    bad = [r for r in results if r.action in ("failed", "rejected")
+           and (wanted is None or r.name.lower() in wanted)]
+    return 1 if bad else 0
+
+
+_OFFLINE_HELP = "Take archives from this folder (a folder of zips, or an expanded bundle); never download."
+
+
+@tools_app.command("update")
+def tools_update(
+    offline: Optional[Path] = typer.Option(None, "--offline", help=_OFFLINE_HELP),
+    tools: Optional[str] = typer.Option(None, "--tools", help="Only these tools (comma-separated; may name "
+                                                              "optional tools)."),
+    with_optional: bool = typer.Option(False, "--with-optional", help="Also optional tools and rule sets."),
+    no_gui: bool = typer.Option(False, "--no-gui", help="Skip GUI tools."),
+    adopt: bool = typer.Option(False, "--adopt", help="Record tools already extracted under the tools root "
+                                                      "(every .exe Authenticode-checked)."),
+    sync_maps: bool = typer.Option(False, "--sync-maps", help="Run --sync for EvtxECmd, SQLECmd and RECmd."),
+    config: Optional[Path] = typer.Option(None, "--config", help="Directory with settings.yaml."),
+) -> None:
+    """Install, verify and record the registry's tools; exit 1 if a requested tool failed."""
+    raise typer.Exit(_tools_update(config, offline, _names(tools), with_optional, no_gui, adopt, sync_maps))
+
+
+@tools_app.command("update-ez")
+def tools_update_ez(
+    offline: Optional[Path] = typer.Option(None, "--offline", help=_OFFLINE_HELP),
+    no_gui: bool = typer.Option(False, "--no-gui", help="Skip the EZ GUI tools."),
+    config: Optional[Path] = typer.Option(None, "--config", help="Directory with settings.yaml."),
+) -> None:
+    """Install or update every Eric Zimmerman tool (alias of `update --tools <all EZ tools>`)."""
+    from dfir.eztools import catalog
+    names = [t.name for t in catalog.TOOLS.values() if not (no_gui and t.kind == "gui")]
+    raise typer.Exit(_tools_update(config, offline, names, False, no_gui, False, False))
+
+
+@tools_app.command("list")
+def tools_list(
+    config: Optional[Path] = typer.Option(None, "--config", help="Directory with settings.yaml."),
+) -> None:
+    """Every registry tool: name, kind, version, status, agent/pipeline flags, origin."""
+    from dfir.toolreg.registry import load_registry
+    from dfir.toolreg.status import tool_status
+
+    settings = _tools_settings(config)
+    reg = load_registry(settings)
+    rows = []
+    for e in reg.entries.values():
+        try:
+            st = tool_status(e.name, settings)
+            state, version = st.reason, st.version or e.version or ""
+        except Exception as ex:  # noqa: BLE001
+            state, version = f"error: {type(ex).__name__}", e.version or ""
+        flags = ",".join(f for f, on in (("agent", e.agent), ("pipeline", e.pipeline)) if on) or "-"
+        rows.append((e.name, e.kind, version or "-", state, flags, e.origin))
+    header = ("name", "kind", "version", "status", "flags", "origin")
+    widths = [max(len(str(r[i])) for r in [header, *rows]) for i in range(len(header) - 1)]
+    for r in [header, *rows]:
+        typer.echo("  ".join(str(v).ljust(w) for v, w in zip(r, widths)) + "  " + str(r[-1]))
+    for problem in reg.problems:
+        typer.echo(f"[WARN] registry: {problem}")
+
+
+@tools_app.command("bundle")
+def tools_bundle(
+    out: Path = typer.Option(..., "--out", help="The bundle .zip to write (not inside the dfir checkout, "
+                                                "except its tools/ folder)."),
+    with_optional: bool = typer.Option(False, "--with-optional", help="Also optional tools and rule sets."),
+    no_wheels: bool = typer.Option(False, "--no-wheels", help="Leave out the Python wheels."),
+    config: Optional[Path] = typer.Option(None, "--config", help="Directory with settings.yaml."),
+) -> None:
+    """Build one offline bundle zip: tool archives, wheels and a manifest (for install.ps1 -Offline)."""
+    from dfir.toolreg.bundle import build_bundle, read_manifest
+
+    settings = _tools_settings(config)
+    try:
+        path = build_bundle(settings, out, with_optional=with_optional, wheels=not no_wheels)
+    except ValueError as e:
+        raise _fail(str(e))
+    m = read_manifest(path)
+    archives = m.get("archives") or {}
+    rebuilt = sum(1 for a in archives.values() if a.get("rebuilt"))
+    typer.echo(str(path))
+    _say(f"{len(archives)} archive(s) ({rebuilt} rebuilt from installed folders), "
+         f"{len(m.get('wheels') or {})} wheel(s)")
+    for x in m.get("missing") or []:
+        _say(f"  not bundled: {x.get('tool')}: {x.get('reason')}")
+    for p in m.get("problems") or []:
+        _say(f"  problem: {p}")
 
 
 @app.command("console")

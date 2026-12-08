@@ -213,6 +213,9 @@ def test_doctor_fix_installs(monkeypatch, tmp_path):
     dep = Dependency("thing", check=lambda s: ToolCheck("thing", state["ok"], "x"),
                      install=lambda s: state.update(ok=True))
     monkeypatch.setattr(deps, "REGISTRY", [dep])
+    from dfir.toolreg.install import InstallResult
+    monkeypatch.setattr(doctor, "install_all", lambda s, **kw: [])  # registry tools: no downloads here
+    monkeypatch.setattr(doctor, "record_hayabusa", lambda s: InstallResult("hayabusa", False, "skipped", "-"))
     assert doctor.run_doctor(cfg, fix=False) == 1 and state["ok"] is False
     assert doctor.run_doctor(cfg, fix=True) == 0 and state["ok"] is True
 
@@ -245,3 +248,52 @@ def test_rules_fingerprint_git(tmp_path):
 
 def test_rules_fingerprint_missing_dir(tmp_path):
     assert deps.rules_fingerprint(tmp_path / "nope") == "none"
+
+
+# ---- EZ tools milestone, task 3: yara-python, registry tools as dependencies
+
+def test_yara_python_pinned_everywhere():
+    root = Path(__file__).resolve().parents[1]
+    data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    pins = {re.split(r"[<>=!~\[ ;]", d, 1)[0].lower(): d for d in data["project"]["dependencies"]}
+    assert pins["yara-python"] == "yara-python>=4.5.4,<4.6" == deps.PINS["yara-python"]
+    lock = (root / "requirements.lock").read_text(encoding="utf-8").splitlines()
+    assert "yara-python==4.5.4" in lock
+    # the locked version satisfies the bound
+    assert (4, 5, 4) <= tuple(int(x) for x in "4.5.4".split(".")) < (4, 6)
+    dep = next(d for d in REGISTRY if d.name == "yara-python")
+    assert dep.required is True
+    seen = []
+    import subprocess
+    orig = deps.subprocess.run
+    try:
+        deps.subprocess.run = lambda argv, **kw: seen.append(argv) or subprocess.CompletedProcess(argv, 0, "", "")
+        dep.install(Settings(workers=1, tools={}))
+    finally:
+        deps.subprocess.run = orig
+    assert seen[0][-1] == "yara-python>=4.5.4,<4.6"
+
+
+def test_yara_python_check_imports_module(monkeypatch):
+    seen = []
+    monkeypatch.setattr(deps.importlib, "import_module", lambda m: seen.append(m))
+    dep = next(d for d in REGISTRY if d.name == "yara-python")
+    assert dep.check(Settings(workers=1, tools={})).ok is True and seen == ["yara"]
+
+
+def test_tool_dependency_checks_status_and_installs_through_install_tool(tmp_path, monkeypatch):
+    from dfir.toolreg import install, status
+    from dfir.toolreg.install import InstallResult
+    from dfir.toolreg.status import ToolStatus
+    dep = next(d for d in REGISTRY if d.name == "tool:PECmd")
+    s = Settings(workers=1, tools={}, tools_dir=tmp_path / "tools root")
+    monkeypatch.setattr(status, "tool_status", lambda name, settings: ToolStatus(
+        name, False, "runtime_missing", "needs .NET 10 runtime", None, "1", "", "", None))
+    c = dep.check(s)
+    assert c.name == "tool:PECmd" and c.ok is False and "needs .NET 10 runtime" in c.detail
+    seen = []
+    monkeypatch.setattr(install, "install_tool", lambda entry, root, **kw: seen.append((entry.name, root))
+                        or InstallResult(entry.name, False, "rejected", "bad signer"))
+    with pytest.raises(RuntimeError, match="rejected: bad signer"):
+        dep.install(s)
+    assert seen == [("PECmd", tmp_path / "tools root")]

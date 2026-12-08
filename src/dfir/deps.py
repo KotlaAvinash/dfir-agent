@@ -39,7 +39,9 @@ PINS = {
     "anthropic": "anthropic>=2.17,<3",
     "openai": "openai>=3.63,<4",
     "psutil": "psutil>=7.2.2,<8",
+    "yara-python": "yara-python>=4.5.4,<4.6",
 }
+TOOL_PREFIX = "tool:"   # registry tools appear as dependencies named tool:<name> (never required)
 
 
 @dataclass
@@ -291,14 +293,95 @@ def _rules_install(settings: Settings) -> None:
         raise RuntimeError(f"hayabusa update-rules failed (exit {r.returncode})")
 
 
+def is_registry_dependency(name: str) -> bool:
+    """A dependency that stands for the tool registry (tool:<name>, dotnet): never required."""
+    return name.startswith(TOOL_PREFIX) or name == "dotnet"
+
+
+def tool_dependency(name: str) -> Dependency:
+    """One registry tool as a dependency: checked through tool_status, installed through
+    install_tool. Not required: a missing tool falls back to Dissect / other parsers."""
+    def check(settings: Settings) -> ToolCheck:
+        from dfir.toolreg import status as st
+        s = st.tool_status(name, settings)
+        ok = s.available or s.reason in ("optional_absent", "not_windows")
+        detail = f"{s.version} {s.detail}".strip() if s.available else f"{s.reason}: {s.detail}"
+        return ToolCheck(TOOL_PREFIX + name, ok, detail)
+
+    def install(settings: Settings) -> None:
+        from dfir.toolreg import install as inst
+        from dfir.toolreg.registry import load_registry, tools_root
+        entry = load_registry(settings).get(name)
+        if entry is None:
+            raise RuntimeError(f"{name} is not in the tool registry")
+        r = inst.install_tool(entry, tools_root(settings))
+        if not r.ok:
+            raise RuntimeError(f"{r.action}: {r.detail}")
+
+    return Dependency(TOOL_PREFIX + name, check, install, required=False)
+
+
+def _majors(versions) -> str:
+    majors = {str(v).split(".")[0] for v in versions}
+    return ", ".join(sorted(majors, key=lambda m: (not m.isdigit(), int(m) if m.isdigit() else 0, m)))
+
+
+def dotnet_summary(settings: Settings) -> tuple[bool, str]:
+    """(nothing missing?, "installed: ...; tools need: ...; missing: ...") for the shared .NET
+    runtimes: what is installed, which majors the installed registry tools need (and which tools),
+    and, for each missing one, the exact winget command. Never installs anything."""
+    from dfir.toolreg import status as st
+    from dfir.toolreg.registry import load_registry
+    runtimes = st.dotnet_runtimes()
+    installed = "; ".join(f"{fw} {_majors(vs)}" for fw, vs in sorted(runtimes.items()) if vs)
+    needs: dict[tuple[str, int], list[str]] = {}
+    exes: dict[tuple[str, int], Path] = {}
+    for entry in load_registry(settings).of_kind("cli", "gui"):
+        try:
+            s = st.tool_status(entry.name, settings)
+            need = st.runtime_need(s.exe) if s.exe is not None else None
+        except Exception:  # noqa: BLE001 - one unreadable tool never breaks the summary
+            continue
+        if need is not None:
+            needs.setdefault(need, []).append(entry.name)
+            exes.setdefault(need, s.exe)
+    missing = []
+    for need, exe in sorted(exes.items()):
+        ok, detail = st.runtime_ok(exe, runtimes)
+        if not ok:
+            missing.append(f"{detail} (for {', '.join(needs[need])})")
+    need_text = "; ".join(f"{fw} {major} ({', '.join(names)})" for (fw, major), names in sorted(needs.items()))
+    return not missing, (f"installed: {installed or 'none (dotnet not found)'}; "
+                         f"tools need: {need_text or 'none'}; missing: {' | '.join(missing) or 'none'}")
+
+
+def _dotnet_check(settings: Settings) -> ToolCheck:
+    ok, detail = dotnet_summary(settings)
+    return ToolCheck("dotnet", ok, detail)
+
+
+def register_registry_tools(settings: Settings | None = None) -> None:
+    """(Re)register one `tool:<name>` dependency per tool-registry entry (built-ins, plus the
+    user's when `settings` names a user folder) and the `dotnet` runtime line. Never raises."""
+    try:
+        from dfir.toolreg.registry import load_registry
+        names = list(load_registry(settings).entries)
+    except Exception:  # noqa: BLE001 - a broken registry must not break the other checks
+        names = []
+    keep = [d for d in REGISTRY if not is_registry_dependency(d.name)]
+    REGISTRY[:] = keep + [tool_dependency(n) for n in names] + [
+        Dependency("dotnet", _dotnet_check, required=False)]
+
+
 def _register_builtins() -> None:
     register_dependency(Dependency("python", _python_check))
     for name, module in [("dissect", "dissect.target"), ("duckdb", "duckdb"), ("pyyaml", "yaml"),
                          ("typer", "typer"), ("anthropic", "anthropic"), ("openai", "openai"),
-                         ("psutil", "psutil")]:
+                         ("psutil", "psutil"), ("yara-python", "yara")]:
         register_dependency(_package_dep(name, module))
     register_dependency(Dependency("hayabusa", _hayabusa_check, _hayabusa_install))
     register_dependency(Dependency("hayabusa_rules", _rules_check, _rules_install))
+    register_registry_tools()
 
 
 _register_builtins()

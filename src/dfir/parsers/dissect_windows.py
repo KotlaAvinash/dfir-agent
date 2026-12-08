@@ -17,6 +17,7 @@ from dfir.activity import declare_file
 from dfir.intake.manifest import EvidenceItem
 from dfir.pipeline.base import StepContext, StepOutput, register
 from dfir.store.artifacts import copy_hashed, stat_times, write_index_part
+from dfir.timestamps import is_unset_timestamp
 
 _USER_KEYS = ("username", "user", "user_id", "ut_user", "requested_by_user")
 _REF_KEYS = ("record_id", "offset", "usn", "segment", "order", "index")
@@ -49,7 +50,10 @@ def _json_safe(v):
     return str(v)
 
 
-def _utc(dt: datetime) -> tuple[str, str]:
+def _utc(dt: datetime) -> tuple[str | None, str | None]:
+    """(ISO UTC, source zone); (None, None) for an unset timestamp (FILETIME 0, Unix epoch 0)."""
+    if is_unset_timestamp(dt):
+        return None, None
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc).isoformat(), "UTC"
     return dt.astimezone(timezone.utc).isoformat(), str(dt.tzinfo)
@@ -103,10 +107,11 @@ def record_to_row(rec: dict, plugin: str, evidence_id: str, host: str) -> dict:
             ts = datetime.fromisoformat(ts)
         except ValueError:
             ts = None
-    if not isinstance(ts, datetime):
-        ts = next((v for k, v in rec.items()
-                   if not k.startswith("_") and isinstance(v, datetime)), None)
+    if not isinstance(ts, datetime):  # the first set datetime field, else the first unset one
+        found = [v for k, v in rec.items() if not k.startswith("_") and isinstance(v, datetime)]
+        ts = next((v for v in found if not is_unset_timestamp(v)), found[0] if found else None)
     ts_utc, tz = _utc(ts) if ts is not None else (None, None)
+    ts_raw = ts.isoformat() if ts is not None and ts_utc is None else None  # "not set": kept as found
 
     user = _first(rec, _USER_KEYS)
     obj = _object_path(rec)
@@ -124,6 +129,8 @@ def record_to_row(rec: dict, plugin: str, evidence_id: str, host: str) -> dict:
             f"{k}={_json_safe(v)}" for k, v in shown[:_MAX_MSG_FIELDS])
     extra = {k: _json_safe(v) for k, v in rec.items()
              if not k.startswith("_") or k == "_source"}
+    if ts_raw is not None:
+        extra["ts_raw"] = ts_raw
     src = _source_file(rec)
     ref = ""
     for k in _REF_KEYS:

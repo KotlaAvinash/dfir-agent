@@ -2,7 +2,8 @@
 
 Run as a script through a per-test ``<Tool>.cmd`` launcher (``install_fake_ez``). It understands
 the EZ flags the steps pass (``-d``/``-f``, ``--csv``, ``--csvf``, ``-q``) and writes the canned
-CSVs of ``tests/fixtures/ez/<tool>/`` (``FAKE_EZ_TOOL``, default PECmd) into ``--csv``.
+CSVs of ``tests/fixtures/ez/<tool>/`` (``FAKE_EZ_TOOL``, default PECmd) into ``--csv``. With
+``--csvf x.csv``, only the canned files named ``x.csv`` / ``x_*.csv`` are written when there are any.
 
 ``FAKE_EZ_MODE``:
   ok            every canned CSV, exit 0
@@ -10,6 +11,7 @@ CSVs of ``tests/fixtures/ez/<tool>/`` (``FAKE_EZ_TOOL``, default PECmd) into ``-
   sleep         half of the first canned CSV (flushed), then sleep 600 s (killed on timeout)
   nocsv         no CSV at all, exit 0
   crash         no CSV, an error line on stderr, exit 3
+  error0        no CSV, "There was an error: ..." on the console, exit 0
   hostile       a CSV with a BOM, embedded newlines and quotes, a 1 MB field, invalid UTF-8 and
                 formula-looking values, exit 0
   dirty         the canned CSVs with a truncated last record and ANSI noise on the console, exit 0
@@ -75,6 +77,10 @@ def main(argv: list[str]) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     canned = sorted((FIXTURES / tool).glob("*.csv"), key=lambda p: (len(p.name), p.name))
     csvf = _opt(argv, "--csvf")
+    if csvf:  # a tool run several ways (MFTECmd: mft.csv, usnjrnl.csv): only the files of this --csvf
+        stem = Path(csvf).stem.lower()
+        mine = [c for c in canned if c.stem.lower() == stem or c.stem.lower().startswith(stem + "_")]
+        canned = mine or canned
     print(f"fake {tool} processing {src}")
     if mode == "nocsv":
         print("No files found")
@@ -82,6 +88,9 @@ def main(argv: list[str]) -> int:
     if mode == "crash":
         print("fatal: synthetic crash", file=sys.stderr)
         return 3
+    if mode == "error0":  # what AppCompatCacheParser does on a file that is not a hive
+        print(f"There was an error: {src} is not a Registry hive (bad signature)")
+        return 0
     if mode == "hostile":
         (out_dir / _out_name(canned[0], csvf)).write_bytes(_hostile_csv())
         return 0

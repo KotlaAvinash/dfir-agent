@@ -32,7 +32,8 @@ tools:
     family: filesystem
     agent: true
     run:
-      args: ["-f", "{input}", "--csv", "{out_dir}"]
+      # the pipeline step adds `-m <$MFT> --mno` for a $J (parent paths, no second $MFT CSV)
+      args: ["-f", "{input}", "--csv", "{out_dir}", "--csvf", "{name}.csv"]
       input_flag_mode: each_file
       inputs: ["$MFT", "$Extend/$J"]
     ez:
@@ -67,7 +68,9 @@ tools:
     family: execution
     agent: true
     run:
-      args: ["-f", "{input}", "--csv", "{out_dir}"]
+      # writes {name}_<Kind>.csv (ProgramEntries, UnassociatedFileEntries ...); -i: the file entries of
+      # each program too (AssociatedFileEntries)
+      args: ["-f", "{input}", "--csv", "{out_dir}", "--csvf", "{name}.csv", "-i"]
       input_flag_mode: file
       inputs: ["Windows/AppCompat/Programs/Amcache.hve"]
     ez:
@@ -106,7 +109,9 @@ tools:
       batch: {flag: --bn, kind: batch}
       recover: {flag: --recover, kind: bool}
     run:
-      args: ["-d", "{input_dir}", "--bn", "{exe_dir}/BatchExamples/DFIRBatch.reb", "--csv", "{out_dir}"]
+      # the pipeline step runs it once on the whole extraction, with --bn set to settings.ez_recmd_batch
+      args: ["-d", "{input_dir}", "--bn", "{exe_dir}/BatchExamples/DFIRBatch.reb", "--csv", "{out_dir}",
+             "--csvf", "{name}.csv"]
       input_flag_mode: dir
       inputs:
         - "Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}"

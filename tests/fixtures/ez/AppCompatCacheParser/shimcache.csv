@@ -1,0 +1,4 @@
+ControlSet,CacheEntryPosition,Path,LastModifiedTimeUTC,Executed,Duplicate,SourceFile,FromSlack
+1,0,C:\Users\alice\Downloads\tool.exe,2026-01-12 14:05:07,Yes,False,C:\Temp\synthetic\C\Windows\System32\config\SYSTEM,False
+1,1,C:\Windows\System32\notepad.exe,2025-10-01 00:00:00,NA,False,C:\Temp\synthetic\C\Windows\System32\config\SYSTEM,False
+2,0,C:\Users\alice\Downloads\tool.exe,2026-01-12 14:05:07,Yes,True,C:\Temp\synthetic\C\Windows\System32\config\SYSTEM,False

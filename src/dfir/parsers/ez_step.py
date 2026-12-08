@@ -42,6 +42,8 @@ _TRUNCATED = "…[truncated]"
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]"
                    r"|[\x00-\x08\x0b-\x1f\x7f]")
 _BRACES = re.compile(r"\{([^{}]*)\}")
+# what the EZ tools print when DoWork catches an exception (AppCompatCacheParser then exits 0)
+_EZ_ERROR = re.compile(r"\bThere was an error\b")
 # what an artifact key is called in a "not parsed" note
 _HUMAN = {"jumplist": "jump lists"}
 
@@ -401,7 +403,13 @@ class EzStep:
                         notes.extend(self.after_invocation(inv, counts))
                     except Exception:  # noqa: BLE001 - a note must never fail the step
                         pass
-                if res.timed_out:
+                if (res.returncode == 0 and not res.timed_out and res.error is None and not csvs
+                        and _EZ_ERROR.search(_tail(log, offset, n=10**6))):
+                    # an EZ tool that caught an exception (a hive that is not a hive) still exits 0
+                    failed += 1
+                    notes.append(f"{self.tool} reported an error on {inv.label} and wrote no CSV; "
+                                 f"log tail: {_tail(log, offset)}")
+                elif res.timed_out:
                     failed += 1
                     notes.append(f"{self.tool} timed out after {per:.0f}s on {inv.label}; "
                                  f"log tail: {_tail(log, offset)}")

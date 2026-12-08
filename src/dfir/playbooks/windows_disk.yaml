@@ -23,6 +23,26 @@ steps:
     parser: ez_pecmd
     needs: []
     after: [extract_triage]
+  - id: ez_evtxecmd   # the event logs dissect_evtx_extract copied
+    parser: ez_evtxecmd
+    needs: []
+    after: [dissect_evtx_extract]
+  - id: ez_mftecmd
+    parser: ez_mftecmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_amcacheparser
+    parser: ez_amcacheparser
+    needs: []
+    after: [extract_triage]
+  - id: ez_appcompatcacheparser
+    parser: ez_appcompatcacheparser
+    needs: []
+    after: [extract_triage]
+  - id: ez_recmd
+    parser: ez_recmd
+    needs: []
+    after: [extract_triage]
   - id: hayabusa
     parser: hayabusa
     needs: [dissect_evtx_extract]

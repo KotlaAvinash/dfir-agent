@@ -114,7 +114,9 @@ _GROUP_STEPS = ["dissect_evtx", "dissect_execution", "dissect_persistence", "dis
 def test_default_playbook_loads():
     pb = load_playbook("windows_disk")
     assert [s.id for s in pb.steps] == ["hash", "dissect_evtx_extract", "extract_triage", *_GROUP_STEPS,
-                                       "ez_pecmd", "hayabusa", "media_hash", "listing_check"]
+                                       "ez_pecmd", "ez_evtxecmd", "ez_mftecmd", "ez_amcacheparser",
+                                       "ez_appcompatcacheparser", "ez_recmd", "hayabusa", "media_hash",
+                                       "listing_check"]
     steps = {s.id: s for s in pb.steps}
     assert steps["hayabusa"].needs == ["dissect_evtx_extract"]
     ez = steps["ez_pecmd"]  # ordering only: a failed extraction still lets it fall back to Dissect
@@ -1324,17 +1326,18 @@ def test_ez_resume_key_error_is_empty(monkeypatch, tmp_path):
 def test_dissect_group_resume_key_includes_engine(tmp_path):
     from dfir.pipeline.playbooks import PlaybookStep
     item = EvidenceItem("E001", tmp_path / "img.E01")
-    params = {"group": "execution", "plugins": ["prefetch", "amcache.applications"]}
+    params = {"group": "execution", "plugins": ["prefetch", "amcache.applications", "browser.history"]}
     st = PlaybookStep(id="dissect_execution", parser="dissect_windows", params=params,
                       expanded_from="dissect_windows")
     settings = Settings(workers=1, tools={})
     base_key = "params:" + json.dumps(params, sort_keys=True)
     key = runner._resume_key(item, st, settings, {})
-    # the effective hand-over (engine ez AND the EZ step registered): amcache's step is not yet
-    assert key == base_key + "|engine:" + json.dumps({"prefetch": "ez_pecmd"}, sort_keys=True)
-    settings.artifact_engine = {**settings.artifact_engine, "prefetch": "both"}
+    # the effective hand-over (engine ez AND the EZ step registered): browser's step (ez_sqlecmd) is not yet
+    assert key == base_key + "|engine:" + json.dumps(
+        {"amcache.applications": "ez_amcacheparser", "prefetch": "ez_pecmd"}, sort_keys=True)
+    settings.artifact_engine = {**settings.artifact_engine, "prefetch": "both", "amcache": "both"}
     assert runner._resume_key(item, st, settings, {}) == base_key  # both: the group still runs it
-    settings.artifact_engine = {**settings.artifact_engine, "prefetch": "dissect"}
+    settings.artifact_engine = {**settings.artifact_engine, "prefetch": "dissect", "amcache": "dissect"}
     assert runner._resume_key(item, st, settings, {}) == base_key
     plain = PlaybookStep(id="dissect_accounts", parser="dissect_windows",
                          params={"group": "accounts", "plugins": ["users"]})
@@ -1343,18 +1346,18 @@ def test_dissect_group_resume_key_includes_engine(tmp_path):
 
 
 def test_dissect_group_resume_key_changes_when_an_ez_step_is_registered(tmp_path, monkeypatch):
-    # Important 2: a later task registering ez_amcacheparser hands amcache over: the group reruns
+    # Important 2: a later task registering ez_sqlecmd hands browser over: the group reruns
     from dfir.parsers import dissect_windows as dw
     from dfir.pipeline.playbooks import PlaybookStep
     item = EvidenceItem("E001", tmp_path / "img.E01")
     st = PlaybookStep(id="dissect_execution", parser="dissect_windows",
-                      params={"group": "execution", "plugins": ["prefetch", "amcache.applications"]})
+                      params={"group": "execution", "plugins": ["prefetch", "browser.history"]})
     settings = Settings(workers=1, tools={})
     before = runner._resume_key(item, st, settings, {})
-    monkeypatch.setattr(dw, "_ez_step_registered", lambda step: step in ("ez_pecmd", "ez_amcacheparser"))
+    monkeypatch.setattr(dw, "_ez_step_registered", lambda step: step in ("ez_pecmd", "ez_sqlecmd"))
     after = runner._resume_key(item, st, settings, {})
     assert after != before
-    assert after.endswith("|engine:" + json.dumps({"amcache.applications": "ez_amcacheparser",
+    assert after.endswith("|engine:" + json.dumps({"browser.history": "ez_sqlecmd",
                                                    "prefetch": "ez_pecmd"}, sort_keys=True))
 
 

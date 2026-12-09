@@ -15,6 +15,7 @@ The same content is available as Markdown:
 | [plans/2026-12-08-build-guide.md](plans/2026-12-08-build-guide.md) | Set up, run and rebuild the agent from scratch: prerequisites, install, first case, repository map, data contracts, how to extend |
 | [design/2026-12-08-architecture.md](design/2026-12-08-architecture.md) | Complete architecture: every phase, component, security and reliability model, roadmap |
 | [plans/2026-12-08-status-report.md](plans/2026-12-08-status-report.md) | What is done, missing or pending, per milestone and per phase |
+| [plans/2026-12-09-remaining-work-plan.md](plans/2026-12-09-remaining-work-plan.md) | **Everything still to do**, in order, with what "done" means for each item |
 | [plans/2026-12-08-handover.md](plans/2026-12-08-handover.md) | Working rules, decisions on record, known gaps |
 | `design/2026-12-04-*.md` | Original design documents: agent, agent team, console, case structure and log intelligence |
 | `plans/*.md` | Every milestone's implementation plan, plus audit and benchmark reports |

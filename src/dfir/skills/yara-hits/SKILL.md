@@ -54,7 +54,7 @@ true matches to presence and execution on the host.
 ## Steps
 1. The hits by rule, most severe first:
    `SELECT rule_id, severity, mitre, count(*) AS files FROM detections WHERE parser = 'yara_scan'
-    GROUP BY rule_id, severity, mitre ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, files;`
+    GROUP BY rule_id, severity, mitre ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, files DESC;`
 2. Each match with its file and evidence:
    `SELECT d.rule_id, d.severity, e.id AS event_id, e.object_path, e.extra->>'file_sha256' AS sha256,
     e.extra->'meta'->>'score' AS score, e.extra->'meta'->>'description' AS why, e.extra->>'extracted_path' AS file

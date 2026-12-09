@@ -61,11 +61,20 @@ traces (UserAssist, BAM) in the hives. Date them, and tie each one to a binary o
 6. For each command, check that the binary exists and ran: `amcache.*`, `shimcache`, `prefetch.run`, evtx 7045 / 4697.
 
 ## Using tool_run
-To read the autostart locations with a narrower batch, choose an `.reb` file from `BatchExamples`:
+To dump one key (with its subkeys and values) from a single hive, use `key`:
+`tool_run {"tool": "RECmd", "input_path": "02_extracted/<label>/C/Users/<user>/NTUSER.DAT", "options": {"key": "Software\\Microsoft\\Windows\\CurrentVersion\\Run"}}`
+Add `"value": "<value name>"` next to `key` to dump only one value.
+
+The RECmd option rules in tool_run:
+- `key`, or `key` with `value`, and no `batch`: RECmd dumps that key. The batch (`--bn`) is dropped.
+- `batch` together with `key` or `value`: refused.
+- `value` without `key`: refused.
+- None of these options: the pipeline's batch (`settings.ez_recmd_batch`) is used.
+
+The alternative is a narrower batch from `BatchExamples`, for example the autostart locations:
 `tool_run {"tool": "RECmd", "input_path": "02_extracted/<label>/C/Users/<user>/NTUSER.DAT", "options": {"batch": "RegistryASEPs.reb"}}`
-tool_run always passes a batch file: the pipeline's batch unless you choose one. RECmd's batch mode may ignore
-the `key` / `value` options. To dump one key, pick a batch that covers it, and check the output. Without `sql`,
-the hives are in `02_extracted/<label>/<drive>/Windows/System32/config/` and `.../Users/<user>/NTUSER.DAT`. The
+
+Without `sql`, the hives are in `02_extracted/<label>/<drive>/Windows/System32/config/` and `.../Users/<user>/NTUSER.DAT`. The
 outputs go to `06_analysis/tool_run/<NNNN>_recmd/`.
 
 ## What confirms

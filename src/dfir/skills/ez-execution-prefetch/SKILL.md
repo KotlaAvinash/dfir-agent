@@ -17,8 +17,9 @@ its first seconds.
   Windows 7 keeps only the last one. Earlier runs are counted in `RunCount` but have no time.
 - `RunCount` counts the runs while that `.pf` file existed. When a file is deleted, or rotated out
   (about 1024 files on Windows 8+, 128 on Windows 7), the count starts again.
-- `SourceCreated` (the `.pf` file's own creation time) is roughly the first run recorded in this file, minus
-  about ten seconds. It is not always the first run ever.
+- The `.pf` is written about ten seconds after the first run. The first run recorded in this file is
+  therefore ≈ `SourceCreated` (the `.pf` file's own creation time) minus ~10 seconds. It is not always the
+  first run ever (see `RunCount` above).
 - `FilesLoaded` and `Directories` list what the process touched in its first ~10 seconds. This is
   not everything it did.
 - Prefetch does **not** prove who ran the program, or that it succeeded or did anything harmful. Prefetch is
@@ -72,8 +73,9 @@ above. `evidence_register` gives the evidence id, and `step_results` tells you w
 ## What rules out
 - No `.pf` for the program on a workstation where other `.pf` files from that period exist, and the program
   is not excluded from prefetching. Wording: "no prefetch evidence of execution", not "did not run".
-- The only run time is before the file was created on disk (check `mft`). Re-check the timezone and clock
-  first.
+- A run time earlier than the current file's creation time (check `mft` and `usnjrnl` FileCreate) rules out
+  only **this file instance** for that run. Either a different file ran from that path earlier (it was
+  replaced or updated), or the file's times are a timestomp lead. Re-check the timezone and clock first.
 
 ## Pitfalls
 - `LastRun` is also the `ts_utc` of the `prefetch` row. Do not count it twice next to the `prefetch.run` rows.

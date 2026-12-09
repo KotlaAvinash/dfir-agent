@@ -3,16 +3,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from dfir.team.skills import SkillLibrary
+from test_skills_tools import TOOL_SKILLS  # the artifact and malware-analysis skills
 
 STARTER = {
     "qa-identification", "qa-preservation", "qa-examination", "qa-analysis",
     "qa-reporting", "hypothesis-testing", "reviewing-findings", "writing-findings",
-}
-# the artifact and malware-analysis skills (tests/team/test_skills_tools.py)
-TOOL_SKILLS = {
-    "ez-execution-prefetch", "ez-amcache-shimcache", "ez-shellbags", "ez-lnk-jumplists",
-    "ez-registry-persistence", "ez-mft-usn-timeline", "ez-srum", "ez-recycle-bin", "ez-browser-history",
-    "ez-windows-timeline", "capa-capabilities", "floss-strings", "yara-hits",
 }
 BUILTIN = STARTER | TOOL_SKILLS
 
@@ -31,7 +26,7 @@ def test_builtin_starter_set_loads():
     lib = SkillLibrary.load()
     assert set(lib.names()) == BUILTIN
     assert lib.problems == []
-    qa =lib.get("qa-examination")
+    qa = lib.get("qa-examination")
     assert qa is not None and qa.roles == ["quality_auditor"] and qa.source == "builtin"
     for name in STARTER:
         assert 30 <= len(lib.get(name).body.splitlines()) <= 80, name

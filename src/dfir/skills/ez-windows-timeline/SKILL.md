@@ -13,9 +13,10 @@ and what was copied to the clipboard. Use it where the database exists.
 ## What the artifact proves (and does not)
 - `ActivitiesCache.db` (`Users/<user>/AppData/Local/ConnectedDevicesPlatform/<id>/`) is the Windows Timeline
   store (Windows 10 1803+).
-- **It was removed in newer builds.** Microsoft stopped syncing it across devices in 2021, and Windows 11 has
-  no Timeline. Many newer systems have no database, or a stale one that stops at an upgrade. Absence on those
-  builds means nothing.
+- **It was removed in newer builds.** Microsoft stopped syncing it across devices in 2021, and the Timeline UI
+  is gone in Windows 11. `ActivitiesCache.db` may still exist there and be partly populated. On newer builds,
+  expect the database to be absent, sparse or stale (for example, stopping at an upgrade). Still run step 1 to
+  see what is there. Absence on those builds means nothing.
 - `Activity` rows:
   - `Executable` (app or AppId), `DisplayText` (often the document or page title) and `ContentInfo`;
   - `StartTime`, `EndTime` and `Duration`;
@@ -73,7 +74,8 @@ The output goes to `06_analysis/tool_run/<NNNN>_wxtcmd/`. Without `sql`, the dat
 - The database ends before the period under study (step 1). Say "not covered", not "no activity".
 
 ## Pitfalls
-- Do not expect a Timeline on Windows 11 or on recently upgraded systems.
+- On Windows 11 or recently upgraded systems, the database may be absent, sparse or stale. Run step 1
+  anyway, and state the period it covers before you rely on it.
 - Clipboard text can hold secrets. Cite the event id, and never quote a password or token from it.
 - `Duration` and `EndTime` can be empty for open activities. Use `StartTime` alone then.
 - `Executable` is sometimes an AppId or a package name, not a path. Look it up in `windows_timeline.package`.

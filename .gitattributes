@@ -1,0 +1,3 @@
+# Test fixtures are byte-exact sample tool output: never convert their line endings
+# (core.autocrlf would otherwise turn LF into CRLF on Windows checkouts and break tests).
+tests/fixtures/** -text

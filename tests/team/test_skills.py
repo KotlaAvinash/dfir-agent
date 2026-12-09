@@ -8,6 +8,13 @@ STARTER = {
     "qa-identification", "qa-preservation", "qa-examination", "qa-analysis",
     "qa-reporting", "hypothesis-testing", "reviewing-findings", "writing-findings",
 }
+# the artifact and malware-analysis skills (tests/team/test_skills_tools.py)
+TOOL_SKILLS = {
+    "ez-execution-prefetch", "ez-amcache-shimcache", "ez-shellbags", "ez-lnk-jumplists",
+    "ez-registry-persistence", "ez-mft-usn-timeline", "ez-srum", "ez-recycle-bin", "ez-browser-history",
+    "ez-windows-timeline", "capa-capabilities", "floss-strings", "yara-hits",
+}
+BUILTIN = STARTER | TOOL_SKILLS
 
 
 def _write(root: Path, folder: str, text: str) -> None:
@@ -22,9 +29,9 @@ def _skill_text(name: str, extra: str = "", desc: str = "A user skill.") -> str:
 
 def test_builtin_starter_set_loads():
     lib = SkillLibrary.load()
-    assert set(lib.names()) == STARTER
+    assert set(lib.names()) == BUILTIN
     assert lib.problems == []
-    qa = lib.get("qa-examination")
+    qa =lib.get("qa-examination")
     assert qa is not None and qa.roles == ["quality_auditor"] and qa.source == "builtin"
     for name in STARTER:
         assert 30 <= len(lib.get(name).body.splitlines()) <= 80, name
@@ -41,7 +48,7 @@ def test_user_skill_overrides_builtin(tmp_path):
     assert lib.get("writing-findings").description == "Mine."
     assert lib.get("writing-findings").source == "user"
     assert "extra-skill" in lib.names()
-    assert len(lib.names()) == len(STARTER) + 1
+    assert len(lib.names()) == len(BUILTIN) + 1
 
 
 def test_bad_frontmatter_recorded_not_raised(tmp_path):
@@ -52,7 +59,7 @@ def test_bad_frontmatter_recorded_not_raised(tmp_path):
     _write(tmp_path, "BadName", _skill_text("BadName"))
     lib = SkillLibrary.load(tmp_path)
     assert len(lib.problems) == 5
-    assert set(lib.names()) == STARTER
+    assert set(lib.names()) == BUILTIN
 
 
 def test_name_must_match_folder(tmp_path):

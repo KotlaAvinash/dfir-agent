@@ -5,6 +5,10 @@ loads everything into a per-case DuckDB, lets an LLM lead investigator query it 
 read-only toolbox, verifies every finding against the cited events, and writes a cited report.
 Evidence is only ever read.
 
+![System overview](docs/images/diagrams/01-system-overview.png)
+
+**Documentation:** [docs/project](docs/project/README.md) has a build-from-scratch guide, the complete architecture with diagrams, the status report and the handover. The same content is also available as one Word document, [DFIR-Agent-Project-Document.docx](docs/project/DFIR-Agent-Project-Document.docx).
+
 ## Analyst console (in development)
 
 The console lets the main analyst watch an autonomous case end to end. Processing is shown as

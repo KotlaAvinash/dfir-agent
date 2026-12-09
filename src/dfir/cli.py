@@ -377,11 +377,7 @@ def _run_locked(lock, the_case, run_id, evidence, case, brief_text, config, sett
 
 def _profiles_dir(config: Path) -> Path:
     """The log profiles folder the settings in ``config`` name (default: ``config/log_profiles``)."""
-    try:
-        d = load_settings(Path(config) / "settings.yaml").log_profiles_dir
-    except Exception:  # noqa: BLE001 - the caller reports an unusable settings file itself
-        d = None
-    return Path(d) if d else Path(config) / "log_profiles"
+    return qmod.profiles_dir(config)
 
 
 def _hint_flags(log_hint, log_tz, log_year, config: Path) -> Hints:
@@ -1257,20 +1253,14 @@ def answer(
 ) -> None:
     """Answer a question of a case. A run in progress picks the answer up; otherwise the next
     `dfir run` applies it (the source is parsed again once)."""
-    from dfir import doctor as _doctor
     folder = Path(case_dir).expanduser().resolve()
-    if not (folder / "case.json").is_file():
-        raise _fail(f"{folder} is not a case folder (no case.json)")
-    try:
-        the_case = Case.at(folder)
-        profiles = load_profiles(_profiles_dir(config if config is not None
-                                               else _doctor.default_config_dir()))
-        q = qmod.record_answer(the_case, qid, value, profiles, tz_alias=tz)
+    try:  # the same function the console's answer endpoint calls
+        q = qmod.answer_question(folder, qid, value, config_dir=config, tz_alias=tz)
     except qmod.AnswerError as e:
         raise _fail(str(e))
     except (ValueError, OSError) as e:  # LayoutError, unreadable folder
         raise _fail(f"{folder}: {e}")
-    shown = "[password given: not stored]" if q["kind"] == "archive" else q["answer"]
+    shown = qmod.shown_answer(q)
     # No custody line here: the run that applies the answer records answer_applied (with its
     # activity seq) in-process, so custody's hash chain keeps a single writer.
     typer.echo(f"{q['id']} answered: {shown}")

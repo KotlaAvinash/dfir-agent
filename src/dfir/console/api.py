@@ -1,8 +1,9 @@
 """The console's JSON API: routing and every endpoint, with no HTTP plumbing.
 
 ``Api.handle`` takes a parsed ``Request`` and returns a ``Response`` (or None for a non-API path).
-Nothing here writes inside a case folder; a case id from the URL is resolved only through
-``caseread.resolve_case``.
+A case id from the URL is resolved only through ``caseread.resolve_case``. The only write inside a
+case folder is an analyst answer (``POST .../questions/<id>/answer``), made by the same function as
+``dfir answer`` (``questions.answer_question``, under ``questions.lock``).
 """
 from __future__ import annotations
 
@@ -14,8 +15,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, unquote
 
+from dfir import questions as qmod
 from dfir.case import Case
-from dfir.console import caseread, db, derive, runs as runs_mod
+from dfir.console import caseread, coverage, db, derive, openin, runs as runs_mod
 from dfir.console.index import ActivityIndex, IndexCache
 from dfir.console.runs import RunManager, StartError
 
@@ -24,7 +26,11 @@ ACTIVITY_MAX_LIMIT = 1000
 TIMELINE_DEFAULT_PAGE_SIZE = 100
 TIMELINE_MAX_PAGE_SIZE = 500
 TRAIL_PAGE = 50
+DETECTIONS_DEFAULT_PAGE_SIZE = 100
+DETECTIONS_MAX_PAGE_SIZE = 500
 MAX_BODY = 1_000_000
+MAX_ANSWER = 4096
+_FALSE = ("false", "0", "no", "off")
 
 _MAX_INT = 2**62
 _MAX_FINDING_ID_LEN = 30
@@ -74,11 +80,53 @@ def _disposition(name: str) -> str:
     return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(name, safe="")}'
 
 
+def _json_body(req: Request) -> dict | Response:
+    if len(req.body) > MAX_BODY:
+        return _err(413, "request body too large")
+    try:
+        body = json.loads(req.body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return _err(400, "body must be JSON")
+    if not isinstance(body, dict):
+        return _err(400, "body must be a JSON object")
+    return body
+
+
+def default_settings(config: Path | None):
+    """The settings of ``dfir console --config`` (default: doctor's config dir), else built-in
+    defaults: the console works without a readable settings file."""
+    from types import SimpleNamespace
+
+    from dfir.eztools.catalog import DEFAULT_ARTIFACT_ENGINE
+    from dfir.settings import load_settings
+    try:
+        if config is None:
+            from dfir import doctor
+            config = doctor.default_config_dir()
+        return load_settings(Path(config) / "settings.yaml")
+    except Exception:  # noqa: BLE001
+        return SimpleNamespace(artifact_engine=dict(DEFAULT_ARTIFACT_ENGINE), dissect_plugin_groups={},
+                               tools_dir=None, user_tools_dir=None)
+
+
 class Api:
-    def __init__(self, root: Path, runs: RunManager, cache: IndexCache | None = None) -> None:
+    def __init__(self, root: Path, runs: RunManager, cache: IndexCache | None = None, *,
+                 settings=None) -> None:
         self.root = Path(root)
         self.runs = runs
         self._cache = cache or IndexCache()
+        self._settings = settings
+        self.launcher = openin._popen
+
+    @property
+    def config(self) -> Path | None:
+        return getattr(self.runs, "config", None)
+
+    @property
+    def settings(self):
+        if self._settings is None:
+            self._settings = default_settings(self.config)
+        return self._settings
 
     # -- public ----------------------------------------------------------------
     def stream_case(self, case_id: str) -> tuple[Path, ActivityIndex] | None:
@@ -90,9 +138,9 @@ class Api:
     def detail(self, case_dir: Path, case_id: str) -> dict:
         idx, records, run_id, run_ids, live = self._current(case_dir)
         run_recs = derive.run_records(records, run_id)
-        phases = derive.phase_states(run_recs, live)
-        agent_list = derive.agents(records, case_dir, run_id if live else None)
         manifest = caseread.read_manifest_items(case_dir)
+        phases = derive.phase_states(run_recs, live, manifest)
+        agent_list = derive.agents(records, case_dir, run_id if live else None)
         questions = caseread.read_questions(case_dir)
         findings_n, events_n = self._counts(case_dir, records, run_recs, live)
         status = derive.run_status(run_recs, live, runs_mod.lock_supported())
@@ -117,6 +165,7 @@ class Api:
             "last_seq": idx.last_seq(),
             "open_questions": caseread.open_question_count(questions),
             "case_dir": str(Path(case_dir).resolve()),
+            "analysis": derive.analysis_status(run_recs),
         }
 
     def handle(self, req: Request) -> Response | None:
@@ -161,8 +210,14 @@ class Api:
             get = lambda: Response(200, self.detail(case_dir, case_id))  # noqa: E731
         elif n == 1 and name == "stop":
             return self._stop(case_dir) if method == "POST" else _err(405, "method not allowed")
+        elif n == 1 and name == "open":
+            return self._open(case_dir, req) if method == "POST" else _err(405, "method not allowed")
+        elif n == 3 and name == "questions" and rest[2] == "answer":
+            return self._answer(case_dir, rest[1], req) if method == "POST" else _err(405, "method not allowed")
         elif n == 1 and name in self._SIMPLE:
             get = lambda: getattr(self, self._SIMPLE[name])(case_dir, q)  # noqa: E731
+        elif n == 2 and name == "timeline" and rest[1] == "facets":
+            get = lambda: self._facets(case_dir)  # noqa: E731
         elif n == 2 and name == "findings":
             get = lambda: self._finding_detail(case_dir, rest[1])  # noqa: E731
         elif n == 2 and name == "phase-logs":
@@ -178,7 +233,7 @@ class Api:
     _SIMPLE = {
         "activity": "_activity", "evidence": "_evidence", "steps": "_steps", "agents": "_agents",
         "findings": "_findings", "timeline": "_timeline", "custody": "_custody",
-        "questions": "_questions", "files": "_files",
+        "questions": "_questions", "files": "_files", "coverage": "_coverage", "detections": "_detections",
     }
 
     # -- case list and creation --------------------------------------------------
@@ -190,18 +245,13 @@ class Api:
             except Exception:  # one unreadable case must not fail the whole list
                 continue
             out.append({k: d[k] for k in ("id", "status", "phase", "started", "evidence_count",
-                                          "finding_count", "event_count")})
+                                          "finding_count", "event_count", "analysis")})
         return Response(200, out)
 
     def _create(self, req: Request) -> Response:
-        if len(req.body) > MAX_BODY:
-            return _err(413, "request body too large")
-        try:
-            body = json.loads(req.body.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            return _err(400, "body must be JSON")
-        if not isinstance(body, dict):
-            return _err(400, "body must be a JSON object")
+        body = _json_body(req)
+        if isinstance(body, Response):
+            return body
         case = body.get("case")
         try:
             if not isinstance(case, str):
@@ -303,15 +353,80 @@ class Api:
         return Response(200, page)
 
     def _evidence(self, case_dir: Path, q: dict) -> Response:
-        return Response(200, caseread.read_manifest_items(case_dir))
+        return Response(200, derive.evidence_items(caseread.read_manifest_items(case_dir),
+                                                   self._step_list(case_dir)))
 
     def _latest_run_records(self, case_dir: Path) -> tuple[ActivityIndex, list[dict], str | None, bool]:
         idx, records, run_id, _run_ids, live = self._current(case_dir)
         return idx, records, run_id, live
 
-    def _steps(self, case_dir: Path, q: dict) -> Response:
+    def _step_list(self, case_dir: Path) -> list[dict]:
         _idx, records, run_id, live = self._latest_run_records(case_dir)
-        return Response(200, derive.steps(derive.run_records(records, run_id), case_dir, live))
+        return derive.steps(derive.run_records(records, run_id), case_dir, live, settings=self.settings)
+
+    def _steps(self, case_dir: Path, q: dict) -> Response:
+        return Response(200, self._step_list(case_dir))
+
+    def _coverage(self, case_dir: Path, q: dict) -> Response:
+        return Response(200, coverage.coverage(case_dir, caseread.read_manifest_items(case_dir),
+                                               self._step_list(case_dir), self.settings))
+
+    def _db_call(self, case_dir: Path, fn) -> Response:
+        """Run a DB read behind the busy gate: 503 while a run holds the case or the DB is unreadable."""
+        if self._has_db(case_dir) and not self._db_usable(case_dir):
+            return _err(503, BUSY_DETAIL)
+        try:
+            return Response(200, fn())
+        except db.BadParam as exc:
+            return _err(400, str(exc))
+        except db.DbBusy:
+            return _err(503, BUSY_DETAIL)
+        except duckdb.Error as exc:
+            return _err(503, f"{UNREADABLE_DETAIL}{db.short_reason(exc)}")
+
+    def _facets(self, case_dir: Path) -> Response:
+        return self._db_call(case_dir, lambda: db.facets(case_dir))
+
+    def _detections(self, case_dir: Path, q: dict) -> Response:
+        page_size = _int_param(q.get("page_size"), DETECTIONS_DEFAULT_PAGE_SIZE, 1, DETECTIONS_MAX_PAGE_SIZE)
+        page = _int_param(q.get("page"), 1, 1, _PAGE_OFFSET_CAP // page_size + 1)
+        return self._db_call(case_dir, lambda: db.detections(case_dir, parser=q.get("parser"), page=page,
+                                                             page_size=page_size))
+
+    def _open(self, case_dir: Path, req: Request) -> Response:
+        body = _json_body(req)
+        if isinstance(body, Response):
+            return body
+        tool, path = body.get("tool"), body.get("path")
+        if not isinstance(tool, str) or not isinstance(path, str):
+            return _err(400, "tool and path must be text")
+        try:
+            openin.open_in(case_dir, tool, path, self.settings, launcher=self.launcher)
+        except openin.OpenError as exc:
+            return _err(exc.status, exc.detail)
+        return Response(200, {"ok": True})
+
+    def _answer(self, case_dir: Path, qid: str, req: Request) -> Response:
+        if not qmod.QID_RE.fullmatch(qid or ""):
+            return _err(400, "invalid question id")
+        body = _json_body(req)
+        if isinstance(body, Response):
+            return body
+        value = body.get("value")
+        if not isinstance(value, str):
+            return _err(400, "value must be text")
+        if len(value) > MAX_ANSWER or "\x00" in value:
+            return _err(400, "value is too long or contains a NUL")
+        try:
+            q = qmod.answer_question(case_dir, qid, value, config_dir=self.config)
+        except qmod.UnknownQuestion:
+            return _err(404, "question not found")
+        except qmod.AnswerError as exc:  # (an archive answer is never validated, so never echoed)
+            return _err(400, str(exc))
+        except (ValueError, OSError) as exc:
+            return _err(409, f"the case folder cannot be written: {type(exc).__name__}")
+        return Response(200, {"ok": True, "id": q.get("id"), "kind": q.get("kind"),
+                              "answer": qmod.shown_answer(q), "status": q.get("status")})
 
     def _agent_list(self, case_dir: Path) -> list[dict]:
         _idx, records, run_id, live = self._latest_run_records(case_dir)
@@ -369,19 +484,11 @@ class Api:
     def _timeline(self, case_dir: Path, q: dict) -> Response:
         page_size = _int_param(q.get("page_size"), TIMELINE_DEFAULT_PAGE_SIZE, 1, TIMELINE_MAX_PAGE_SIZE)
         page = _int_param(q.get("page"), 1, 1, _PAGE_OFFSET_CAP // page_size + 1)
-        if self._has_db(case_dir) and not self._db_usable(case_dir):
-            return _err(503, BUSY_DETAIL)
-        try:
-            out = db.timeline(case_dir, from_=q.get("from"), to=q.get("to"), host=q.get("host"),
-                              user=q.get("user"), artifact=q.get("artifact"), q=q.get("q"),
-                              page=page, page_size=page_size)
-        except db.BadParam as exc:
-            return _err(400, str(exc))
-        except db.DbBusy:
-            return _err(503, BUSY_DETAIL)
-        except duckdb.Error as exc:
-            return _err(503, f"{UNREADABLE_DETAIL}{db.short_reason(exc)}")
-        return Response(200, out)
+        has_ts = (q.get("has_ts") or "").strip().lower() not in _FALSE
+        return self._db_call(case_dir, lambda: db.timeline(
+            case_dir, from_=q.get("from"), to=q.get("to"), host=q.get("host"), user=q.get("user"),
+            artifact=q.get("artifact"), q=q.get("q"), family=q.get("family"), parser=q.get("parser"),
+            has_ts=has_ts, page=page, page_size=page_size))
 
     def _custody(self, case_dir: Path, q: dict) -> Response:
         idx = self._cache.get(case_dir)

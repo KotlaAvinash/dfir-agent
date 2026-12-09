@@ -47,6 +47,13 @@ class AnswerError(ValueError):
     """The answer cannot be recorded (unknown id, bad value)."""
 
 
+class UnknownQuestion(AnswerError):
+    """No answerable question has this id."""
+
+
+QID_RE = re.compile(r"Q[1-9][0-9]{0,8}")
+
+
 @dataclass
 class Applied:
     evidence_id: str
@@ -398,7 +405,7 @@ def record_answer(case: Case, qid: str, value: str, profiles: Profiles, *, tz_al
         state = load_state(case)
         q = next((x for x in state["questions"] if x.get("id") == qid), None)
         if q is None or q.get("kind") == "summary":
-            raise AnswerError(f"unknown question {qid!r}")
+            raise UnknownQuestion(f"unknown question {qid!r}")
         kind = q["kind"]
         if tz_alias and kind != "timezone":
             raise AnswerError(f"{qid} is a {kind} question, not a timezone question")
@@ -437,6 +444,38 @@ def record_answer(case: Case, qid: str, value: str, profiles: Profiles, *, tz_al
         _save(case, state)
     write_questions_md(case)
     return dict(q)
+
+
+def profiles_dir(config: Path) -> Path:
+    """The log profiles folder the settings in ``config`` name (default: ``config/log_profiles``)."""
+    try:
+        from dfir.settings import load_settings
+        d = load_settings(Path(config) / "settings.yaml").log_profiles_dir
+    except Exception:  # noqa: BLE001 - the caller reports an unusable settings file itself
+        d = None
+    return Path(d) if d else Path(config) / "log_profiles"
+
+
+def answer_question(case_dir: Path, qid: str, value: str, *, config_dir: Path | None = None,
+                    tz_alias: bool = False) -> dict:
+    """The one answer path of ``dfir answer`` and the console: check the case folder, load the log
+    profiles of ``config_dir`` (default: doctor's config dir) and ``record_answer`` under
+    ``questions.lock``. Raises AnswerError (UnknownQuestion for an unknown id); ValueError/OSError
+    for an unusable case folder. A run in progress picks the answer up (``AnswerWatcher``)."""
+    folder = Path(case_dir).expanduser().resolve()
+    if not (folder / "case.json").is_file():
+        raise AnswerError(f"{folder} is not a case folder (no case.json)")
+    if config_dir is None:
+        from dfir import doctor
+        config_dir = doctor.default_config_dir()
+    the_case = Case.at(folder)
+    profiles = load_profiles(profiles_dir(config_dir))
+    return record_answer(the_case, qid, value, profiles, tz_alias=tz_alias)
+
+
+def shown_answer(q: dict) -> str:
+    """The answer as it may be displayed: never an archive password."""
+    return _PW_DONE if q.get("kind") == "archive" else str(q.get("answer"))
 
 
 # ---- secrets (archive passwords) --------------------------------------------------------------

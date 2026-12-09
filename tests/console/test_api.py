@@ -59,11 +59,12 @@ def check_keys(obj, required, optional=()):
     assert set(required) <= keys(obj) <= set(required) | set(optional), keys(obj) ^ set(required)
 
 
-SUMMARY = {"id", "status", "phase", "started", "evidence_count", "finding_count", "event_count"}
+SUMMARY = {"id", "status", "phase", "started", "evidence_count", "finding_count", "event_count", "analysis"}
 DETAIL = SUMMARY | {"run_id", "runs", "has_activity_log", "elapsed_s", "brief", "phases", "agents_active",
                     "tools_running", "last_seq", "open_questions", "case_dir"}
 STEP = {"step_id", "action_id", "tool", "tool_version", "action", "evidence_id", "status", "rows",
-        "elapsed_s", "timeout_s", "command", "outputs", "log_path", "log_tail", "error", "worker_slot"}
+        "elapsed_s", "timeout_s", "command", "outputs", "log_path", "log_tail", "error", "worker_slot",
+        "family", "tool_name", "raw_files", "log", "notes"}
 AGENT = {"name", "role", "model", "status", "run_id", "current_action", "steps_used", "step_budget", "log_path"}
 TRAIL = {"index", "ts", "step", "kind", "text", "tool", "args", "is_error"}
 FINDING = {"id", "title", "severity", "status", "agent", "mitre", "event_ids", "summary", "reason",

@@ -44,7 +44,7 @@ def env(tmp_path, monkeypatch):
     cfg = _config(tmp_path / "config", tmp_path / "tools" / "hayabusa.exe")
     monkeypatch.setattr(runner, "load_playbook",
                         lambda name, **kw: Playbook(name, [PlaybookStep("ok", "ok_parser")]))
-    monkeypatch.setattr(cli, "fix_missing", lambda settings: list(ALL_OK))
+    monkeypatch.setattr(cli, "fix_missing", lambda settings, deps=None: list(ALL_OK))
     monkeypatch.setattr(cli, "probe_disk", lambda item, timeout_s: ProbeResult("WS01", "windows", ["NtfsFilesystem"], None))
     return tmp_path, ev, brief, cfg
 
@@ -112,11 +112,46 @@ def test_missing_evidence_exit_2(env):
 
 def test_missing_dependency_becomes_limitation(env, monkeypatch):
     tmp_path, ev, brief, cfg = env
-    monkeypatch.setattr(cli, "fix_missing", lambda s: ALL_OK + [ToolCheck("hayabusa", False, "not found")])
+    monkeypatch.setattr(cli, "fix_missing", lambda s, deps=None: ALL_OK + [ToolCheck("hayabusa", False, "not found")])
     _router(monkeypatch, {"fake": lambda c: _good_model()})
     res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
     assert res.exit_code == 0, res.output
     assert "missing dependency hayabusa: not found" in _report(tmp_path).split("## Limitations", 1)[1]
+
+
+def test_run_skips_registry_tools_in_deps_and_names_fallbacks(env, monkeypatch):
+    """Registry tools and .NET are not run dependencies: no `[deps] tool:X: FAIL` line and no
+    limitation; one advisory line names the pipeline tools that fall back to Dissect."""
+    tmp_path, ev, brief, cfg = env
+    from dfir import deps
+    seen = {}
+
+    def fake_fix(settings, dependencies=None):
+        seen["names"] = [d.name for d in dependencies]
+        return ALL_OK + [ToolCheck("tool:PECmd", False, "not_installed: x"), ToolCheck("dotnet", False, "y")]
+    monkeypatch.setattr(cli, "fix_missing", fake_fix)
+    monkeypatch.setattr(deps, "missing_pipeline_tools", lambda s: ["PECmd", "WxTCmd"])
+    _router(monkeypatch, {"fake": lambda c: _good_model()})
+    res = _run(cfg, "--case-dir", "cases/t 1", str(ev))
+    assert res.exit_code == 0, res.output
+    assert seen["names"] and not any(n.startswith("tool:") or n == "dotnet" for n in seen["names"])
+    assert "yara-python" in seen["names"] and "hayabusa" in seen["names"]
+    assert "tool:PECmd" not in res.stderr and "FAIL" not in res.stderr
+    advisory = [ln for ln in res.stderr.splitlines() if "falling back to Dissect" in ln]
+    assert len(advisory) == 1 and "PECmd, WxTCmd" in advisory[0]
+    lims = _report(tmp_path).split("## Limitations", 1)[1]
+    assert "PECmd" not in lims and "dotnet" not in lims
+
+
+def test_missing_pipeline_tools_lists_ez_steps_and_pipeline_entries(tmp_path, monkeypatch):
+    from dfir import deps
+    from dfir.settings import Settings
+    from dfir.toolreg import status
+    status.clear_caches()
+    s = Settings(workers=1, tools={}, tools_dir=tmp_path / "empty tools root")
+    names = deps.missing_pipeline_tools(s)
+    assert "PECmd" in names and "EvtxECmd" in names           # EZ parser steps
+    assert "TimelineExplorer" not in names and "capa" not in names  # GUI / agent-only tools
 
 
 def test_stage_exception_still_writes_report(env, monkeypatch):
@@ -201,7 +236,11 @@ def test_doctor_exit_codes(env, monkeypatch):
     res = CliRunner().invoke(app, ["doctor", "--config", str(cfg)])
     assert res.exit_code == 1
     assert "[FAIL] hayabusa: not found" in res.stdout
-    monkeypatch.setattr(doctor, "fix_missing", lambda s, allow_install=False: list(ALL_OK) if allow_install else pytest.fail("doctor --fix must allow install"))
+    monkeypatch.setattr(doctor, "fix_missing", lambda s, deps=None, allow_install=False: list(ALL_OK) if allow_install else pytest.fail("doctor --fix must allow install"))
+    monkeypatch.setattr(doctor, "install_all", lambda s, **kw: [])  # registry tools: no downloads here
+    from dfir.toolreg.install import InstallResult
+    monkeypatch.setattr(doctor, "record_hayabusa",
+                        lambda s: InstallResult("hayabusa", False, "skipped", "not installed"))
     res = CliRunner().invoke(app, ["doctor", "--config", str(cfg), "--fix"])
     assert res.exit_code == 0, res.output
 

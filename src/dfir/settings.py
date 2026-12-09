@@ -5,14 +5,16 @@ from pathlib import Path
 
 import yaml
 
+from dfir.eztools.catalog import DEFAULT_ARTIFACT_ENGINE, check_artifact_engine
+
 
 DEFAULT_TRIAGE_TARGETS = [
-    "Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}",
-    "Windows/AppCompat/Programs/Amcache.hve",
-    "Users/*/NTUSER.DAT",
-    "Users/*/AppData/Local/Microsoft/Windows/UsrClass.dat",
+    "Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}{,.LOG1,.LOG2}",
+    "Windows/AppCompat/Programs/{Amcache.hve,Amcache.hve.LOG1,Amcache.hve.LOG2,RecentFileCache.bcf}",
+    "Users/*/{NTUSER.DAT,NTUSER.DAT.LOG1,NTUSER.DAT.LOG2}",
+    "Users/*/AppData/Local/Microsoft/Windows/{UsrClass.dat,UsrClass.dat.LOG1,UsrClass.dat.LOG2}",
     "Windows/Prefetch/*.pf",
-    "Windows/System32/sru/SRUDB.dat",
+    "Windows/System32/sru/*",
     "$MFT",
     "Users/*/AppData/Roaming/Microsoft/Windows/Recent/*.lnk",
     "Users/*/AppData/Roaming/Microsoft/Windows/Recent/AutomaticDestinations/*",
@@ -23,6 +25,10 @@ DEFAULT_TRIAGE_TARGETS = [
     "Users/*/AppData/Roaming/Mozilla/Firefox/Profiles/*/places.sqlite",
     "Users/*/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt",
     "Windows/System32/wbem/Repository/*",
+    "$LogFile",
+    "$Extend/$UsnJrnl:$J",  # a named stream: written sparse to <drive>/$Extend/$J (MFTECmd's input)
+    "$Recycle.Bin/*/$I*",
+    "Users/*/AppData/Local/ConnectedDevicesPlatform/*/{ActivitiesCache.db,ActivitiesCache.db-wal}",
 ]
 
 DEFAULT_LINUX_TRIAGE_TARGETS = [
@@ -150,6 +156,7 @@ DEFAULT_ARTIFACT_CATEGORIES = {
     "mft": "filesystem", "usnjrnl": "filesystem", "lnk": "filesystem", "jumplist": "filesystem",
     "recyclebin": "filesystem",
     "browser": "browser", "registry": "registry",
+    "windows_timeline": "execution", "sqlite": "browser", "yara": "edr", "capa": "edr",
     "shellbags": "filesystem", "userassist": "execution", "recentfilecache": "execution",
     "mru": "registry", "defender": "edr", "sru": "execution",
     "sru.network_data": "network", "sru.network_connectivity": "network",
@@ -199,7 +206,7 @@ class Settings:
     linux_triage_targets: list[str] = field(
         default_factory=lambda: list(DEFAULT_LINUX_TRIAGE_TARGETS))
     extract_max_bytes: dict[str, int] = field(
-        default_factory=lambda: {"$MFT": 4294967296, "*": 2147483648})
+        default_factory=lambda: {"$MFT": 4294967296, "$J": 4294967296, "*": 2147483648})
     log_json_array_max_bytes: int = 268435456
     archive_max_total_bytes: int = 21474836480
     archive_max_files: int = 200000
@@ -214,13 +221,37 @@ class Settings:
     reverify_evidence: str = "auto"  # auto: re-hash all evidence at the end of the run; off: skip
     agent_mode: str = "single"  # single: one lead agent; team: debating team of roles (dfir.team)
     team: dict = field(default_factory=dict)  # raw team settings, parsed by dfir.team.config.TeamSettings
+    tools_dir: Path | None = None  # registry tool installs; None = tools/ in the dfir checkout
+    user_tools_dir: Path | None = None  # user tool entries (config/tools); None = built-ins only
+    artifact_engine: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_ARTIFACT_ENGINE))
+    ez_recmd_batch: str = "DFIRBatch.reb"  # file name in RECmd's BatchExamples folder
+    tool_run_timeout_s: int = 600  # per agent tool_run call
+    yara_rule_sets: list[str] = field(default_factory=lambda: ["yara-forge-core"])  # registry rules entries
+    yara_max_file_bytes: int = 268435456  # larger files are not YARA-scanned
+    # derived by load_settings from the tool registry's `pipeline: true` entries ({slug: [name]}):
+    # the playbook's registry_tool step expands into one tool_<slug> step per entry
+    registry_pipeline_tools: dict[str, list[str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.dissect_plugin_groups = check_plugin_groups(self.dissect_plugin_groups)
         self.linux_plugin_groups = check_plugin_groups(self.linux_plugin_groups, "linux_plugin_groups")
         self.memory_plugin_groups = check_plugin_groups(self.memory_plugin_groups, "memory_plugin_groups")
+        self.registry_pipeline_tools = check_plugin_groups(self.registry_pipeline_tools,
+                                                           "registry_pipeline_tools")
         self.agent_db_memory_limit = check_memory_limit(self.agent_db_memory_limit, "agent_db_memory_limit")
         self.loader_memory_limit = check_memory_limit(self.loader_memory_limit, "loader_memory_limit")
+        self.artifact_engine = check_artifact_engine(self.artifact_engine)
+        b = self.ez_recmd_batch
+        if not isinstance(b, str) or b in ("", ".", "..") or any(c in b for c in "/\\:\0"):
+            raise ValueError(f"settings: ez_recmd_batch must be a bare file name (a batch file in RECmd's "
+                             f"BatchExamples folder), not {b!r}")
+        for fname in ("tool_run_timeout_s", "yara_max_file_bytes"):
+            v = getattr(self, fname)
+            if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                raise ValueError(f"settings: {fname} must be a positive integer, not {v!r}")
+        if not isinstance(self.yara_rule_sets, list) or not all(
+                isinstance(n, str) and n.strip() for n in self.yara_rule_sets):
+            raise ValueError("settings: yara_rule_sets must be a list of rule-set names")
 
     def llm_model_defaults(self) -> dict:
         """Per-model config defaults handed to the model factories (entries in models.yaml win)."""
@@ -252,6 +283,14 @@ def load_settings(path: Path) -> Settings:
         data["log_profiles_dir"] = Path(str(data["log_profiles_dir"])).expanduser()
     else:
         data["log_profiles_dir"] = path.parent / "log_profiles"
+    if data.get("tools_dir"):
+        p = Path(str(data["tools_dir"])).expanduser()
+        data["tools_dir"] = p if p.is_absolute() else root / p
+    if data.get("user_tools_dir"):
+        p = Path(str(data["user_tools_dir"])).expanduser()
+        data["user_tools_dir"] = p if p.is_absolute() else root / p
+    else:
+        data["user_tools_dir"] = path.parent / "tools"
     mh = data.get("media_hash", "auto")
     mh = {False: "off", True: "auto"}.get(mh, mh)  # YAML reads a bare `off` as false
     if mh not in ("auto", "off"):
@@ -271,11 +310,23 @@ def load_settings(path: Path) -> Settings:
         raise ValueError("settings: team must be a mapping")
     if team.get("research_policy", "A") not in ("A", "B", "C"):
         raise ValueError(f"settings: team.research_policy must be A, B or C, not {team['research_policy']!r}")
+    if "registry_pipeline_tools" in data:
+        raise ValueError("settings: registry_pipeline_tools is derived from the tool registry (entries with "
+                         "pipeline: true); do not set it")
     settings = Settings(tools=tools, **data)
+    from dfir.toolreg.registry import load_registry, pipeline_tool_groups  # user entries: user_tools_dir
+    registry = load_registry(settings)
+    settings.registry_pipeline_tools = check_plugin_groups(pipeline_tool_groups(registry.pipeline_tools()),
+                                                           "registry_pipeline_tools")
     # a plugin group whose step id collides with a playbook step is a startup error here, not a
     # "duplicate step id" abort of the pipeline stage mid-run
     from dfir.pipeline.playbooks import check_playbooks
     check_playbooks(settings)
     from dfir.team.config import TeamSettings  # lazy: dfir.team.config imports this module
     TeamSettings.from_settings(settings)  # a typo in the team block fails at load time
+    rule_sets = {e.name for e in registry.of_kind("rules")}
+    unknown = [n for n in settings.yara_rule_sets if n not in rule_sets]
+    if unknown:
+        raise ValueError(f"settings: yara_rule_sets names {', '.join(unknown)}: not a rules entry of the "
+                         f"tool registry (known: {', '.join(sorted(rule_sets))})")
     return settings

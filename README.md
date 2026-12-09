@@ -169,9 +169,11 @@ memory sources are planned), with host, user and the findings that cite each eve
 .\install.ps1
 ```
 
-This installs Python 3.12 via winget if missing, creates `.venv`, installs the exact versions
-from `requirements.lock` (pyproject.toml holds the compatible bounds), and runs
-`dfir doctor --fix`, which downloads the pinned Hayabusa release (v4.5.1) and its rules into
+This installs Python 3.12 via winget if missing, creates `.venv`, downloads the exact versions
+from `requirements.lock` into `tools\.cache\pip` (pyproject.toml holds the compatible bounds),
+installs them from there only and records each package (version, file, SHA-256, MD5) in the tools
+lockfile. Then it runs `dfir doctor --fix`, which downloads the pinned Hayabusa release (v4.5.1,
+checked against its pinned SHA-256 and kept in `tools\.cache\hayabusa`) and its rules into
 `tools\hayabusa\`.
 
 The executables live in the venv: `.venv\Scripts\dfir.exe` (activate with
@@ -184,6 +186,10 @@ The executables live in the venv: `.venv\Scripts\dfir.exe` (activate with
 
 `dfir doctor` also warns about missing Windows Defender exclusions (see
 [Windows Defender exclusions](#windows-defender-exclusions)).
+
+`install.ps1` (through `dfir doctor --fix`) also installs and verifies every analysis tool of the
+tool registry; see [Analysis tools](#analysis-tools). Without internet, see
+[Offline install](#offline-install).
 
 ### Model API key
 
@@ -223,6 +229,206 @@ credentials the pipeline still runs: `dfir run` says so before intake starts, re
 activity log, and skips only the AI analysis stage; the report lists "AI analysis skipped: no model
 credentials". A key the provider rejects is reported as "AI analysis failed: the model provider
 rejected the credentials (401)".
+
+## Analysis tools
+
+Every external analysis tool is an entry in the **tool registry**: the built-in entries ship in
+`src/dfir/toolreg/builtin/*.yaml`, your own go in `config/tools/` (see
+[Adding your own tool](#adding-your-own-tool)). `install.ps1`, `dfir doctor`, the pipeline and the
+agents' `tool_run` all read it. Tools are installed under the tools root (`tools\` in the checkout,
+or `tools_dir` in `config/settings.yaml`).
+
+| Tool | What it is | Source | How it is verified |
+|---|---|---|---|
+| Hayabusa 4.5.1 + rules | Sigma detections on event logs | pinned GitHub release | archive SHA-256 pinned in `src/dfir/deps.py` |
+| Eric Zimmerman tools: EvtxECmd, MFTECmd, PECmd, AmcacheParser, AppCompatCacheParser, RECmd, LECmd, JLECmd, SBECmd, RBCmd, SrumECmd, SQLECmd, WxTCmd, RecentFileCacheParser, bstrings, rla | artifact parsers (CSV output) | `https://download.ericzimmermanstools.com/net/<Tool>.zip` | Authenticode: every `.exe` must be `Valid` and signed by `ZimTech LLC` or `Eric R. Zimmerman` (no fixed hash: the tools are updated in place; the ETag is kept to skip unchanged downloads) |
+| EZ GUIs: TimelineExplorer, RegistryExplorer, ShellBagsExplorer, JumpListExplorer, EZViewer, hasher | analyst viewers (never run by the pipeline) | same | Authenticode, as above |
+| capa 10.0.0 | capabilities of an executable (ATT&CK / MBC); rules embedded | `mandiant/capa` release `capa-v10.0.0-windows.zip` | archive SHA-256 pinned in the registry |
+| FLOSS 3.2.0 | decoded, stack and tight strings | `mandiant/flare-floss` release `floss-v3.2.0-windows.zip` | archive SHA-256 pinned |
+| YARA Forge core rules (release 20261206) | the default `yara_scan` rule set | `YARAHQ/yara-forge` release asset `yara-forge-rules-core.zip` | archive SHA-256 pinned; each source repository's licence is inline in the rule file, and a `NOTICE.txt` is written next to it |
+| YARA Forge extended rules (optional) | a larger rule set | `yara-forge-rules-extended.zip` | archive SHA-256 pinned |
+| Neo23x0 signature-base (optional) | extra YARA rules | a pinned commit archive | archive SHA-256 pinned |
+| yara-python 4.5.4 | the YARA engine | PyPI, pinned in `requirements.lock` | pip, exact version |
+
+An archive that fails verification is never extracted, and the previous install is kept. Optional
+entries are installed only with `--with-optional` (or when named with `--tools`).
+
+**The lockfile.** Every installed tool is recorded in `<tools root>\tools-lock.json`: version,
+source URL (or `local` for an offline archive), the archive's SHA-256 and MD5, the exe path and its
+SHA-256 and MD5, how it was verified (`authenticode:<signer>` or `sha256`), the .NET runtime it
+needs and whether it ran. `dfir doctor` compares the files on disk with it: an exe changed since
+install shows `[HASH]`, a bad signature `[BAD-SIGNATURE]`, a missing runtime `[RUNTIME]`. A
+registry tool never makes `dfir doctor` fail: the pipeline falls back to Dissect and the other
+parsers, and the report records the limitation (`dfir run` prints one advisory line naming the
+pipeline tools that fall back). Hayabusa has its own entry (exe SHA-256 and MD5, version, rules
+fingerprint), and a `pip` section records every Python package of `requirements.lock` with its
+version, file, SHA-256 and MD5 (`python -m dfir.toolreg.install --record-pip <folder>`, run by
+`install.ps1`).
+
+```text
+[OK] pip: 86 packages recorded
+[OK] tool:PECmd 2026.11.0.0
+[MISSING] tool:WxTCmd: not installed: python -m dfir.toolreg.install --tools WxTCmd
+[RUNTIME] tool:AmcacheParser 2026.11.0.0: needs .NET 10 runtime (Microsoft.NETCore.App 10.x): winget install Microsoft.DotNet.Runtime.10
+[OPTIONAL] tool:yara-forge-extended 20261206: optional rule set, not installed
+[WARN] dotnet: installed: Microsoft.NETCore.App 8, 9; tools need: Microsoft.NETCore.App 10 (AmcacheParser, SQLECmd, WxTCmd); missing: ...
+```
+
+### The `dfir tools` commands
+
+```powershell
+dfir tools list                                  # name, kind, version, status, agent/pipeline, origin
+dfir tools update                                # install or update every tool (downloads)
+dfir tools update --tools PECmd,capa             # only these (may name optional tools)
+dfir tools update --with-optional --no-gui       # add the optional rule sets, skip the GUIs
+dfir tools update --offline 'F:\dfir agent\tools'  # archives from a folder, never download
+dfir tools update --adopt                        # record EZ tools already extracted under the tools root
+dfir tools update --sync-maps                    # refresh EvtxECmd / SQLECmd / RECmd maps (--sync)
+dfir tools update-ez                             # every Eric Zimmerman tool (alias of update --tools ...)
+dfir tools bundle --out D:\dfir-bundle.zip       # one offline bundle (see below)
+```
+
+Each takes `--config DIR`. `dfir tools update` prints one line per tool and exits 1 only if a
+requested tool ended `failed` or `rejected`.
+
+### Offline install
+
+```powershell
+.\install.ps1 -Offline "F:\dfir agent\tools"
+```
+
+The folder holds the tool archives under their download names (`PECmd.zip`, `WxTCmd.zip`,
+`capa-v10.0.0-windows.zip`, `yara-forge-rules-core.zip`, ...); other files in it are ignored. The
+archives are verified exactly as downloads are. `-EzToolsZipDir` is an older name for `-Offline`;
+a relative path is taken from the current folder. With `-Offline` nothing is downloaded for the
+tools: a missing Hayabusa is taken only from the folder (`hayabusa-4.5.1-win-x64.zip`, or a
+bundle's `hayabusa\`), checked against the same pinned SHA-256, and its rules from the folder's `rules\` or
+`hayabusa\rules\` (a bundle has the latter).
+Without a `wheels` folder the Python packages still come from PyPI.
+
+**Bundles.** On a machine with internet, `dfir tools bundle --out D:\dfir-bundle.zip` writes one
+zip with:
+
+- `archives\`: the original archive of every installed tool (kept in `<tools root>\.cache\`). An EZ
+  tool that was adopted rather than downloaded is zipped again from its installed folder and marked
+  `rebuilt` (the installer re-checks every `.exe`'s signature). A SHA-256-pinned tool is only
+  bundled from its original archive.
+- `hayabusa\`: the pinned Hayabusa release zip (from `<tools root>\.cache\hayabusa`, downloaded and
+  checked against its pin if it is not there yet) and `hayabusa\rules\`, the installed rules
+  without `.git`.
+- `wheels\`: `<tools root>\.cache\pip` when it holds every package of `requirements.lock` (what
+  `install.ps1` downloaded), else `pip download -r requirements.lock --only-binary :all:` (with
+  `--no-wheels`, none). A locked package with no wheel is bundled as its source archive, with
+  setuptools to build it.
+- `bundle-manifest.json`: SHA-256 and MD5 of every archive, the Hayabusa zip and every wheel, the
+  rules fingerprint, the tool versions, what could not be bundled and why, the creation time and
+  the dfir version.
+
+`.\install.ps1 -Offline D:\dfir-bundle.zip` expands it under `tools\.bundle-<time>`, checks every
+file in `wheels\` against the manifest (`python -m dfir.toolreg.bundle verify <folder>`: a file
+that is not listed or whose SHA-256 differs stops the install before pip runs), then installs
+everything from it with no network: Python packages, Hayabusa and its rules (copied, and checked
+against the manifest's rules fingerprint) and every tool. A bundle holds only tools, rules and
+wheels, never evidence or case data, and it cannot be written inside the dfir checkout (except its
+untracked `tools\` folder).
+
+### .NET runtimes
+
+AmcacheParser, SQLECmd and WxTCmd are framework-dependent .NET 10 builds (they ship a
+`.runtimeconfig.json`); the other EZ tools are self-contained. dfir never installs a runtime:
+`dfir doctor` reads each installed tool's `.runtimeconfig.json`, prints a `dotnet` line (installed
+runtimes, the majors the tools need, which are missing) and names the winget command.
+
+| Runtime (framework) | winget id |
+|---|---|
+| .NET 10 runtime (`Microsoft.NETCore.App` 10) | `winget install Microsoft.DotNet.Runtime.10` |
+| .NET desktop runtime (`Microsoft.WindowsDesktop.App` N), if a tool asks for it | `winget install Microsoft.DotNet.DesktopRuntime.N` |
+| ASP.NET Core runtime (`Microsoft.AspNetCore.App` N), if a tool asks for it | `winget install Microsoft.DotNet.AspNetCore.N` |
+
+### Which engine parses an artifact (`artifact_engine`)
+
+`artifact_engine` in `config/settings.yaml` picks, per artifact, `ez` (the EZ tool, the default;
+Dissect runs instead when the tool or its input is missing), `dissect` (Dissect only) or `both`.
+The keys: `evtx`, `mft`, `usnjrnl`, `prefetch`, `amcache`, `shimcache`, `registry`, `lnk`,
+`jumplist`, `shellbags`, `recyclebin`, `sru`, `browser`, `windows_timeline`, `recentfilecache`.
+
+```yaml
+artifact_engine:
+  evtx: both        # EvtxECmd and Dissect
+  registry: dissect
+```
+
+### KAPE
+
+KAPE is optional and never downloaded by dfir: it needs a licence and registration. A KAPE (or
+Velociraptor) triage zip is accepted as evidence as it is.
+
+## Adding your own tool
+
+Put a `*.yaml` file in `config/tools/` (or the folder named by `user_tools_dir`); these files are
+not tracked by git. `config/tools/example-tool.yaml.disabled` is a starting point. A bad entry is
+skipped and shown by `dfir doctor` as `[WARN] registry: <file>: <tool>: <reason>`; the other
+entries still load. Install it with `dfir tools update --tools <name>` (or `install.ps1`).
+
+One CSV-producing command-line tool that the pipeline runs on every case and that agents may call:
+
+```yaml
+tools:
+  - name: my-csv-tool                  # unique, 1-64 of A-Z a-z 0-9 _ . -
+    version: "1.0.0"                   # quote versions
+    kind: cli                          # cli | gui | rules (pip is reserved for built-ins)
+    description: Example parser that writes one CSV
+    source:
+      url: https://example.com/downloads/my-csv-tool-1.0.0.zip   # or github: {repo, tag, asset}
+      sha256: "<the archive's SHA-256, 64 hex characters, in quotes>"
+      # offline_name: my-csv-tool-1.0.0.zip   # file name looked up in an -Offline folder
+    # authenticode: [Example Signer Ltd]  # instead of sha256, for signed cli/gui tools
+    install:
+      exe: my-csv-tool.exe             # a bare <name>.exe, found anywhere under the install folder
+      # dir: my-csv-tool               # relative to the tools root (default: the name)
+      # data_dirs: [Maps]              # folders that must exist next to the exe
+    family: execution                  # eventlogs | execution | persistence | filesystem |
+                                       # user_activity | browser | network | malware
+    pipeline: true                     # the generic registry-tool step runs it on every case
+    agent: true                        # agents may run it through tool_run
+    agent_options:                     # extra options an agent may pass: int | token | text | bool
+      since: {flag: --since, kind: token}
+    run:
+      args: ["--in", "{input}", "--csv", "{out_dir}/{name}.csv"]
+      input_flag_mode: each_file       # dir | file | each_file
+      inputs: ["Windows/Prefetch/*.pf"]  # globs relative to a drive root in 02_extracted
+      timeout_s: 600
+    output:
+      format: csv                      # csv | json | jsonl | raw (keep the files only)
+      glob: "*.csv"
+      artifact: my_csv_tool
+      ts: [Timestamp]                  # timestamp columns; the first non-empty one wins
+      fields:                          # row field -> column name, a {Column} template, or null
+        process: ExecutableName
+        object_path: SourceFile
+        message: "{ExecutableName} ran"
+```
+
+**Verification rules.** Every entry must be verifiable, or it is rejected when the registry loads:
+
+- `source.sha256`: the archive's SHA-256, checked before anything is extracted; or
+- `authenticode` (cli/gui only): the accepted signer names. Every `.exe` in the archive must have
+  Authenticode status `Valid` and a signer certificate CN in the list.
+- A `rules` entry (a YARA rule set, with `install.rules_glob`) always needs `sha256`: Authenticode
+  covers only `.exe` files.
+- Archives are extracted safely: no absolute paths, `..`, drive letters, `:` streams or device
+  names; size and member-count caps.
+
+**Placeholder rules.** `run.args` is a list: one argv item per list item, and no shell is ever
+used. The only placeholders are `{input}`, `{input_dir}`, `{out_dir}`, `{out_file}`, `{name}` and
+`{exe_dir}`; any other `{...}` or an unmatched brace rejects the entry, and so do the characters
+`& | < > ^ % !` and backticks. `install.dir` and `install.exe` cannot contain `..`, drive letters
+or path separators beyond `/` in `dir`.
+
+**`agent: true`** lets agents call the tool through `tool_run` (allowlisted by name from the
+registry). It needs `kind: cli` and a `run` block; an agent can only add the options listed in
+`agent_options`, each checked against its kind. `pipeline: true` also needs an `output` block.
+The `ez:` block is reserved for the built-in Eric Zimmerman entries.
 
 ## Run
 

@@ -142,6 +142,6 @@ def run_lead(case: Case, manifest: Manifest, step_records: list[StepRecord], con
     system = prompt.rstrip() + "\n\n" + _schema(con) + "\n"
     task = build_case_context(case, manifest, step_records, con, settings)
     return run_agent(router.for_role("lead"), system, task,
-                     ToolBox(con, settings, "lead", round=round, activity=activity),
+                     ToolBox(con, settings, "lead", round=round, activity=activity, case=case),
                      settings.agent_max_steps, case.agents_dir / "lead.jsonl",
                      activity=activity, agent_name="lead")

@@ -262,7 +262,35 @@ class CtxParser:
     def run(self, item, ctx):
         return StepOutput("done", None, {"work_dir": str(ctx.work_dir), "case_dir": str(ctx.case_dir),
                                          "extract_dir": str(ctx.extract_dir),
+                                         "parsed_dir": str(ctx.parsed_dir),
                                          "dep": ctx.dep_artifacts}, [])
+
+
+@register
+class JlExtractParser:
+    """Fails until ``<case>/make_input`` exists; then writes one synthetic jump list where JLECmd
+    looks (02_extracted/<label>/C/Users/...)."""
+    name = "jl_extract_parser"
+    emits_rows = False
+
+    def run(self, item, ctx):
+        if not (ctx.case_dir / "make_input").exists():
+            return StepOutput("failed", None, {}, ["no input yet"])
+        d = (ctx.extract_dir / "C" / "Users" / "u1" / "AppData" / "Roaming" / "Microsoft" / "Windows"
+             / "Recent" / "AutomaticDestinations")
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "0000000000000001.automaticDestinations-ms").write_bytes(b"synthetic")
+        return StepOutput("done", None, {}, [])
+
+
+from dfir.parsers.ez_step import EzStep  # noqa: E402
+
+
+@register
+class EzJleFake(EzStep):
+    """An EZ step on JLECmd (its jumplist key has no Dissect fallback), for runner tests."""
+    name = "ez_jle_fake"
+    tool = "JLECmd"
 
 
 def _declare(path, fmt, rows=None):
@@ -359,3 +387,25 @@ class FakeEvtxParse:
 
         evtx_files.Evtx = _Fake
         return evtx_files.EvtxFiles().run(item, ctx)
+
+
+from dfir.parsers.extract_triage import ExtractTriage  # noqa: E402
+
+
+@register
+class FakeExtract(ExtractTriage):
+    """The real extraction's resume_key and ``targets_setting``, a body that only counts."""
+    name = "fake_extract"
+
+    def run(self, item, ctx):
+        return StepOutput("done", None, {}, ["extracted"])
+
+
+@register
+class FollowParser:
+    """Like an EZ step: reads what the step it needs wrote."""
+    name = "follow_parser"
+    follows_inputs = True
+
+    def run(self, item, ctx):
+        return StepOutput("done", None, {}, ["followed"])

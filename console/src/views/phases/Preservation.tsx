@@ -25,7 +25,8 @@ function stateOf(e: EvidenceItem, custody: readonly CustodyRecord[]): { text: st
   if (custody.some((c) => c.event === "evidence_changed" && c.evidence_id === e.evidence_id)) {
     return { text: "changed since the last run", cls: "warn" };
   }
-  if (!e.sha256) return { text: `not hashed (${e.status})`, cls: "q" };
+  // "pending" is only the manifest's intake default: not a state worth repeating here (A3)
+  if (!e.sha256) return { text: e.status === "pending" ? "not hashed" : `not hashed (${e.status})`, cls: "q" };
   return { text: "hashed · no change recorded", cls: "ok" };
 }
 

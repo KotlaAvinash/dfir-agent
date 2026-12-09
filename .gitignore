@@ -1,7 +1,10 @@
 .venv/
 cases/
-tools/
-eztools/
+/tools/
+/eztools/
+# user tool registry entries stay local (README and the example stay tracked)
+config/tools/*.yaml
+config/tools/*.yml
 __pycache__/
 *.duckdb
 *.duckdb.wal

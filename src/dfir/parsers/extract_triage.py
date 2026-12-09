@@ -9,6 +9,9 @@ Only the evidence is read. Every file written is declared as an output; the inde
 from __future__ import annotations
 
 import fnmatch
+import hashlib
+import json
+import os
 import re
 from pathlib import Path
 
@@ -16,6 +19,7 @@ from dfir.activity import declare_file
 from dfir.intake.manifest import LINUX_OSES, EvidenceItem
 from dfir.parsers.dissect_windows import (
     _close_all, _open_target, _open_windows, _rel, _version)
+from dfir.parsers.ntfs_streams import CapExceeded, copy_sparse_hashed, open_named_stream
 from dfir.pathsafe import bad_path
 from dfir.pipeline.base import StepContext, StepOutput, register
 from dfir.store.artifacts import copy_hashed, stat_times, write_index_part
@@ -24,17 +28,6 @@ _MAX_DEPTH = 40
 _HIVES = {"system", "software", "sam", "security", "default", "amcache.hve", "ntuser.dat",
           "usrclass.dat"}
 _SQLITE = {"history", "cookies", "web data", "login data", "places.sqlite"}
-_NOTE_USN = "$UsnJrnl:$J is not extracted (out of scope); the file system journal was not examined"
-_NOTE_USN_PARSED = ("$UsnJrnl:$J is not copied as a file; its records are parsed by the usnjrnl "
-                    "plugin group")
-
-
-def _usn_note(settings) -> str:
-    """True only if a configured Dissect plugin group parses the USN journal."""
-    groups = getattr(settings, "dissect_plugin_groups", None) or {}
-    parsed = any(str(p).split(".")[0].lower() == "usnjrnl"
-                 for plugins in groups.values() for p in plugins)
-    return _NOTE_USN_PARSED if parsed else _NOTE_USN
 
 
 def expand_braces(pattern: str) -> list[str]:
@@ -122,6 +115,33 @@ def _bad_path(dest, rel):
     return bad_path(dest, rel, long_paths=True)
 
 
+_NO_STREAM_CHARS = set("/\\*?[]:")
+_NO_USN = "no $UsnJrnl:$J on {drive}: (journal absent or disabled); the file system journal was not examined"
+
+
+def _split_stream(pat: str) -> tuple[str, str, str | None]:
+    """(path, stream, why refused) of a triage target. ``file:stream`` (a named NTFS $DATA stream)
+    is allowed in the last path segment only; any other ``:`` and any stream name that could
+    leave its folder or is a glob is refused."""
+    if ":" not in pat:
+        return pat, "", None
+    head, sep, last = pat.rpartition("/")
+    name, _, stream = last.partition(":")
+    if ":" in head or not name:
+        return pat, "", "':' is allowed only as file:stream in the last path segment"
+    if not stream or ".." in stream or _NO_STREAM_CHARS & set(stream):
+        return pat, "", f"invalid stream name {stream!r}"
+    return head + sep + name, stream, None
+
+
+def _inside(p: Path, base: Path) -> bool:
+    a, b = os.path.normcase(os.path.abspath(p)), os.path.normcase(os.path.abspath(base))
+    try:
+        return a != b and os.path.commonpath([a, b]) == b
+    except ValueError:  # another drive
+        return False
+
+
 def _unreadable_link(node) -> str | None:
     """Skip reason for a symlink that does not lead to a regular file in the image (dangling, or
     to a device: a masked systemd unit -> /dev/null), else None. The link target is the evidence.
@@ -149,9 +169,21 @@ class ExtractTriage:
     emits_rows = False  # never writes rows.jsonl: takes no slot in the loader's order
     targets_setting = "triage_targets"
     root_what = "system volume"
+    named_streams = True  # `file:stream` targets (e.g. $Extend/$UsnJrnl:$J) are NTFS named streams
+
+    def resume_key(self, item, settings) -> str:
+        """What the extraction depends on besides the image: the triage targets this class reads
+        (``targets_setting``; the Linux subclass has its own) and the per-file size cap. A change
+        runs it again, and the steps that follow its output after it."""
+        targets = [str(t) for t in getattr(settings, self.targets_setting, None) or ()]
+        blob = json.dumps({"targets": targets, "max_bytes": getattr(settings, "extract_max_bytes", None)},
+                          sort_keys=True)
+        return f"extract:{self.targets_setting}:{hashlib.sha256(blob.encode('utf-8')).hexdigest()[:16]}"
 
     def _start_notes(self, ctx) -> list[str]:
-        return [_usn_note(ctx.settings)]
+        """Notes the step always starts with (none: $UsnJrnl:$J is extracted as a target, and a
+        missing journal gets its own per-drive note)."""
+        return []
 
     def _open(self, item, holder, command):
         return _open_windows(item, holder, command)
@@ -180,6 +212,16 @@ class ExtractTriage:
         patterns = [p for t in getattr(ctx.settings, self.targets_setting)
                     for p in expand_braces(t)]
         notes: list[str] = self._start_notes(ctx)
+        specs: list[tuple[str, str]] = []  # (path glob, named stream or "")
+        for p in patterns:
+            if not self.named_streams:  # ':' is an ordinary file-name character here
+                specs.append((p, ""))
+                continue
+            path, stream, why = _split_stream(p)
+            if why:
+                notes.append(f"triage target {p} ignored: {why}")
+            else:
+                specs.append((path, stream))
         rows: list[dict] = []
         written: list[Path] = []
         matched: set[str] = set()  # exact paths already handled
@@ -197,27 +239,36 @@ class ExtractTriage:
             return StepOutput("failed", notes=notes + [f"{self.root_what} unreadable: {e}"],
                               tool="dissect.target", tool_version=_version(), command=command)
         for drive, root in roots:
-            for pat in patterns:
+            for pat, stream in specs:
                 segs = [s for s in pat.split("/") if s]
                 try:
                     hits = list(_walk(root, segs, []))
+                    if (stream == "$J" and not hits and pat.lower() == "$extend/$usnjrnl"
+                            and _NO_USN.format(drive=drive) not in notes
+                            and any(_walk(root, ["$MFT"], []))):  # NTFS volume without a journal
+                        notes.append(_NO_USN.format(drive=drive))
                 except Exception as e:  # noqa: BLE001
                     notes.append(f"{self._in_image(drive, [pat])} not searched: {e}")
                     continue
                 for node, rel in hits:
-                    exact = f"{drive}/{'/'.join(rel)}"
+                    exact = f"{drive}/{'/'.join(rel)}{':' + stream if stream else ''}"
                     if exact in matched:  # same file matched by overlapping patterns
                         continue
                     matched.add(exact)
                     first = seen.get(exact.lower())
                     if first is not None:  # a case variant (distinct on a case-sensitive fs)
-                        add({"path_in_image": self._in_image(drive, rel), "status": "skipped",
+                        add({"path_in_image": self._in_image(drive, rel) + (f":{stream}" if stream else ""),
+                             "status": "skipped",
                              "reason": f"name differs only in case from "
                                        f"{self._in_image(drive, first)}; would collide on the "
                                        f"case-insensitive case folder", **stat_times(node)})
                         continue
                     seen[exact.lower()] = rel
-                    self._copy(node, rel, drive, extract_dir, caps, ctx, add, written)
+                    if stream:
+                        self._copy_stream(target, root, node, rel, stream, drive, extract_dir, caps,
+                                          ctx, add, written)
+                    else:
+                        self._copy(node, rel, drive, extract_dir, caps, ctx, add, written)
         part = ctx.work_dir / "index_part.csv"
         write_index_part(part, rows)
         if counts["skipped"]:
@@ -264,6 +315,35 @@ class ExtractTriage:
         add({"path_in_image": in_image, "extracted_path": _rel(dest, ctx.case_dir),
              "size_bytes": n, "sha256": sha, "md5": md5, "status": "done", **times})
 
+    @staticmethod
+    def _copy_stream(target, root, node, rel, stream, drive, extract_dir, caps, ctx, add, written) -> None:
+        """``rel:stream`` (e.g. $Extend/$UsnJrnl:$J) -> ``<drive>/<folder of rel>/<stream>``, sparse.
+        The cap (keyed by the stream name) counts the bytes written, not the holes."""
+        in_image = f"{drive}:/" + "/".join(rel) + ":" + stream
+        out_rel = [*rel[:-1], stream]
+        dest = extract_dir.joinpath(drive, *out_rel)
+        times = stat_times(node)
+        reason = (None if _inside(dest, extract_dir) else "destination outside the extract folder"
+                  ) or _bad_path(dest, out_rel)
+        if reason:
+            add({"path_in_image": in_image, "status": "skipped", "reason": reason, **times})
+            return
+        cap = _cap(caps, stream)
+        try:
+            with open_named_stream(target, root, rel, stream) as fh:
+                sha, n, md5, _ = copy_sparse_hashed(fh, dest, cap)
+        except CapExceeded:
+            add({"path_in_image": in_image, "status": "skipped", **times,
+                 "reason": f"data written exceeds the extract cap of {cap} bytes"})
+            return
+        except Exception as e:  # noqa: BLE001 - one unreadable stream must not stop the rest
+            add({"path_in_image": in_image, "status": "failed", **times,
+                 "reason": f"{type(e).__name__}: {e}"})
+            return
+        written.append(dest)
+        add({"path_in_image": in_image, "extracted_path": _rel(dest, ctx.case_dir),
+             "size_bytes": n, "sha256": sha, "md5": md5, "status": "done", **times})
+
 
 @register
 class ExtractTriageLinux(ExtractTriage):
@@ -272,6 +352,7 @@ class ExtractTriageLinux(ExtractTriage):
     name = "extract_triage_linux"
     targets_setting = "linux_triage_targets"
     root_what = "root file system"
+    named_streams = False  # no NTFS streams: a ':' in a target is part of the file name
 
     def _start_notes(self, ctx) -> list[str]:
         return []

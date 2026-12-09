@@ -2,6 +2,12 @@ import type {
   ActivityPage,
   ActivityParams,
   Agent,
+  AnswerResponse,
+  Coverage,
+  DetectionPage,
+  DetectionParams,
+  KeyStatus,
+  TimelineFacets,
   CaseDetail,
   CaseSummary,
   CreateCaseRequest,
@@ -112,11 +118,32 @@ export async function getFileText(id: string, path: string, maxChars = 500_000):
   return text.length > maxChars ? `${text.slice(0, maxChars)}\n\n[truncated]` : text;
 }
 
-export const createCase = (body: CreateCaseRequest) =>
-  request<CreateCaseResponse>("/cases", {
+const postJson = <T>(path: string, body: unknown) =>
+  request<T>(path, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
 
+/** Starts a run in a new case; `resume` starts another run in an existing case (the server's 409 otherwise). */
+export const createCase = (body: CreateCaseRequest, opts?: { resume?: boolean }) =>
+  postJson<CreateCaseResponse>("/cases", opts?.resume ? { ...body, resume: true } : body);
+
 export const stopCase = (id: string) => request<{ ok: boolean }>(`${caseBase(id)}/stop`, { method: "POST" });
+
+export const getCoverage = (id: string) => request<Coverage>(`${caseBase(id)}/coverage`);
+export const getTimelineFacets = (id: string) => request<TimelineFacets>(`${caseBase(id)}/timeline/facets`);
+export const getDetections = (id: string, params?: DetectionParams) =>
+  request<DetectionPage>(`${caseBase(id)}/detections${query(params)}`);
+
+/** Opens a case file (case-relative path) in an allowlisted GUI tool on the analyst's desktop. */
+export const openIn = (id: string, tool: string, path: string) =>
+  postJson<{ ok: boolean }>(`${caseBase(id)}/open`, { tool, path });
+
+export const answerQuestion = (id: string, qid: string, value: string) =>
+  postJson<AnswerResponse>(`${caseBase(id)}/questions/${enc(qid)}/answer`, { value });
+
+// ---- model API keys (never echoed back by the server; the value travels only in the POST body) ----
+export const getKeyStatus = () => request<KeyStatus>("/keys/status");
+export const saveKey = (provider: string, value: string) => postJson<{ ok: boolean }>(`/keys/${enc(provider)}`, { value });
+export const deleteKey = (provider: string) => request<{ ok: boolean }>(`/keys/${enc(provider)}`, { method: "DELETE" });

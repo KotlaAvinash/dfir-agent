@@ -27,9 +27,9 @@ def test_phases_finished_case(case_root):
     assert all(p["status"] == "done" and p["progress"] == 100 for p in phases)
     by = {p["phase"]: p["info"] for p in phases}
     # examination: hayabusa (done), dissect_windows (failed), evtx_parse (reused) = 3 steps, all finished
-    assert by["examination"] == "3/3 steps, 0 running"
+    assert by["examination"] == "3/3 steps finished (2 done), 0 running"
     assert by["identification"] == "2 items"
-    assert by["preservation"] == "1/1 hashed"
+    assert by["preservation"] == "1/2 hashed"  # one definition of items (A4): E002 has no hash yet
     assert by["analysis"] == "1 agents, 2 findings"
     assert by["reporting"] == "1 verified, 1 rejected"
     assert derive.current_phase(phases) == "reporting"
@@ -43,7 +43,8 @@ def test_phases_open_run(case_root):
     assert exam(False)["status"] == "interrupted"
     # hayabusa is open; dissect and the reused evtx step are finished: 2 of 3 steps; started 2, finished 1
     assert exam(True)["progress"] == 50
-    assert exam(True)["info"] == "2/3 steps, 1 running"
+    assert exam(True)["info"] == "2/3 steps finished (1 done), 1 running"
+    assert exam(True)["counts"] == {"total": 3, "finished": 2, "done": 1, "running": 1}
     assert derive.run_status(run, live=False, lock_supported=True) == "failed"
     assert derive.run_status(run, live=False, lock_supported=False) == "running"
     assert derive.run_status(run, live=True, lock_supported=True) == "running"
@@ -96,8 +97,9 @@ def test_steps_shape(case_root):
     assert reused["tool"] == "evtx" and reused["log_path"] is None and reused["log_tail"] is None
     assert [s["action_id"] for s in got] == sorted(s["action_id"] for s in got)
     assert set(hay) == {"step_id", "action_id", "tool", "tool_version", "action", "evidence_id", "status",
-                        "rows", "elapsed_s", "timeout_s", "command", "outputs", "log_path", "log_tail",
-                        "error", "worker_slot"}
+                        "rows", "engine", "elapsed_s", "timeout_s", "command", "outputs", "log_path", "log_tail",
+                        "error", "worker_slot", "family", "tool_name", "raw_files", "log", "notes"}
+    assert hay["raw_files"] == ["03_parsed/E001/hayabusa.csv"] and hay["log"] == hay["log_path"]
 
 
 def test_steps_open_run_running_and_interrupted(case_root):

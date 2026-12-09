@@ -3,11 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from dfir.team.skills import SkillLibrary
+from test_skills_tools import TOOL_SKILLS  # the artifact and malware-analysis skills
 
 STARTER = {
     "qa-identification", "qa-preservation", "qa-examination", "qa-analysis",
     "qa-reporting", "hypothesis-testing", "reviewing-findings", "writing-findings",
 }
+BUILTIN = STARTER | TOOL_SKILLS
 
 
 def _write(root: Path, folder: str, text: str) -> None:
@@ -22,7 +24,7 @@ def _skill_text(name: str, extra: str = "", desc: str = "A user skill.") -> str:
 
 def test_builtin_starter_set_loads():
     lib = SkillLibrary.load()
-    assert set(lib.names()) == STARTER
+    assert set(lib.names()) == BUILTIN
     assert lib.problems == []
     qa = lib.get("qa-examination")
     assert qa is not None and qa.roles == ["quality_auditor"] and qa.source == "builtin"
@@ -41,7 +43,7 @@ def test_user_skill_overrides_builtin(tmp_path):
     assert lib.get("writing-findings").description == "Mine."
     assert lib.get("writing-findings").source == "user"
     assert "extra-skill" in lib.names()
-    assert len(lib.names()) == len(STARTER) + 1
+    assert len(lib.names()) == len(BUILTIN) + 1
 
 
 def test_bad_frontmatter_recorded_not_raised(tmp_path):
@@ -52,7 +54,7 @@ def test_bad_frontmatter_recorded_not_raised(tmp_path):
     _write(tmp_path, "BadName", _skill_text("BadName"))
     lib = SkillLibrary.load(tmp_path)
     assert len(lib.problems) == 5
-    assert set(lib.names()) == STARTER
+    assert set(lib.names()) == BUILTIN
 
 
 def test_name_must_match_folder(tmp_path):

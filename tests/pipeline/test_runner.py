@@ -137,9 +137,15 @@ _GROUP_STEPS = ["dissect_evtx", "dissect_execution", "dissect_persistence", "dis
 def test_default_playbook_loads():
     pb = load_playbook("windows_disk")
     assert [s.id for s in pb.steps] == ["hash", "dissect_evtx_extract", "extract_triage", *_GROUP_STEPS,
-                                       "hayabusa", "media_hash", "listing_check"]
+                                       "ez_pecmd", "ez_evtxecmd", "ez_mftecmd", "ez_amcacheparser",
+                                       "ez_appcompatcacheparser", "ez_recmd", "ez_lecmd", "ez_jlecmd",
+                                       "ez_sbecmd", "ez_rbcmd", "ez_srumecmd", "ez_sqlecmd", "ez_wxtcmd",
+                                       "ez_recentfilecacheparser", "yara_scan", "hayabusa", "media_hash",
+                                       "listing_check"]  # no pipeline: true registry entry -> no tool_ steps
     steps = {s.id: s for s in pb.steps}
     assert steps["hayabusa"].needs == ["dissect_evtx_extract"]
+    ez = steps["ez_pecmd"]  # ordering only: a failed extraction still lets it fall back to Dissect
+    assert (ez.parser, ez.needs, ez.after) == ("ez_pecmd", [], ["extract_triage"])
     mh = steps["media_hash"]  # verified after parsing, only when the image has an acquisition log
     assert (mh.needs, mh.after, mh.when, mh.timeout_s) == (
         ["hash"], [*_GROUP_STEPS, "extract_triage"], "acquisition_log", None)
@@ -790,10 +796,12 @@ def test_extract_dir_set_from_label(env):
     run_pipeline(case, manifest, settings, con)
     art = case.load_state("artifacts")["E001"]["c"]
     assert art["extract_dir"] == str(case.extracted_dir / "E001_HOST1")
+    assert art["parsed_dir"] == str(case.parsed_dir / "E001_HOST1")
     manifest.items[0].label = None  # old manifests: fall back to the evidence id
     case.save_state("steps", {})
     run_pipeline(case, manifest, settings, con)
     assert case.load_state("artifacts")["E001"]["c"]["extract_dir"] == str(case.extracted_dir / "E001")
+    assert case.load_state("artifacts")["E001"]["c"]["parsed_dir"] == str(case.parsed_dir / "E001")
 
 
 def test_extraction_steps_merge_index_and_load_artifacts(env):
@@ -1343,3 +1351,188 @@ def test_loader_spills_under_case_tmp_with_configured_limit(env):
     assert con.execute("SELECT current_setting('temp_directory')").fetchone()[0].replace("\\", "/") \
         == str(case.dir / "_system" / "tmp").replace("\\", "/")
     assert "488" in con.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+
+
+def _tests_on_path():
+    import sys
+    from pathlib import Path
+    tests = str(Path(__file__).resolve().parents[1])
+    if tests not in sys.path:
+        sys.path.insert(0, tests)  # eztools.fake_ez, toolreg.fakes
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="EZ tools are Windows tools")
+def test_ez_resume_key_changes_with_tool_version(tmp_path):
+    _tests_on_path()
+    from eztools.fake_ez import install_fake_ez
+    from dfir.pipeline.playbooks import PlaybookStep
+    from dfir.toolreg import status as tstatus
+    tstatus.clear_caches()
+    tools = tmp_path / "dfir tools"
+    st = PlaybookStep(id="ez_pecmd", parser="ez_pecmd", after=["extract_triage"])
+    item = EvidenceItem("E001", tmp_path / "img.E01")
+    settings = Settings(workers=1, tools={}, tools_dir=tools)
+    missing = runner._resume_key(item, st, settings, {})
+    assert missing == "ez:PECmd:unavailable:not_installed:prefetch=ez"
+    install_fake_ez(tools, version="1.0")
+    k1 = runner._resume_key(item, st, settings, {})
+    assert k1.startswith("ez:PECmd:1.0:") and k1.endswith(":prefetch=ez:")
+    install_fake_ez(tools, version="1.0.1")
+    k2 = runner._resume_key(item, st, settings, {})
+    assert k2.startswith("ez:PECmd:1.0.1:") and k2 != k1
+    settings.artifact_engine = {**settings.artifact_engine, "prefetch": "both"}
+    assert runner._resume_key(item, st, settings, {}).endswith(":prefetch=both:")
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="EZ tools are Windows tools")
+def test_ez_step_runs_through_the_pipeline_and_reuses_until_the_tool_changes(env, monkeypatch):
+    _tests_on_path()
+    from eztools.fake_ez import install_fake_ez
+    from dfir.toolreg import status as tstatus
+    case, manifest, settings, con, pbdir, _ = env
+    tstatus.clear_caches()
+    manifest.items[0].label = "E001 label"
+    manifest.items[0].host = "HOST1"
+    monkeypatch.setenv("FAKE_EZ_MODE", "ok")
+    monkeypatch.delenv("FAKE_EZ_RECORD", raising=False)
+    tools = case.dir.parent / "dfir tools"
+    install_fake_ez(tools)
+    settings.tools_dir = tools
+    pre = case.extracted_dir / "E001 label" / "C" / "Windows" / "Prefetch"
+    pre.mkdir(parents=True)
+    (pre / "ALPHA.EXE-0000AAAA.pf").write_bytes(b"SCCA synthetic")
+    _write_pb(pbdir, "t", [("ez_pecmd", "ez_pecmd", [])])
+    recs = run_pipeline(case, manifest, settings, con)
+    assert recs[0].status == "done", recs[0].notes
+    assert _count(con) == 10
+    assert (case.parsed_dir / "E001 label" / "ez" / "PECmd" / "C" / "pecmd.csv").is_file()
+    run_pipeline(case, manifest, settings, con)  # same tool: reused
+    install_fake_ez(tools, version="1.0.1")  # new tool version: parsed again, no duplicates
+    run_pipeline(case, manifest, settings, con)
+    runs = [r["args"][0] for r in _custody(case) if r["action"] == "parse"]
+    assert runs.count("ez_pecmd") == 2 and _count(con) == 10
+
+
+def test_ez_resume_key_error_is_empty(monkeypatch, tmp_path):
+    from dfir.parsers import ez_step
+    from dfir.pipeline.playbooks import PlaybookStep
+
+    def boom(self, item, settings):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(ez_step.EzStep, "resume_key", boom)
+    st = PlaybookStep(id="ez_pecmd", parser="ez_pecmd")
+    assert runner._resume_key(EvidenceItem("E001", tmp_path / "i"), st,
+                              Settings(workers=1, tools={}), {}) == ""
+
+
+def test_dissect_group_resume_key_includes_engine(tmp_path, monkeypatch):
+    from dfir.parsers import dissect_windows as dw
+    from dfir.pipeline.playbooks import PlaybookStep
+    # which EZ steps exist is fixed here (not whatever happens to be registered)
+    monkeypatch.setattr(dw, "_ez_step_registered", lambda step: step in ("ez_pecmd", "ez_amcacheparser"))
+    item = EvidenceItem("E001", tmp_path / "img.E01")
+    params = {"group": "execution", "plugins": ["prefetch", "amcache.applications", "browser.history"]}
+    st = PlaybookStep(id="dissect_execution", parser="dissect_windows", params=params,
+                      expanded_from="dissect_windows")
+    settings = Settings(workers=1, tools={})
+    base_key = "params:" + json.dumps(params, sort_keys=True)
+    key = runner._resume_key(item, st, settings, {})
+    # the effective hand-over (engine ez AND the EZ step registered): browser's step (ez_sqlecmd) is not here
+    assert key == base_key + "|engine:" + json.dumps(
+        {"amcache.applications": "ez_amcacheparser", "prefetch": "ez_pecmd"}, sort_keys=True)
+    settings.artifact_engine = {**settings.artifact_engine, "prefetch": "both", "amcache": "both"}
+    assert runner._resume_key(item, st, settings, {}) == base_key  # both: the group still runs it
+    settings.artifact_engine = {**settings.artifact_engine, "prefetch": "dissect", "amcache": "dissect"}
+    assert runner._resume_key(item, st, settings, {}) == base_key
+    plain = PlaybookStep(id="dissect_accounts", parser="dissect_windows",
+                         params={"group": "accounts", "plugins": ["users"]})
+    assert runner._resume_key(item, plain, settings, {}) == "params:" + json.dumps(
+        {"group": "accounts", "plugins": ["users"]}, sort_keys=True)
+
+
+def test_dissect_group_resume_key_changes_when_an_ez_step_is_registered(tmp_path, monkeypatch):
+    # Important 2: a later task registering ez_sqlecmd hands browser over: the group reruns
+    from dfir.parsers import dissect_windows as dw
+    from dfir.pipeline.playbooks import PlaybookStep
+    item = EvidenceItem("E001", tmp_path / "img.E01")
+    st = PlaybookStep(id="dissect_execution", parser="dissect_windows",
+                      params={"group": "execution", "plugins": ["prefetch", "browser.history"]})
+    settings = Settings(workers=1, tools={})
+    monkeypatch.setattr(dw, "_ez_step_registered", lambda step: step == "ez_pecmd")
+    before = runner._resume_key(item, st, settings, {})
+    assert before.endswith("|engine:" + json.dumps({"prefetch": "ez_pecmd"}, sort_keys=True))
+    monkeypatch.setattr(dw, "_ez_step_registered", lambda step: step in ("ez_pecmd", "ez_sqlecmd"))
+    after = runner._resume_key(item, st, settings, {})
+    assert after != before
+    assert after.endswith("|engine:" + json.dumps({"browser.history": "ez_sqlecmd",
+                                                   "prefetch": "ez_pecmd"}, sort_keys=True))
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="EZ tools are Windows tools")
+def test_ez_step_reruns_when_the_extraction_it_follows_reruns(env, monkeypatch):
+    # Important 3: a step that ran with no input runs again once extract_triage runs again
+    _tests_on_path()
+    from eztools.fake_ez import install_fake_ez
+    from dfir.toolreg import status as tstatus
+    case, manifest, settings, con, pbdir, _ = env
+    tstatus.clear_caches()
+    record = case.dir.parent / "argv log.jsonl"
+    monkeypatch.setenv("FAKE_EZ_MODE", "ok")
+    monkeypatch.setenv("FAKE_EZ_TOOL", "NoCannedOutput")  # no canned CSV: exits 0 with no records
+    monkeypatch.setenv("FAKE_EZ_RECORD", str(record))
+    tools = case.dir.parent / "dfir tools"
+    install_fake_ez(tools, "JLECmd")
+    settings.tools_dir = tools
+    _write_raw_pb(pbdir, "t", "  - {id: extract, parser: jl_extract_parser}\n"
+                              "  - {id: ez_jle, parser: ez_jle_fake, after: [extract]}\n")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["extract"].status == "failed"
+    assert recs["ez_jle"].status == "done"
+    assert recs["ez_jle"].notes[0].startswith("no JLECmd input in 02_extracted and Dissect has no jumplist")
+    assert not record.exists()
+    (case.dir / "make_input").write_text("x", encoding="utf-8")
+    recs = {r.step_id: r for r in run_pipeline(case, manifest, settings, con)}
+    assert recs["extract"].status == "done"
+    assert recs["ez_jle"].status == "done" and "no data: JLECmd found no records" in recs["ez_jle"].notes
+    assert len(record.read_text(encoding="utf-8").splitlines()) == 1  # the tool ran on the new input
+    run_pipeline(case, manifest, settings, con)  # nothing reran: the EZ step is reused
+    runs = [r["args"][0] for r in _custody(case) if r["action"] == "parse"]
+    assert runs.count("ez_jle") == 2 and runs.count("extract") == 2
+
+
+def test_extract_triage_resume_key_follows_its_targets_and_caps(tmp_path):
+    from dfir.parsers.extract_triage import ExtractTriage, ExtractTriageLinux
+    item = EvidenceItem("E001", tmp_path / "i")
+    s = Settings(workers=1, tools={})
+    win, lin = ExtractTriage().resume_key(item, s), ExtractTriageLinux().resume_key(item, s)
+    assert win.startswith("extract:triage_targets:") and lin.startswith("extract:linux_triage_targets:")
+    s.triage_targets = [*s.triage_targets, "Windows/Temp/*.dll"]
+    assert ExtractTriage().resume_key(item, s) != win
+    assert ExtractTriageLinux().resume_key(item, s) == lin  # the Linux class reads its own targets
+    s.linux_triage_targets = [*s.linux_triage_targets, "etc/extra.conf"]
+    assert ExtractTriageLinux().resume_key(item, s) != lin
+    k = ExtractTriage().resume_key(item, s)
+    s.extract_max_bytes = {**s.extract_max_bytes, "default": 1}
+    assert ExtractTriage().resume_key(item, s) != k
+    st = __import__("dfir.pipeline.playbooks", fromlist=["PlaybookStep"]).PlaybookStep(
+        id="extract_triage", parser="extract_triage")
+    assert runner._resume_key(item, st, s, {}).startswith("extract:triage_targets:")
+
+
+def test_changed_triage_targets_rerun_extraction_and_its_followers(env):
+    case, manifest, settings, con, pbdir, ev = env
+    _write_pb(pbdir, "t", [("extract_triage", "fake_extract", []), ("ez_like", "follow_parser", ["extract_triage"])])
+
+    def runs(step):
+        return sum(1 for r in _custody(case) if r["action"] == "parse" and r["args"][0] == step)
+
+    run_pipeline(case, manifest, settings, con)
+    assert (runs("extract_triage"), runs("ez_like")) == (1, 1)
+    run_pipeline(case, manifest, settings, con)  # nothing changed: both reused
+    assert (runs("extract_triage"), runs("ez_like")) == (1, 1)
+    settings.triage_targets = [*settings.triage_targets, "Windows/Temp/*.dll"]
+    run_pipeline(case, manifest, settings, con)  # the targets changed: extraction and its follower again
+    assert (runs("extract_triage"), runs("ez_like")) == (2, 2)
+    run_pipeline(case, manifest, settings, con)
+    assert (runs("extract_triage"), runs("ez_like")) == (2, 2)

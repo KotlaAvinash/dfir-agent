@@ -1,0 +1,4 @@
+HivePath,HiveType,Description,Category,KeyPath,ValueName,ValueType,ValueData,ValueData2,ValueData3,Comment,Recursive,Deleted,LastWriteTimestamp,PluginDetailFile
+C:\Temp\synthetic\C\Windows\System32\config\SOFTWARE,Software,Run key,Autoruns,ROOT\Microsoft\Windows\CurrentVersion\Run,Updater,RegSz,C:\Users\alice\AppData\Local\updater.exe,,,Run at logon,False,False,2026-01-12 14:10:00.0000000,
+C:\Temp\synthetic\C\Users\alice\NTUSER.DAT,NtUser,UserAssist,Program Execution,ROOT\Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist\{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}\Count,tool.exe,(plugin),Run count: 2,Last executed: 2026-01-12 14:06:00,,,False,False,2026-01-12 14:06:00.0000000,
+C:\Temp\synthetic\C\Windows\System32\config\SYSTEM,System,Computer name,,ROOT\ControlSet001\Control\ComputerName\ComputerName,ComputerName,RegSz,WKS01,,,,False,False,2025-09-01 00:00:00.0000000,

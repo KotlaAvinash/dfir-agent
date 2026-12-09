@@ -1,0 +1,3 @@
+Id,Timestamp,ExeInfo,ExeInfoDescription,ExeTimestamp,SidType,Sid,UserName,UserId,AppId,BytesReceived,BytesSent,InterfaceLuid,InterfaceType,L2ProfileFlags,L2ProfileId,ProfileName
+101,2026-01-12 14:00:00,\device\harddiskvolume3\temp\run.exe,,,UnknownOrUserSid,S-1-5-21-1000-2000-3000-1001,alice,7,3001,1048576,52428800,1689399632855040,IEEE80211,0,268435458,ExampleNet
+102,2026-01-12 15:00:00,\device\harddiskvolume3\windows\system32\svchost.exe,,,LocalSystem,S-1-5-18,,2,3002,4096,2048,1689399632855040,IEEE80211,0,268435458,ExampleNet

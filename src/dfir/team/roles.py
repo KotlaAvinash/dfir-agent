@@ -31,11 +31,11 @@ ROLES: dict[str, Role] = {r.name: r for r in (
          ("identification", "preservation"),
          ("case_overview", "evidence_register", "step_results", "load_skill", "propose_task")),
     Role("examiner", "examiner", "Examiner", ("examination",),
-         ("case_overview", "evidence_register", "step_results", "load_skill", "propose_task")),
+         ("case_overview", "evidence_register", "step_results", "tool_run", "load_skill", "propose_task")),
     Role("researcher", "researcher", "Researcher", ("examination", "analysis"),
          ("search", "web_lookup", "load_skill", "propose_task")),
     Role("malware_analyst", "malware_analyst", "Malware Analyst", ("analysis",),
-         ("sql", "search", "load_skill", "propose_finding", "propose_task")),
+         ("sql", "search", "tool_run", "load_skill", "propose_finding", "propose_task")),
     Role("correlation_analyst", "correlation_analyst", "Correlation Analyst", ("analysis",),
          ("sql", "search", "timeline", "detections", "findings", "load_skill",
           "propose_finding")),
@@ -48,7 +48,8 @@ ROLES: dict[str, Role] = {r.name: r for r in (
          ("findings", "load_skill")),
 )}
 
-_SPECIALIST_TOOLS = ("sql", "search", "timeline", "detections", "load_skill",
+# tool_run is only built when the toolbox has the case folder and an agent tool is available
+_SPECIALIST_TOOLS = ("sql", "search", "timeline", "detections", "tool_run", "load_skill",
                      "propose_finding", "propose_task")
 
 

@@ -11,10 +11,10 @@ test.beforeEach(async ({ page }) => {
 
 test("opens phase 3, a tool drawer, and keeps it open while live records arrive", async ({ page }) => {
   await phaseBar(page).getByRole("button", { name: /examination/i }).click();
-  const table = page.getByRole("table", { name: "Tool runs" });
-  await expect(table).toBeVisible();
+  const runs = page.getByLabel("Tool runs");
+  await expect(runs).toBeVisible();
 
-  await table.getByRole("row").nth(1).click();
+  await runs.getByRole("listitem").first().click();
   await expect(drawer(page)).toBeVisible();
   const title = await drawer(page).getByRole("heading", { level: 2 }).innerText();
 

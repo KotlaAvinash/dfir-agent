@@ -5,7 +5,9 @@ import type {
   Agent,
   CaseDetail,
   CitedEvent,
+  Coverage,
   CustodyRecord,
+  Detection,
   EvidenceItem,
   Finding,
   FindingDetail,
@@ -33,6 +35,30 @@ export interface FixtureCase {
   custody: CustodyRecord[];
   questions: Question[];
   activity: ActivityRecord[];
+  coverage: Coverage;
+  detections: Detection[];
+}
+
+function coverageOf(steps: Step[]): Coverage {
+  const st = (id: string) => steps.find((s) => s.step_id === id);
+  const row = (key: string, family: string, tool: string, engine: string, found: number, stepId: string | null, state: Coverage["items"][number]["artifacts"][number]["state"]) => {
+    const s = stepId ? st(stepId) : undefined;
+    return { key, family, tool, engine, found, parsed_rows: s?.rows ?? 0, step_id: stepId, step_status: s?.status ?? null, state };
+  };
+  return {
+    items: [
+      {
+        evidence_id: "E001", label: "WS01 system disk", artifacts: [
+          row("evtx", "eventlogs", "EvtxECmd", "ez", 100, "E001-evtxecmd", "failed"),
+          row("prefetch", "execution", "PECmd", "dissect", 214, null, "engine_dissect"),
+          row("amcache", "execution", "AmcacheParser", "ez", 0, null, "missing"),
+          row("mft", "filesystem", "MFTECmd", "ez", 1, "E001-mft", "not_parsed"),
+          row("registry", "persistence", "RECmd", "ez", 9, "E001-recmd", "not_parsed"),
+          row("yara", "malware", "yara", "yara", 5120, "E001-yara_scan", "parsed"),
+        ],
+      },
+    ],
+  };
 }
 
 // ---- deterministic helpers -------------------------------------------------
@@ -62,6 +88,8 @@ const CASE_DIR = "C:/cases/hackathon-01";
 const CASE_DIR_WIN = "C:\\cases\\hackathon-01";
 const RUN_ID = "20261204T100000Z";
 const T0 = Date.UTC(2026, 11, 4, 10, 0, 0);
+/** The synthetic matched file's hash (low entropy on purpose). */
+const YARA_SHA = "5e".repeat(32);
 
 // ---- timeline --------------------------------------------------------------
 
@@ -86,6 +114,7 @@ const SPECIALS: Special[] = [
   { key: "dump3", ts: "2026-12-02T10:03:15.000Z", host: "WS01", user: "alice", artifact: "Memory", event_type: null, message: "lsass handle opened by procdump64 (pid 5120)", raw: "E001:Memory:handles#5120" },
   { key: "dump4", ts: "2026-12-02T10:03:16.000Z", host: "WS01", user: "alice", artifact: "MFT", event_type: null, message: "File created: C:\\Users\\alice\\lsass.dmp", raw: "E001:MFT:lsass.dmp#771" },
   { key: "run0", ts: "2026-12-02T10:04:55.000Z", host: "WS01", user: "alice", artifact: "MFT", event_type: null, message: "File created: C:\\Users\\Public\\upd.exe", raw: "E001:MFT:upd.exe#902" },
+  { key: "yara1", ts: "2026-12-02T10:04:55.500Z", host: "WS01", user: null, artifact: "yara", event_type: "yara_match", message: "YARA Synthetic_Dropper matched C:/Users/Public/upd.exe (core)", raw: `E001:yara:core:Synthetic_Dropper:WS01/Users/Public/upd.exe#sha256=${YARA_SHA}` },
   { key: "run1", ts: "2026-12-02T10:05:02.000Z", host: "WS01", user: "alice", artifact: "Registry", event_type: null, message: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run "Updater" = C:\\Users\\Public\\upd.exe', raw: "E001:Registry:NTUSER#Run/Updater" },
   { key: "run2", ts: "2026-12-02T10:05:20.000Z", host: "WS01", user: "alice", artifact: "Prefetch", event_type: null, message: "UPD.EXE executed", raw: "E001:Prefetch:UPD.EXE#1" },
   { key: "clear", ts: "2026-12-02T10:07:40.000Z", host: "WS01", user: "alice", artifact: "EVTX", event_type: "Security:1102", message: "The audit log was cleared", raw: "E001:Security:1102#88990" },
@@ -179,15 +208,31 @@ const STEP_DEFS: StepDef[] = [
   { step_id: "E001-browser", tool: "dissect.target", tool_version: "3.20", action: "browser_history", evidence_id: "E001", status: "done", rows: 2750, elapsed_s: 19, timeout_s: 3600, command: ["dissect.target", "Target.open", "WS01-disk.E01", "plugins=browser"], log_path: "logs/3-examination/tools/E001-browser-20261204T100000Z.log", error: null, worker_slot: 1, files: [{ file: "browser.jsonl", format: "jsonl", rows: 2750 }] },
   { step_id: "E002-log-parse", tool: "log_parse", tool_version: null, action: "log_parse", evidence_id: "E002", status: "done", rows: 5300, elapsed_s: 8, timeout_s: 1800, command: ["log_parse", "crowdstrike_fdr", "crowdstrike-fdr-ws01.csv"], log_path: "logs/3-examination/tools/E002-log-parse-20261204T100000Z.log", error: null, worker_slot: 2, files: [{ file: "crowdstrike.jsonl", format: "jsonl", rows: 5300 }] },
   { step_id: "E001-evtxecmd", tool: "EvtxECmd", tool_version: "1.5.0", action: "parse_evtx", evidence_id: "E001", status: "failed", rows: 0, elapsed_s: 5, timeout_s: 7200, command: ["EvtxECmd.exe", "-d", `${CASE_DIR}/02_extracted/E001/evtx`, "--csv", `${CASE_DIR}/03_parsed/E001/evtxecmd`], log_path: "logs/3-examination/tools/E001-evtxecmd-20261204T100000Z.log", error: "EvtxECmd exited with code 1: unsupported log format", worker_slot: 3, files: [], log_tail: "[ERROR] unsupported log format\nEvtxECmd exited with code 1" },
+  { step_id: "E001-yara_scan", tool: "yara-python", tool_version: "4.5.4", action: "yara_scan", evidence_id: "E001", status: "done", rows: 1, elapsed_s: 34, timeout_s: 3600, command: [], log_path: "logs/3-examination/tools/E001-yara_scan-20261204T100000Z.log", error: null, worker_slot: 2, files: [{ file: "yara/yara_matches.jsonl", format: "jsonl", rows: 1 }] },
   { step_id: "E001-plaso", tool: "log2timeline", tool_version: "20240308", action: "plaso", evidence_id: "E001", status: "queued", rows: null, elapsed_s: null, timeout_s: 14400, command: ["log2timeline.py", "--storage-file", `${CASE_DIR}/_system/work/E001.plaso`, "WS01-disk.E01"], log_path: null, error: null, worker_slot: null, files: [] },
 ];
+
+/** [family, tool_name] per step, as the server's derive.step_meta gives them (null = other). */
+const STEP_META: Record<string, [string | null, string | null]> = {
+  "E001-hayabusa": ["eventlogs", null],
+  "E001-prefetch": ["execution", null],
+  "E001-registry": ["persistence", null],
+  "E001-evtx-extract": ["eventlogs", null],
+  "E001-mft": ["filesystem", "MFTECmd"],
+  "E001-recmd": ["persistence", "RECmd"],
+  "E001-services": ["persistence", null],
+  "E001-amcache": ["execution", null],
+  "E001-browser": ["browser", null],
+  "E001-evtxecmd": ["eventlogs", "EvtxECmd"],
+  "E001-yara_scan": ["malware", "yara"],
+};
 
 function evidenceItems(): EvidenceItem[] {
   const rand = prng(11);
   return [
-    { evidence_id: "E001", path: "D:/evidence/WS01-disk.E01", segments: ["D:/evidence/WS01-disk.E02", "D:/evidence/WS01-disk.E03", "D:/evidence/WS01-disk.E04"], kind: "ewf", encrypted: false, size: 48_200_000_000, mtime_ns: 1_764_000_000_000_000_000, sha256: hex(rand, 64), md5: hex(rand, 32), playbook: "windows_disk", status: "pending", notes: [], label: "WS01 system disk", host: "WS01", os: "Windows 10", filesystems: ["NTFS"], probed: true },
-    { evidence_id: "E002", path: "D:/evidence/crowdstrike-fdr-ws01.csv", segments: [], kind: "log_source", encrypted: false, size: 91_000_000, mtime_ns: 1_764_000_100_000_000_000, sha256: hex(rand, 64), md5: hex(rand, 32), playbook: "log_source", status: "pending", notes: ["timestamps have no timezone: assuming UTC"], label: "CrowdStrike FDR export", host: "WS01", os: null, filesystems: [], probed: true, log_type: "crowdstrike_fdr", log_status: "tentative", log_score: 0.62, members: ["D:/evidence/crowdstrike-fdr-ws01.csv", "D:/evidence/crowdstrike-fdr-ws01-2.csv"], acquisition_match: null },
-    { evidence_id: "E003", path: "D:/evidence/backup.vhdx", segments: [], kind: "vhdx", encrypted: true, size: 120_000_000_000, mtime_ns: 1_764_000_200_000_000_000, sha256: null, md5: null, playbook: null, status: "encrypted", notes: ["encrypted: BitLocker, keys required (not supported in M1)"], label: null, host: null, os: null, filesystems: [], probed: false },
+    { evidence_id: "E001", path: "D:/evidence/WS01-disk.E01", segments: ["D:/evidence/WS01-disk.E02", "D:/evidence/WS01-disk.E03", "D:/evidence/WS01-disk.E04"], kind: "ewf", encrypted: false, size: 48_200_000_000, mtime_ns: 1_764_000_000_000_000_000, sha256: hex(rand, 64), md5: hex(rand, 32), playbook: "windows_disk", status: "pending", notes: [], label: "WS01 system disk", host: "WS01", os: "Windows 10", filesystems: ["NTFS"], probed: true, processing: "parsed_with_limitations" },
+    { evidence_id: "E002", path: "D:/evidence/crowdstrike-fdr-ws01.csv", segments: [], kind: "log_source", encrypted: false, size: 91_000_000, mtime_ns: 1_764_000_100_000_000_000, sha256: hex(rand, 64), md5: hex(rand, 32), playbook: "log_source", status: "pending", notes: ["timestamps have no timezone: assuming UTC"], label: "CrowdStrike FDR export", host: "WS01", os: null, filesystems: [], probed: true, log_type: "crowdstrike_fdr", log_status: "tentative", log_score: 0.62, members: ["D:/evidence/crowdstrike-fdr-ws01.csv", "D:/evidence/crowdstrike-fdr-ws01-2.csv"], acquisition_match: null, processing: "parsed" },
+    { evidence_id: "E003", path: "D:/evidence/backup.vhdx", segments: [], kind: "vhdx", encrypted: true, size: 120_000_000_000, mtime_ns: 1_764_000_200_000_000_000, sha256: null, md5: null, playbook: null, status: "encrypted", notes: ["encrypted: BitLocker, keys required (not supported in M1)"], label: null, host: null, os: null, filesystems: [], probed: false, processing: "not_started" },
   ];
 }
 
@@ -420,13 +465,18 @@ function reportingState(findings: Finding[]): PhaseState {
 }
 
 function phasesFor(steps: Step[], agents: Agent[], findings: Finding[]): PhaseState[] {
-  const done = steps.filter((s) => s.status === "done").length;
-  const failed = steps.filter((s) => s.status === "failed").length;
-  const running = steps.filter((s) => s.status === "running").length;
+  // the server's step_counts / evidence_counts wording (derive._phase_info); queued steps have not started
+  const started = steps.filter((s) => s.status !== "queued");
+  const c = {
+    total: started.length,
+    finished: started.filter((s) => ["done", "failed", "skipped", "interrupted"].includes(s.status)).length,
+    done: started.filter((s) => s.status === "done").length,
+    running: started.filter((s) => s.status === "running").length,
+  };
   return [
-    { phase: "identification", status: "done", progress: 100, info: "3 items, 2 routed, 1 encrypted" },
-    { phase: "preservation", status: "done", progress: 100, info: "2/2 hashed, custody ok" },
-    { phase: "examination", status: "running", progress: Math.round(((done + failed) / steps.length) * 100), info: `${done}/${steps.length} steps, ${running} tools` },
+    { phase: "identification", status: "done", progress: 100, info: "3 items" },
+    { phase: "preservation", status: "done", progress: 100, info: "2/3 hashed" },
+    { phase: "examination", status: "running", progress: Math.round((c.finished / Math.max(1, c.total)) * 100), info: `${c.finished}/${c.total} steps finished (${c.done} done), ${c.running} running`, counts: c },
     { phase: "analysis", status: "running", progress: 35, info: `round 1, ${agents.filter((a) => a.status === "running").length} agents` },
     reportingState(findings),
   ];
@@ -455,7 +505,14 @@ export function buildFixtureCases(): Record<string, FixtureCase> {
     const { files, log_tail, ...rest } = d;
     const id = startsByStep.get(d.step_id) ?? 0;
     const fin = activity.find((r) => r.action_id === id && r.kind === "step_finished");
-    steps.push({ ...rest, action_id: id, outputs: fin?.outputs ?? [], log_tail: log_tail ?? null });
+    const outputs = fin?.outputs ?? [];
+    const meta = STEP_META[d.step_id] ?? [null, null];
+    steps.push({
+      ...rest, action_id: id, outputs, log_tail: log_tail ?? null,
+      family: meta[0], tool_name: meta[1],
+      raw_files: outputs.map((o) => o.path.replace(`${CASE_DIR_WIN}\\`, "").replace(/\\/g, "/")).filter((p) => p.startsWith("03_parsed/")),
+      log: d.log_path, notes: [],
+    });
   }
 
   const byId = new Map(timeline.map((r) => [r.event_id, r]));
@@ -481,10 +538,16 @@ export function buildFixtureCases(): Record<string, FixtureCase> {
     agents_active: agents.filter((a) => a.status === "running").length,
     tools_running: steps.filter((s) => s.status === "running").length,
     case_dir: CASE_DIR_WIN, last_seq: activity.length, open_questions: qs.filter((q) => q.status === "open").length,
+    analysis: { state: "not_started", reason: null, fix: null },
+    evidence_paths: ["D:\\evidence\\WS01-disk.E01"],
+    settings_problem: null,
   };
 
   return {
-    [FIXTURE_CASE_ID]: { detail, evidence, steps, agents, trails, findings, timeline, custody: custodyRecords(activity, evidence), questions: qs, activity },
+    [FIXTURE_CASE_ID]: {
+      detail, evidence, steps, agents, trails, findings, timeline, custody: custodyRecords(activity, evidence), questions: qs, activity,
+      coverage: coverageOf(steps), detections: yaraDetections(timeline),
+    },
     [LEGACY_CASE_ID]: emptyCase(LEGACY_CASE_ID, "idle"),
   };
 }
@@ -501,5 +564,20 @@ export function emptyCase(id: string, status: CaseDetail["status"] = "running"):
       agents_active: 0, tools_running: 0, last_seq: 0, open_questions: 0,
     },
     evidence: [], steps: [], agents: [], trails: {}, findings: [], timeline: [], custody: [], questions: [], activity: [],
+    coverage: { items: [] }, detections: [],
   };
+}
+
+/** One detection per yara timeline row, shaped like the server's /detections rows. */
+function yaraDetections(timeline: TimelineRow[]): Detection[] {
+  return timeline
+    .filter((r) => r.artifact === "yara")
+    .map((r, i) => {
+      const m = /#sha256=([0-9a-f]{64})$/.exec(r.raw_ref);
+      return {
+        id: i + 1, rule_id: "yara:core:Synthetic_Dropper", rule_name: "Synthetic_Dropper", severity: "high", mitre: [],
+        parser: "yara_scan", evidence_id: "E001", event_id: r.event_id, ts: r.ts_utc, object_path: "C:/Users/Public/upd.exe",
+        message: r.message, raw_ref: r.raw_ref, file_sha256: m ? m[1] : null,
+      };
+    });
 }

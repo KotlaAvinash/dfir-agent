@@ -1,0 +1,2 @@
+Id,Payload,LastModifiedTime,ExpirationTime,CreatedInCloud,StartTime,EndTime,LastModifiedOnClient,OriginalLastModifiedOnClient,ActivityType,IsLocalOnly,ETag,PackageIdHash,PlatformDeviceId,SourceFile
+00000000-0000-0000-0000-0000000000A1,"{""displayText"":""report.docx""}",2026-01-12 14:16:00,2026-02-11 14:16:00,,2026-01-12 14:06:00,2026-01-12 14:16:00,2026-01-12 14:16:00,,5,0,3,synthetichash01,synthetic-device-01,C:\Temp\synthetic\C\Users\alice\AppData\Local\ConnectedDevicesPlatform\L.alice\ActivitiesCache.db

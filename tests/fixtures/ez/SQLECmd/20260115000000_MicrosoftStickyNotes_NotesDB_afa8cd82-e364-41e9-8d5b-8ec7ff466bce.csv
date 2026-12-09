@@ -1,0 +1,2 @@
+CreatedAt,UpdatedAt,DeletedAt,WindowPosition,IsOpen,IsAlwaysOnTop,Theme,NoteID,ParentID,Text,LastServerVersion,SourceFile
+2026-01-10 08:00:00,2026-01-12 09:00:00,,"ManagedPosition=DeviceId:\\?\DISPLAY#SYN0001;Position=100,100;Size=320,320",Yes,No,Yellow,00000000-0000-0000-0000-00000000000a,00000000-0000-0000-0000-00000000000b,meeting at noon,,C:\Temp\synthetic\C\Users\alice\AppData\Local\Packages\Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe\LocalState\plum.sqlite

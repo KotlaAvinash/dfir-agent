@@ -70,12 +70,14 @@ class _HttpServer(ThreadingHTTPServer):
 
 class ConsoleServer:
     def __init__(self, root: Path, *, port: int = 0, token: str | None = None,
-                 runs: RunManager | None = None, static_dir: Path | None = None) -> None:
+                 runs: RunManager | None = None, static_dir: Path | None = None, settings=None,
+                 settings_problem: str | None = None) -> None:
         self.root = Path(root)
         self.token = token or secrets.token_urlsafe(32)
         self.static_dir = Path(static_dir) if static_dir is not None else Path(dfir.console.__file__).parent / "static"
         self.runs = runs if runs is not None else RunManager()
-        self.api = Api(self.root, self.runs)
+        # settings None: loaded from runs.config on first use
+        self.api = Api(self.root, self.runs, settings=settings, settings_problem=settings_problem)
         self.stop_event = threading.Event()
         self._serving = threading.Event()
         self._down = False
@@ -377,7 +379,10 @@ def _seq(value) -> int:
 
 
 def serve(root: Path, *, port: int = 0, open_browser: bool = True, config: Path | None = None) -> None:
-    server = ConsoleServer(Path(root), port=port, runs=RunManager(config=config))
+    from dfir.console.api import default_settings
+    settings, problem = default_settings(config)
+    server = ConsoleServer(Path(root), port=port, runs=RunManager(config=config), settings=settings,
+                           settings_problem=problem)
     print(server.url, flush=True)
     if open_browser:
         webbrowser.open(server.url)

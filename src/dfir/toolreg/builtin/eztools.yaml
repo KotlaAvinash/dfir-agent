@@ -1,0 +1,349 @@
+# Eric Zimmerman's tools (https://ericzimmerman.github.io). No pinned archive hash: the installer
+# verifies every .exe by Authenticode (status Valid, signer CN in `authenticode`). The `ez` block
+# feeds dfir.eztools.catalog: the pipeline step, the artifact_engine keys it owns (with the Dissect
+# plugins it replaces and the ones it runs as a fallback) and, for GUIs, the files they may open.
+tools:
+  - name: EvtxECmd
+    kind: cli
+    description: Windows event log (EVTX) parser, with event maps
+    source: {url: "https://download.ericzimmermanstools.com/net/EvtxECmd.zip"}
+    authenticode: &ez_signers [ZimTech LLC, Eric R. Zimmerman]
+    install: {dir: eztools/EvtxECmd, exe: EvtxECmd.exe, data_dirs: [Maps]}
+    family: eventlogs
+    agent: true
+    agent_options:
+      include_ids: {flag: --inc, kind: token}
+      exclude_ids: {flag: --exc, kind: token}
+    run:
+      args: ["-d", "{input_dir}", "--csv", "{out_dir}", "--csvf", "{name}.csv"]
+      input_flag_mode: dir
+      inputs: ["Windows/System32/winevt/Logs/*.evtx"]
+    ez:
+      step: ez_evtxecmd
+      engine_keys:
+        evtx: {dissect_prefixes: [evtx], fallback: [evtx]}
+
+  - name: MFTECmd
+    kind: cli
+    description: $MFT and $UsnJrnl:$J parser
+    source: {url: "https://download.ericzimmermanstools.com/net/MFTECmd.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/MFTECmd, exe: MFTECmd.exe}
+    family: filesystem
+    agent: true
+    run:
+      # the pipeline step adds `-m <$MFT> --mno` for a $J (parent paths, no second $MFT CSV)
+      args: ["-f", "{input}", "--csv", "{out_dir}", "--csvf", "{name}.csv"]
+      input_flag_mode: each_file
+      inputs: ["$MFT", "$Extend/$J"]
+    ez:
+      step: ez_mftecmd
+      engine_keys:
+        mft: {dissect_prefixes: [mft], fallback: [mft.records]}
+        usnjrnl: {dissect_prefixes: [usnjrnl], fallback: [usnjrnl]}
+
+  - name: PECmd
+    kind: cli
+    description: Prefetch parser
+    source: {url: "https://download.ericzimmermanstools.com/net/PECmd.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/PECmd, exe: PECmd.exe}
+    family: execution
+    agent: true
+    run:
+      args: ["-d", "{input_dir}", "--csv", "{out_dir}", "--csvf", "{name}.csv", "-q"]
+      input_flag_mode: dir
+      inputs: ["Windows/Prefetch/*.pf"]
+    ez:
+      step: ez_pecmd
+      engine_keys:
+        prefetch: {dissect_prefixes: [prefetch], fallback: [prefetch]}
+
+  - name: AmcacheParser
+    kind: cli
+    description: Amcache.hve parser
+    source: {url: "https://download.ericzimmermanstools.com/net/AmcacheParser.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/AmcacheParser, exe: AmcacheParser.exe}
+    family: execution
+    agent: true
+    run:
+      # writes {name}_<Kind>.csv (ProgramEntries, UnassociatedFileEntries ...); -i: the file entries of
+      # each program too (AssociatedFileEntries)
+      args: ["-f", "{input}", "--csv", "{out_dir}", "--csvf", "{name}.csv", "-i"]
+      input_flag_mode: file
+      inputs: ["Windows/AppCompat/Programs/Amcache.hve"]
+    ez:
+      step: ez_amcacheparser
+      engine_keys:
+        amcache: {dissect_prefixes: [amcache], fallback: [amcache.applications, amcache.application_files]}
+
+  - name: AppCompatCacheParser
+    kind: cli
+    description: AppCompatCache (shimcache) parser for the SYSTEM hive
+    source: {url: "https://download.ericzimmermanstools.com/net/AppCompatCacheParser.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/AppCompatCacheParser, exe: AppCompatCacheParser.exe}
+    family: execution
+    agent: true
+    run:
+      args: ["-f", "{input}", "--csv", "{out_dir}", "--csvf", "{name}.csv"]
+      input_flag_mode: file
+      inputs: ["Windows/System32/config/SYSTEM"]
+    ez:
+      step: ez_appcompatcacheparser
+      engine_keys:
+        shimcache: {dissect_prefixes: [shimcache], fallback: [shimcache]}
+
+  - name: RECmd
+    kind: cli
+    description: Registry hive parser driven by batch files (BatchExamples)
+    source: {url: "https://download.ericzimmermanstools.com/net/RECmd.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/RECmd, exe: RECmd.exe, data_dirs: [BatchExamples]}
+    family: persistence
+    agent: true
+    agent_options:
+      key: {flag: --kn, kind: text}
+      value: {flag: --vn, kind: text}
+      batch: {flag: --bn, kind: batch}
+      recover: {flag: --recover, kind: bool}
+    run:
+      # the pipeline step runs it once on the whole extraction, with --bn set to settings.ez_recmd_batch
+      args: ["-d", "{input_dir}", "--bn", "{exe_dir}/BatchExamples/DFIRBatch.reb", "--csv", "{out_dir}",
+             "--csvf", "{name}.csv"]
+      input_flag_mode: dir
+      inputs:
+        - "Windows/System32/config/{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}"
+        - "Users/*/NTUSER.DAT"
+        - "Users/*/AppData/Local/Microsoft/Windows/UsrClass.dat"
+    ez:
+      step: ez_recmd
+      engine_keys:
+        registry:
+          dissect_prefixes: [runkeys, services, userassist, bam, mru]
+          fallback: [runkeys, services, userassist, bam, mru.opensave, mru.lastvisited, mru.recentdocs,
+                     mru.run, mru.acmru, mru.mstsc, mru.networkdrive, mru.msoffice]
+
+  - name: LECmd
+    kind: cli
+    description: Shortcut (.lnk) file parser
+    source: {url: "https://download.ericzimmermanstools.com/net/LECmd.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/LECmd, exe: LECmd.exe}
+    family: user_activity
+    agent: true
+    run:
+      args: ["-d", "{input_dir}", "--csv", "{out_dir}", "--csvf", "{name}.csv", "-q"]
+      input_flag_mode: dir
+      inputs: ["**/*.lnk"]
+    ez:
+      step: ez_lecmd
+      engine_keys:
+        lnk: {dissect_prefixes: [lnk], fallback: [lnk]}
+
+  - name: JLECmd
+    kind: cli
+    description: Jump list (Automatic/CustomDestinations) parser
+    source: {url: "https://download.ericzimmermanstools.com/net/JLECmd.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/JLECmd, exe: JLECmd.exe}
+    family: user_activity
+    agent: true
+    run:
+      # writes {name}_AutomaticDestinations.csv and {name}_CustomDestinations.csv
+      args: ["-d", "{input_dir}", "--csv", "{out_dir}", "--csvf", "{name}.csv", "-q"]
+      input_flag_mode: dir
+      inputs: ["Users/*/AppData/Roaming/Microsoft/Windows/Recent/{AutomaticDestinations,CustomDestinations}/*"]
+    ez:
+      step: ez_jlecmd
+      engine_keys:
+        jumplist: {dissect_prefixes: [jumplist], fallback: []}
+
+  - name: SBECmd
+    kind: cli
+    description: Shellbags parser for NTUSER.DAT and UsrClass.dat
+    source: {url: "https://download.ericzimmermanstools.com/net/SBECmd.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/SBECmd, exe: SBECmd.exe}
+    family: user_activity
+    agent: true
+    run:
+      args: ["-d", "{input_dir}", "--csv", "{out_dir}"]
+      input_flag_mode: dir
+      inputs: ["Users/*/NTUSER.DAT", "Users/*/AppData/Local/Microsoft/Windows/UsrClass.dat"]
+    ez:
+      step: ez_sbecmd
+      engine_keys:
+        shellbags: {dissect_prefixes: [shellbags], fallback: [shellbags]}
+
+  - name: RBCmd
+    kind: cli
+    description: Recycle Bin ($I) parser
+    source: {url: "https://download.ericzimmermanstools.com/net/RBCmd.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/RBCmd, exe: RBCmd.exe}
+    family: filesystem
+    agent: true
+    run:
+      args: ["-d", "{input_dir}", "--csv", "{out_dir}", "--csvf", "{name}.csv", "-q"]
+      input_flag_mode: dir
+      inputs: ["$Recycle.Bin/*/$I*"]
+    ez:
+      step: ez_rbcmd
+      engine_keys:
+        recyclebin: {dissect_prefixes: [recyclebin], fallback: [recyclebin]}
+
+  - name: SrumECmd
+    kind: cli
+    description: SRUM database (SRUDB.dat) parser
+    source: {url: "https://download.ericzimmermanstools.com/net/SrumECmd.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/SrumECmd, exe: SrumECmd.exe}
+    family: network
+    agent: true
+    run:
+      args: ["-f", "{input}", "--csv", "{out_dir}"]
+      input_flag_mode: file
+      inputs: ["Windows/System32/sru/SRUDB.dat"]
+    ez:
+      step: ez_srumecmd
+      engine_keys:
+        sru: {dissect_prefixes: [sru], fallback: [sru.application, sru.network_data, sru.network_connectivity]}
+
+  - name: SQLECmd
+    kind: cli
+    description: SQLite parser driven by maps (browser history and more)
+    source: {url: "https://download.ericzimmermanstools.com/net/SQLECmd.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/SQLECmd, exe: SQLECmd.exe, data_dirs: [Maps]}
+    family: browser
+    agent: true
+    run:
+      args: ["-d", "{input_dir}", "--csv", "{out_dir}"]
+      input_flag_mode: dir
+      inputs:
+        - "Users/*/AppData/Local/Google/Chrome/User Data/*/History"
+        - "Users/*/AppData/Local/Microsoft/Edge/User Data/*/History"
+        - "Users/*/AppData/Roaming/Mozilla/Firefox/Profiles/*/places.sqlite"
+    ez:
+      step: ez_sqlecmd
+      engine_keys:
+        browser: {dissect_prefixes: [browser], fallback: [browser.history]}
+
+  - name: WxTCmd
+    kind: cli
+    description: Windows 10 Timeline (ActivitiesCache.db) parser
+    source: {url: "https://download.ericzimmermanstools.com/net/WxTCmd.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/WxTCmd, exe: WxTCmd.exe}
+    family: user_activity
+    agent: true
+    run:
+      args: ["-f", "{input}", "--csv", "{out_dir}"]
+      input_flag_mode: each_file
+      inputs: ["Users/*/AppData/Local/ConnectedDevicesPlatform/*/ActivitiesCache.db"]
+    ez:
+      step: ez_wxtcmd
+      engine_keys:
+        windows_timeline: {dissect_prefixes: [activitiescache], fallback: [activitiescache]}
+
+  - name: RecentFileCacheParser
+    kind: cli
+    description: RecentFileCache.bcf parser (Windows 7)
+    source: {url: "https://download.ericzimmermanstools.com/net/RecentFileCacheParser.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/RecentFileCacheParser, exe: RecentFileCacheParser.exe}
+    family: execution
+    agent: true
+    run:
+      args: ["-f", "{input}", "--csv", "{out_dir}", "--csvf", "{name}.csv"]
+      input_flag_mode: file
+      inputs: ["Windows/AppCompat/Programs/RecentFileCache.bcf"]
+    ez:
+      step: ez_recentfilecacheparser
+      engine_keys:
+        recentfilecache: {dissect_prefixes: [recentfilecache], fallback: [recentfilecache]}
+
+  # agent-callable, no pipeline step
+  - name: bstrings
+    kind: cli
+    description: Strings extractor with regex and string filters
+    source: {url: "https://download.ericzimmermanstools.com/net/bstrings.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/bstrings, exe: bstrings.exe}
+    agent: true
+    agent_options:
+      min_length: {flag: -m, kind: int}
+      string: {flag: --ls, kind: text}
+      regex: {flag: --lr, kind: token}
+      quiet: {flag: -q, kind: bool}
+    run:
+      args: ["-f", "{input}", "-o", "{out_dir}/bstrings.txt"]
+      input_flag_mode: file
+
+  - name: rla
+    kind: cli
+    description: Registry transaction log replay (writes clean copies of dirty hives)
+    source: {url: "https://download.ericzimmermanstools.com/net/rla.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/rla, exe: rla.exe}
+    agent: true
+    run:
+      args: ["-f", "{input}", "--out", "{out_dir}"]
+      input_flag_mode: file
+
+  # GUIs: opened by the examiner from the console, never by agents
+  - name: TimelineExplorer
+    kind: gui
+    description: CSV/XLSX timeline viewer
+    source: {url: "https://download.ericzimmermanstools.com/net/TimelineExplorer.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/TimelineExplorer, exe: TimelineExplorer.exe}
+    ez:
+      gui_opens: ["*.csv", "*.tsv", "*.xlsx"]
+
+  - name: RegistryExplorer
+    kind: gui
+    description: Registry hive viewer
+    source: {url: "https://download.ericzimmermanstools.com/net/RegistryExplorer.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/RegistryExplorer, exe: RegistryExplorer.exe}
+    ez:
+      gui_opens: [system, software, sam, security, default, ntuser.dat, usrclass.dat, amcache.hve, "*.hve"]
+
+  - name: ShellBagsExplorer
+    kind: gui
+    description: Shellbags viewer
+    source: {url: "https://download.ericzimmermanstools.com/net/ShellBagsExplorer.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/ShellBagsExplorer, exe: ShellBagsExplorer.exe}
+    ez:
+      gui_opens: [ntuser.dat, usrclass.dat]
+
+  - name: JumpListExplorer
+    kind: gui
+    description: Jump list viewer
+    source: {url: "https://download.ericzimmermanstools.com/net/JumpListExplorer.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/JumpListExplorer, exe: JumpListExplorer.exe}
+    ez:
+      gui_opens: ["*.automaticdestinations-ms", "*.customdestinations-ms"]
+
+  - name: EZViewer
+    kind: gui
+    description: Viewer for text, CSV, JSON, PDF and Office documents
+    source: {url: "https://download.ericzimmermanstools.com/net/EZViewer.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/EZViewer, exe: EZViewer.exe}
+    ez:
+      # the console refuses EZViewer on 01_evidence and 02_extracted (attacker documents); only
+      # analysis outputs are opened with it (see dfir.console.openin)
+      gui_opens: ["*.txt", "*.csv", "*.log", "*.json", "*.md", "*.pdf", "*.docx", "*.xlsx"]
+
+  - name: hasher
+    kind: gui
+    description: File hashing GUI
+    source: {url: "https://download.ericzimmermanstools.com/net/hasher.zip"}
+    authenticode: *ez_signers
+    install: {dir: eztools/hasher, exe: Hasher.exe}

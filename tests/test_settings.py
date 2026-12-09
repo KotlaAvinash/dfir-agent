@@ -128,7 +128,8 @@ def test_shipped_yaml_equals_dataclass_defaults():
     from dfir.settings import Settings
     cfg = Path(__file__).parents[1] / "config"
     s = load_settings(cfg / "settings.yaml")
-    expected = Settings(workers=s.workers, tools=s.tools, log_profiles_dir=cfg / "log_profiles")
+    expected = Settings(workers=s.workers, tools=s.tools, log_profiles_dir=cfg / "log_profiles",
+                        user_tools_dir=cfg / "tools")
     assert s == expected
     assert dataclasses.replace(expected) == s
 
@@ -149,7 +150,8 @@ def test_documented_values_in_the_yaml_equal_the_defaults(tmp_path):
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "settings.yaml").write_text("\n".join(out) + "\n", encoding="utf-8")
     s = load_settings(tmp_path / "config" / "settings.yaml")
-    d = Settings(workers=s.workers, tools=s.tools, log_profiles_dir=tmp_path / "config" / "log_profiles")
+    d = Settings(workers=s.workers, tools=s.tools, log_profiles_dir=tmp_path / "config" / "log_profiles",
+                 user_tools_dir=tmp_path / "config" / "tools")
     d.cases_root = s.cases_root  # the one documented example path (no default to compare with)
     assert s.cases_root is not None
     # `team` is a raw mapping parsed by TeamSettings: compare the parsed values instead (skills_dir is
@@ -169,6 +171,73 @@ def test_memory_limit_overflow_rejected_naming_field():
     for bad in ("1e400GB", "infGB", "nanGB"):
         with pytest.raises(ValueError, match="loader_memory_limit"):
             Settings(workers=1, tools={}, loader_memory_limit=bad)
+
+
+@pytest.mark.parametrize("field", ["tool_run_timeout_s", "yara_max_file_bytes"])
+@pytest.mark.parametrize("bad", [0, -5, 1.5, "600", True, None])
+def test_positive_int_tool_settings_are_enforced(field, bad):
+    from dfir.settings import Settings
+    with pytest.raises(ValueError, match=field):
+        Settings(workers=1, tools={}, **{field: bad})
+    assert getattr(Settings(workers=1, tools={}, **{field: 7}), field) == 7
+
+
+def test_tool_settings_defaults_and_relative_dir(tmp_path):
+    from dfir.eztools.catalog import DEFAULT_ARTIFACT_ENGINE
+    from dfir.settings import DEFAULT_ARTIFACT_CATEGORIES, Settings
+    s = Settings(workers=1, tools={})
+    assert s.tools_dir is None and s.user_tools_dir is None
+    assert s.artifact_engine == DEFAULT_ARTIFACT_ENGINE and s.artifact_engine is not DEFAULT_ARTIFACT_ENGINE
+    assert s.ez_recmd_batch == "DFIRBatch.reb" and s.tool_run_timeout_s == 600
+    assert s.yara_rule_sets == ["yara-forge-core"] and s.yara_max_file_bytes == 268435456
+    for key, cat in (("windows_timeline", "execution"), ("sqlite", "browser"),
+                     ("recentfilecache", "execution"), ("shellbags", "filesystem"),
+                     ("sru", "execution"), ("yara", "edr"), ("capa", "edr"), ("evtx", "eventlogs")):
+        assert DEFAULT_ARTIFACT_CATEGORIES[key] == cat, key
+    (tmp_path / "config").mkdir()
+    f = tmp_path / "config" / "settings.yaml"
+    f.write_text("workers: 1\ntools_dir: tools/x\nartifact_engine:\n  prefetch: dissect\n", encoding="utf-8")
+    s = load_settings(f)
+    assert s.tools_dir == tmp_path / "tools" / "x"
+    assert s.user_tools_dir == tmp_path / "config" / "tools"
+    assert s.artifact_engine == {**DEFAULT_ARTIFACT_ENGINE, "prefetch": "dissect"}
+    f.write_text("workers: 1\nuser_tools_dir: my tools\n", encoding="utf-8")
+    assert load_settings(f).user_tools_dir == tmp_path / "my tools"  # relative: against the repo root
+    absolute = tmp_path / "abs tools"
+    f.write_text(f"workers: 1\nuser_tools_dir: '{absolute.as_posix()}'\n", encoding="utf-8")
+    assert load_settings(f).user_tools_dir == absolute
+    f.write_text("workers: 1\nartifact_engine:\n  prefetch: sometimes\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="artifact_engine"):
+        load_settings(f)
+
+
+def test_ez_recmd_batch_must_be_bare_name():
+    from dfir.settings import Settings
+    assert Settings(workers=1, tools={}, ez_recmd_batch="Kroll_Batch.reb").ez_recmd_batch == "Kroll_Batch.reb"
+    for bad in ("..\\x.reb", "../x.reb", "sub/x.reb", "C:x.reb", "C:\\x.reb", "..", ".", "", "x\0.reb", 5):
+        with pytest.raises(ValueError, match="ez_recmd_batch"):
+            Settings(workers=1, tools={}, ez_recmd_batch=bad)
+
+
+def test_yara_rule_sets_must_name_rules_entries(tmp_path):
+    from dfir.settings import Settings
+    (tmp_path / "config" / "tools").mkdir(parents=True)
+    f = tmp_path / "config" / "settings.yaml"
+    f.write_text("workers: 1\nyara_rule_sets: [yara-forge-core, yara-forge-extended]\n", encoding="utf-8")
+    assert load_settings(f).yara_rule_sets == ["yara-forge-core", "yara-forge-extended"]
+    for bad in ("capa", "nope", "my-rules"):
+        f.write_text(f"workers: 1\nyara_rule_sets: [{bad}]\n", encoding="utf-8")
+        with pytest.raises(ValueError, match=f"yara_rule_sets.*{bad}"):
+            load_settings(f)
+    # a user rules entry (config/tools next to the settings file) may be named
+    (tmp_path / "config" / "tools" / "rules.yaml").write_text(
+        "tools:\n  - name: my-rules\n    kind: rules\n"
+        f"    source: {{url: https://example.invalid/r.zip, sha256: {'b' * 64}}}\n"
+        "    install: {rules_glob: '**/*.yar'}\n", encoding="utf-8")
+    assert load_settings(f).yara_rule_sets == ["my-rules"]
+    for bad in ("yara-forge-core", [""], [5], None):
+        with pytest.raises(ValueError, match="yara_rule_sets"):
+            Settings(workers=1, tools={}, yara_rule_sets=bad)
 
 
 def test_memory_plugin_groups_default_and_validation():

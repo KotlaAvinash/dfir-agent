@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import inspect
 import json
 import multiprocessing as mp
 import os
@@ -39,7 +40,9 @@ from dfir.logs.profiles import load_profiles
 from dfir.pathsafe import long_path
 from dfir.intake.log_sources import parse_context
 from dfir.intake.manifest import EvidenceItem, Manifest
+from dfir.parsers.dissect_windows import owned_plugins
 from dfir.pipeline import avblock
+from dfir.pipeline import base as pbase
 from dfir.pipeline.base import StepContext, StepOutput, get_parser
 from dfir.pipeline.playbooks import USE_SETTINGS, Playbook, load_playbook
 from dfir.settings import Settings
@@ -465,8 +468,27 @@ def _resume_key(item: EvidenceItem, st, settings: Settings, cache: dict, case: C
     host, so editing the profile or answering a question re-parses the source."""
     if st.parser == "listing_check":
         return acquisition.listing_check_key(case, item) if case is not None else ""
+    cls = pbase._REGISTRY.get(st.parser)
+    if cls is not None and callable(getattr(cls, "resume_key", None)):
+        # the parser knows what its result depends on (an EZ step: tool version, exe hash, engines);
+        # a parser whose resume_key takes ``params`` gets the group step's params (registry_tool)
+        try:
+            params = dict(getattr(st, "params", None) or {})
+            if params and "params" in inspect.signature(cls.resume_key).parameters:
+                return str(cls().resume_key(item, settings, params=params) or "")
+            return str(cls().resume_key(item, settings) or "")
+        except Exception:  # noqa: BLE001 - an unknown key only means 'reuse as before'
+            return ""
     if getattr(st, "params", None):  # an expanded group step: editing the group's list reruns it
-        return "params:" + json.dumps(st.params, sort_keys=True)
+        key = "params:" + json.dumps(st.params, sort_keys=True)
+        if st.parser == "dissect_windows":  # the plugins handed to an EZ step change the group's rows
+            try:
+                owned = owned_plugins([str(p) for p in st.params.get("plugins") or []], settings)
+            except Exception:  # noqa: BLE001
+                owned = {}
+            if owned:
+                key += "|engine:" + json.dumps(owned, sort_keys=True)
+        return key
     if st.parser != "log_parse":
         return ""
     folder = getattr(settings, "log_profiles_dir", None)
@@ -614,18 +636,25 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
             else:
                 todo[key] = (item, st)
 
+    def follows_inputs(st) -> bool:
+        """Steps that read what the steps they come after wrote (listing_check, the EZ tool steps on
+        02_extracted): redone when one of those runs again."""
+        return st.parser == "listing_check" or bool(
+            getattr(pbase._REGISTRY.get(st.parser), "follows_inputs", False))
+
     # A reused step whose input is produced again is stale: a step whose ``needs`` (transitively)
     # include a step re-run for a reason (its output was removed, its pending rows changed) ran on
-    # that step's earlier, incomplete output; listing_check compares what the steps it comes
-    # ``after`` wrote, so it is redone whenever one of them runs. Plain ``after`` is ordering only.
+    # that step's earlier, incomplete output; listing_check and the EZ tool steps (follows_inputs)
+    # read what the steps they come ``after`` / ``need`` wrote, so they are redone whenever one of
+    # them runs. Plain ``after`` is ordering only for every other step.
     moved = True
     while moved:
         moved = False
         for key in [k for k in order if k in records]:
             item, st = planned[key]
             src = next((n for n in st.needs if (key[0], n) in rerun_why), None)
-            redo_listing = st.parser == "listing_check" and any((key[0], n) in todo for n in st.after)
-            if src is None and not redo_listing:
+            redo_follow = follows_inputs(st) and any((key[0], n) in todo for n in [*st.after, *st.needs])
+            if src is None and not redo_follow:
                 continue
             records.pop(key)
             settled.pop(key, None)
@@ -877,6 +906,9 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                                    duplicates=len(out.artifacts.get("duplicates") or {}))
             else:
                 details = {"rows_loaded": rows_loaded, "notes": notes, "timeout_s": step_timeout(st)}
+                engine = out.artifacts.get("engine") if isinstance(out.artifacts, dict) else None
+                if isinstance(engine, str):
+                    details["engine"] = engine
                 if verdict is not None:
                     details.update(acquisition_match=verdict, media_hashes=acquisition.media_hashes(item),
                                    acquisition_hashes=dict(item.acquisition_hashes),
@@ -1110,7 +1142,8 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                                       {n: arts.get((key[0], n), {}) for n in st.needs},
                                       case.extracted_dir / (item.label or item.evidence_id),
                                       params=dict(getattr(st, "params", None) or {}),
-                                      timeout_s=step_timeout(st))
+                                      timeout_s=step_timeout(st),
+                                      parsed_dir=case.parsed_dir / (item.label or item.evidence_id))
                     ready.append((key, item, st, ctx, type(parser).__module__))
             while ready and len(running) < workers:
                 if ready[0][2].parser in _ANSWER_STEPS:

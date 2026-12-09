@@ -282,3 +282,17 @@ button { font: inherit; color: inherit; }
 .pager { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
 .pager button:disabled { opacity: 0.4; cursor: default; }
 .output { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+
+/* Task 11: tool cards, coverage, run actions, forms */
+.tool-cards { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; }
+.tool-card .tool-files { margin-top: 6px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.family h3 { text-transform: capitalize; }
+tr.hl td { background: #3a2c0d; }
+.run-actions, .header-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.run-actions button, .header-actions button, .newcase button, .answer button, .keyform button { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+button.danger { color: var(--bad); border-color: var(--bad); }
+.confirm { display: flex; gap: 6px; align-items: center; }
+.newcase { display: flex; flex-direction: column; gap: 8px; max-width: 640px; }
+.newcase label { display: flex; flex-direction: column; gap: 2px; }
+.answer { margin: 6px 0; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.field { display: inline-flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--muted); }

@@ -1,5 +1,6 @@
-import { getEvidence, getQuestions } from "../../api/client";
-import type { CaseDetail, EvidenceItem, Question } from "../../api/types";
+import { useState, type FormEvent } from "react";
+import { answerQuestion, getEvidence, getQuestions } from "../../api/client";
+import type { CaseDetail, EvidenceItem, ProcessingStatus, Question } from "../../api/types";
 import { useCase } from "../../shell/CaseContext";
 import { PhaseLog } from "./PhaseLog";
 import { baseName, CommandBox, formatBytes, PhaseHeader, Section, shellWord, StatusPill, useResource } from "./common";
@@ -29,6 +30,7 @@ export function EvidenceBody({ item }: { item: EvidenceItem }) {
     ["Size", formatBytes(item.size)],
     ["Playbook", item.playbook],
     ["Status", item.status],
+    ["Processing", item.processing ? item.processing.replace(/_/g, " ") : null],
     ["SHA-256", item.sha256],
     ["MD5", item.md5],
   ];
@@ -67,6 +69,34 @@ export function EvidenceBody({ item }: { item: EvidenceItem }) {
               <li key={n}>{n}</li>
             ))}
           </ul>
+        </>
+      )}
+    </>
+  );
+}
+
+const PROCESSING: Record<ProcessingStatus, { text: string; cls: string }> = {
+  parsed: { text: "parsed", cls: "ok" },
+  parsed_with_limitations: { text: "parsed with limitations", cls: "warn" },
+  failed: { text: "failed", cls: "bad" },
+  not_started: { text: "not started", cls: "q" },
+};
+
+/**
+ * A3: the derived processing status, plus the manifest status where it says something (encrypted,
+ * attached, missing ...). The manifest's "pending" is only its intake default, so it is not shown
+ * once the server derives a processing status.
+ */
+export function ItemStatus({ e }: { e: EvidenceItem }) {
+  const p = e.processing ? PROCESSING[e.processing] : undefined;
+  if (!p) return <StatusPill status={e.status} />;
+  return (
+    <>
+      <span className={`pill ${p.cls}`}>{p.text}</span>
+      {e.status !== "pending" && (
+        <>
+          {" "}
+          <StatusPill status={e.status} />
         </>
       )}
     </>
@@ -117,7 +147,7 @@ export function EvidenceTable({ items }: { items: readonly EvidenceItem[] }) {
               <td>{formatBytes(e.size)}</td>
               <td className="mono">{e.playbook ?? "–"}</td>
               <td>
-                <StatusPill status={e.status} />
+                <ItemStatus e={e} />
               </td>
               <td>
                 {reasons.length === 0 ? "–" : reasons.map((n) => <div key={n}>{n}</div>)}
@@ -141,7 +171,85 @@ export function answerCommand(q: Question, detail: CaseDetail | null): { command
   };
 }
 
-export function QuestionsPanel({ questions }: { questions: readonly Question[] }) {
+/**
+ * The answer control a question kind needs (A1): a select of yes and the guessed profiles for a log
+ * type confirmation, a number for a year, a password box for an archive password (never echoed back),
+ * text otherwise. Posts to the answer endpoint and shows the server's error detail.
+ */
+export function AnswerBox({ q, onAnswered }: { q: Question; onAnswered?: () => void }) {
+  const { caseId } = useCase();
+  const confirmOptions = q.kind === "confirm_log_type" ? ["yes", ...q.guesses.map((g) => g.profile).filter((p) => p !== "yes")] : null;
+  const [value, setValue] = useState(confirmOptions ? confirmOptions[0] : "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const id = `answer-${q.id}`;
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!value.trim()) return;
+    setBusy(true);
+    setError(null);
+    setDone(null);
+    try {
+      const res = await answerQuestion(caseId, q.id, value);
+      if (q.kind === "archive") setValue("");
+      setDone(`recorded${res.answer ? `: ${res.answer}` : ""}`);
+      onAnswered?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "the answer could not be recorded");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  let control;
+  if (confirmOptions) {
+    control = (
+      <select id={id} value={value} onChange={(e) => setValue(e.target.value)}>
+        {confirmOptions.map((o) => (
+          <option key={o} value={o}>
+            {o}
+          </option>
+        ))}
+      </select>
+    );
+  } else if (q.kind === "archive") {
+    control = <input id={id} type="password" autoComplete="new-password" value={value} onChange={(e) => setValue(e.target.value)} />;
+  } else if (q.kind === "year") {
+    control = <input id={id} type="number" min={1990} max={2100} value={value} onChange={(e) => setValue(e.target.value)} />;
+  } else {
+    const placeholder =
+      q.kind === "timezone" ? "UTC, +HH:MM or Europe/Berlin" : q.kind === "log_type" ? "profile name or a short description" : undefined;
+    control = (
+      <input id={id} type="text" autoComplete="off" value={value} placeholder={placeholder} list={q.guesses.length ? `${id}-g` : undefined} onChange={(e) => setValue(e.target.value)} />
+    );
+  }
+
+  return (
+    <form className="answer" autoComplete="off" onSubmit={(e) => void submit(e)}>
+      <label htmlFor={id}>Answer {q.id}</label> {control}
+      {q.kind === "log_type" && q.guesses.length > 0 && (
+        <datalist id={`${id}-g`}>
+          {q.guesses.map((g) => (
+            <option key={g.profile} value={g.profile} />
+          ))}
+        </datalist>
+      )}{" "}
+      <button type="submit" disabled={busy || !value.trim()} aria-label={`Submit answer to ${q.id}`}>
+        Submit
+      </button>
+      {done && <span className="hint"> {done}</span>}
+      {error && (
+        <p className="hint err" role="alert">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
+export function QuestionsPanel({ questions, onAnswered }: { questions: readonly Question[]; onAnswered?: () => void }) {
   const { detail } = useCase();
   const open = questions.filter((q) => q.status === "open");
   const answered = questions.filter((q) => q.status === "answered");
@@ -154,7 +262,7 @@ export function QuestionsPanel({ questions }: { questions: readonly Question[] }
       ) : (
         <>
           <p className="hint">
-            Answer a question by running its command in a terminal. Replace {"<value>"} with your answer
+            Answer a question here, or by running its command in a terminal. Replace {"<value>"} with your answer
             {needsFolder ? (
               <>
                 {" "}
@@ -178,6 +286,8 @@ export function QuestionsPanel({ questions }: { questions: readonly Question[] }
                     </div>
                   )}
                   {q.samples.length > 0 && <pre>{q.samples.join("\n")}</pre>}
+                  <AnswerBox q={q} onAnswered={onAnswered} />
+                  <div className="hint">Or in a terminal:</div>
                   <CommandBox command={command} label={`command for ${q.id}`} />
                 </li>
               );
@@ -195,10 +305,15 @@ export function QuestionsPanel({ questions }: { questions: readonly Question[] }
 }
 
 export function Identification() {
-  const { caseId, detail, view } = useCase();
+  const { caseId, detail, view, reload } = useCase();
+  const [answered, setAnswered] = useState(0);
   const idStatus = view?.phases.find((p) => p.phase === "identification")?.status ?? "";
   const evidence = useResource(() => getEvidence(caseId), caseId, `${idStatus}|${view?.phases.length ?? 0}`);
-  const questions = useResource(() => getQuestions(caseId), caseId, detail?.open_questions ?? 0);
+  const questions = useResource(() => getQuestions(caseId), caseId, `${detail?.open_questions ?? 0}|${answered}`);
+  const onAnswered = () => {
+    setAnswered((n) => n + 1);
+    reload();
+  };
   return (
     <div className="panel-body">
       <PhaseHeader phase="identification" />
@@ -216,7 +331,7 @@ export function Identification() {
         isEmpty={() => false}
         empty=""
       >
-        {(qs) => <QuestionsPanel questions={qs} />}
+        {(qs) => <QuestionsPanel questions={qs} onAnswered={onAnswered} />}
       </Section>
       <PhaseLog phase="identification" />
     </div>

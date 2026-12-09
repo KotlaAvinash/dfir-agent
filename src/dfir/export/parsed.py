@@ -380,10 +380,24 @@ def write_parsed_index(case: Case, files: list[OutputFile]) -> OutputFile:
     return out.commit()
 
 
+RAW_TOOL_DIRS = ("ez", "tools")  # 03_parsed/<label>/<these>/: raw tool output written by the steps
+
+
+def _raw_tool_output(p: Path, parsed_dir: Path) -> bool:
+    """Is ``p`` under ``03_parsed/<label>/ez/`` or ``03_parsed/<label>/tools/``? (A step's raw tool
+    CSVs: evidence the export did not write and must never prune.)"""
+    try:
+        parts = p.relative_to(parsed_dir).parts
+    except ValueError:
+        return False
+    return len(parts) >= 3 and parts[1].lower() in RAW_TOOL_DIRS
+
+
 def prune_stale_exports(case: Case, written: list[OutputFile]) -> list[str]:
     """Delete every ``*.csv`` under 03_parsed, 04_detections and 05_timeline that this run did not
-    write (an artifact, channel, host or detection source that is gone). Returns the removed paths;
-    a file that cannot be removed is left and reported as ``"<path> (not removed: <error>)"``."""
+    write (an artifact, channel, host or detection source that is gone). The raw tool output under
+    ``03_parsed/<label>/ez/`` and ``03_parsed/<label>/tools/`` is never touched. Returns the removed
+    paths; a file that cannot be removed is left and reported as ``"<path> (not removed: <error>)"``."""
     import stat
     keep = {os.path.normcase(str(Path(f.path).resolve())) for f in written}
     removed: list[str] = []
@@ -391,6 +405,8 @@ def prune_stale_exports(case: Case, written: list[OutputFile]) -> list[str]:
         if not base.is_dir():
             continue
         for p in sorted(base.rglob("*.csv")):
+            if base == case.parsed_dir and _raw_tool_output(p, base):
+                continue
             if os.path.normcase(str(p.resolve())) in keep:
                 continue
             try:
@@ -400,6 +416,9 @@ def prune_stale_exports(case: Case, written: list[OutputFile]) -> list[str]:
             except OSError as e:
                 removed.append(f"{p} (not removed: {type(e).__name__}: {e})")
         for d in sorted((x for x in base.rglob("*") if x.is_dir()), reverse=True):
+            if base == case.parsed_dir and (_raw_tool_output(d, base)
+                                            or _raw_tool_output(d / "x", base)):
+                continue  # the raw tool folders are the steps' to manage
             try:
                 d.rmdir()  # empty leftovers only
             except OSError:

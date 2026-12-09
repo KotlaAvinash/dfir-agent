@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,8 +15,20 @@ from dfir.console.caseread import case_rel
 
 TOOL_LOG_PREFIX = "logs/3-examination/tools/"
 AGENT_LOG_PREFIX = "logs/4-analysis/agents/"
+PARSED_PREFIX = "03_parsed/"
 LOG_TAIL_LINES = 50
 LOG_TAIL_BYTES = 65536
+FINAL_STATUSES = ("done", "partial", "failed", "skipped", "interrupted")
+OK_STATUSES = ("done", "partial")
+# a done step's note that is information, not a limitation (engine routing, reuse)
+_INFO_NOTES = ("artifact_engine is dissect for", "artifact_engine both for", "reused")
+# kinds whose items are attached to another (imaging logs, listings) or folded into one
+ATTACHED_STATUSES = ("attached", "merged")
+_NO_PLAYBOOK_NOTE = "no M1 playbook for "
+NO_CREDENTIALS_FIX = "set ANTHROPIC_API_KEY (or configure config/models.yaml) and resume the case"
+_REASON_MAX = 300
+# anything that looks like a secret value in an error text: long unbroken token-ish runs
+_SECRETISH = re.compile(r"\b(?:sk|key|tok)[-_][A-Za-z0-9_-]{8,}|[A-Za-z0-9+_-]{32,}={0,2}")
 
 
 # -- helpers ------------------------------------------------------------------
@@ -74,6 +87,18 @@ def run_records(records: list[dict], run_id: str | None) -> list[dict]:
     if run_id is None:
         return []
     return [r for r in records if r.get("run_id") == run_id]
+
+
+def evidence_paths(run_recs: list[dict]) -> list[str]:
+    """The evidence paths the run was started with (its ``run_started`` record's
+    ``details.evidence``): what Resume posts again. Non-text, empty and NUL entries are dropped."""
+    for r in reversed(run_recs):
+        if r.get("kind") == "run_started":
+            ev = _details(r).get("evidence")
+            if not isinstance(ev, list):
+                return []
+            return [p for p in ev if isinstance(p, str) and p.strip() and "\x00" not in p]
+    return []
 
 
 def run_status(run_recs: list[dict], live: bool, lock_supported: bool) -> str:
@@ -142,17 +167,52 @@ def _phase_status(recs: list[dict], live: bool) -> tuple[str, dict | None]:
     return ("running" if live else "interrupted"), start
 
 
-def _phase_info(phase: str, run_recs: list[dict], groups: list[dict], live: bool) -> str:
+def step_counts(steps_or_statuses) -> dict:
+    """The one definition of step counts (A7): ``finished`` = any final status (done, partial,
+    failed, skipped, interrupted); ``done`` = done or partial; ``running``; ``total``. Takes the
+    ``steps`` list (dicts with ``status``) or plain status strings."""
+    sts = [s.get("status") if isinstance(s, dict) else s for s in steps_or_statuses]
+    return {"total": len(sts), "finished": sum(1 for s in sts if s in FINAL_STATUSES),
+            "done": sum(1 for s in sts if s in OK_STATUSES), "running": sum(1 for s in sts if s == "running")}
+
+
+def evidence_counts(run_recs: list[dict], manifest: list[dict] | None = None) -> dict:
+    """The one definition of the evidence item count (A4), shared by Identification ("N items") and
+    Preservation ("h/N hashed"): an item is one identified in this run whose status is not attached
+    or merged (an imaging log attached to its image, a member folded into a log source); those are
+    counted apart as ``attached``. Hashed: a hash step done in this run, or a hash in the manifest
+    (an item hashed by an earlier run is not hashed again)."""
+    status: dict = {}
+    for r in run_recs:
+        if r.get("phase") == "identification" and r.get("kind") == "step_finished" \
+                and r.get("action") == "identify":
+            status[r.get("evidence_id")] = _details(r).get("status")
+    by_id = {m.get("evidence_id"): m for m in manifest or [] if isinstance(m, dict)}
+    for eid in status:  # the manifest's status is the latest (an item may be attached after identify)
+        if eid in by_id and by_id[eid].get("status"):
+            status[eid] = by_id[eid]["status"]
+    hashed = {g["start"].get("evidence_id") if g["start"] else g["finish"].get("evidence_id")
+              for g in _steps_of_phase(run_recs, "preservation")
+              if g["finish"] is not None and g["finish"].get("status") in OK_STATUSES}
+    hashed |= {eid for eid, m in by_id.items() if m.get("sha256")}
+    items = [e for e, s in status.items() if s not in ATTACHED_STATUSES]
+    attached = [e for e, s in status.items() if s in ATTACHED_STATUSES]
+    return {"items": len(items), "attached": len(attached), "hashed": sum(1 for e in items if e in hashed),
+            "attached_hashed": sum(1 for e in attached if e in hashed)}
+
+
+def _phase_info(phase: str, run_recs: list[dict], groups: list[dict], live: bool,
+                manifest: list[dict] | None = None) -> str:
     in_phase = [r for r in run_recs if r.get("phase") == phase]
-    done = sum(1 for g in groups if g["finish"] is not None)
-    total = len(groups)
-    if phase == "identification":
-        return f"{sum(1 for r in in_phase if r.get('kind') == 'step_finished' and r.get('action') == 'identify')} items"
-    if phase == "preservation":
-        return f"{done}/{total} hashed"
+    if phase in ("identification", "preservation"):
+        c = evidence_counts(run_recs, manifest)
+        extra = f" (+{c['attached']} attached)" if c["attached"] else ""
+        if phase == "identification":
+            return f"{c['items']} items{extra}"
+        return f"{c['hashed']}/{c['items']} hashed{extra}"
     if phase == "examination":
-        running = sum(1 for g in groups if _group_status(g, live) == "running")
-        return f"{done}/{total} steps, {running} running"
+        c = step_counts(_group_status(g, live) for g in groups)
+        return f"{c['finished']}/{c['total']} steps finished ({c['done']} done), {c['running']} running"
     if phase == "analysis":
         agents = {r.get("actor") for r in in_phase if r.get("kind") == "agent_started"}
         findings = {_details(r).get("finding_id") for r in in_phase if r.get("kind") == "finding_recorded"}
@@ -166,7 +226,9 @@ def _phase_info(phase: str, run_recs: list[dict], groups: list[dict], live: bool
     return f"{verified} verified, {rejected} rejected"
 
 
-def phase_states(run_recs: list[dict], live: bool) -> list[dict]:
+def phase_states(run_recs: list[dict], live: bool, manifest: list[dict] | None = None) -> list[dict]:
+    """One entry per phase; examination's also carries ``counts`` (``step_counts``), the numbers
+    behind its "N/M steps" info, so the UI never counts steps another way."""
     out = []
     for phase in PHASE_DIRS:
         recs = [r for r in run_recs if r.get("phase") == phase]
@@ -180,8 +242,11 @@ def phase_states(run_recs: list[dict], live: bool) -> list[dict]:
             started = sum(1 for g in groups if g["start"] is not None)
             finished = sum(1 for g in groups if g["start"] is not None and g["finish"] is not None)
             progress = round(finished / started * 100) if started else 0
-        out.append({"phase": phase, "status": status, "progress": progress,
-                    "info": _phase_info(phase, run_recs, groups, live)})
+        entry = {"phase": phase, "status": status, "progress": progress,
+                 "info": _phase_info(phase, run_recs, groups, live, manifest)}
+        if phase == "examination":
+            entry["counts"] = step_counts(_group_status(g, live) for g in groups)
+        out.append(entry)
     return out
 
 
@@ -217,7 +282,44 @@ def elapsed_s(run_recs: list[dict], live: bool, now: datetime | None = None) -> 
 
 
 # -- steps ----------------------------------------------------------------------
-def steps(run_recs: list[dict], case_dir: Path, live: bool, now: datetime | None = None) -> list[dict]:
+def _registry_entry(slug: str, settings):
+    """The registry entry of a ``tool_<slug>`` step (pipeline entries first, then any entry)."""
+    from dfir.toolreg.registry import load_registry, pipeline_tool_groups
+    try:
+        reg = load_registry(settings)
+    except Exception:  # noqa: BLE001 - an unreadable user registry: no metadata, not an error
+        return None
+    for pool in (reg.pipeline_tools(), list(reg.entries.values())):
+        names = pipeline_tool_groups(pool).get(slug)
+        if names:
+            return reg.get(names[0])
+    return None
+
+
+def step_meta(action: str, settings) -> tuple[str | None, str | None]:
+    """``(family, tool_name)`` of an examination step id: ``ez_<tool>`` from the EZ catalog,
+    ``tool_<slug>`` from its registry entry, ``yara_scan`` -> malware, ``dissect_<group>`` from the
+    family of the artifact key covering the group's first plugin; else ``(None, None)``."""
+    from dfir.eztools import catalog
+    action = action or ""
+    ez = catalog.tool_for_step(action)
+    if ez is not None:
+        return ez.family, ez.name
+    if action == "yara_scan":
+        return "malware", "yara"
+    if action.startswith("tool_"):
+        entry = _registry_entry(action[len("tool_"):], settings)
+        return (entry.family, entry.name) if entry is not None else (None, None)
+    if action.startswith("dissect_"):
+        groups = getattr(settings, "dissect_plugin_groups", None) or {}
+        plugins = groups.get(action[len("dissect_"):]) or []
+        key = catalog.engine_key_for_plugin(str(plugins[0])) if plugins else None
+        return (catalog.family_for_key(key) if key else None), None
+    return None, None
+
+
+def steps(run_recs: list[dict], case_dir: Path, live: bool, now: datetime | None = None,
+          settings=None) -> list[dict]:
     out = []
     for g in _steps_of_phase(run_recs, "examination"):
         start, finish, intr = g["start"], g["finish"], g["interrupted"]
@@ -235,6 +337,12 @@ def steps(run_recs: list[dict], case_dir: Path, live: bool, now: datetime | None
                 break
         if log_rel is not None and not _really_inside(case_dir, log_rel):
             log_rel = None  # a link out of the case folder: no path, no tail
+        raw_files = []
+        for o in outputs:
+            rel = case_rel(case_dir, o.get("path") or "") if isinstance(o, dict) else None
+            if rel and rel.startswith(PARSED_PREFIX) and rel not in raw_files and _really_inside(case_dir, rel):
+                raw_files.append(rel)
+        family, tool_name = step_meta(action, settings)
         status = _group_status(g, live)
         elapsed = None
         if finish is not None:
@@ -253,6 +361,7 @@ def steps(run_recs: list[dict], case_dir: Path, live: bool, now: datetime | None
             "evidence_id": evidence_id,
             "status": status,
             "rows": _int_or_none(det.get("rows_loaded")),
+            "engine": det.get("engine") if isinstance(det.get("engine"), str) else None,
             "elapsed_s": elapsed,
             "timeout_s": _int_or_none(det.get("timeout_s")),
             "command": list(src.get("command") or []),
@@ -261,6 +370,11 @@ def steps(run_recs: list[dict], case_dir: Path, live: bool, now: datetime | None
             "log_tail": _tail(Path(case_dir) / log_rel) if log_rel else None,
             "error": error,
             "worker_slot": _int_or_none(_details(start).get("worker_slot")),
+            "family": family,
+            "tool_name": tool_name,
+            "raw_files": raw_files,
+            "log": log_rel,
+            "notes": [str(n) for n in det.get("notes") or [] if isinstance(n, str)],
         })
     out.sort(key=lambda s: s["action_id"])
     return out
@@ -361,6 +475,93 @@ def trail(records: list[dict], name: str, run_id: str, after: int = 0, limit: in
     page = [e for e in entries if e["index"] > after][:max(limit, 0)]
     more = bool(page) and page[-1]["index"] < len(entries)
     return {"entries": page, "next_after": page[-1]["index"] if more else None}
+
+
+# -- analysis status (A2) -------------------------------------------------------
+def _reason(text) -> str | None:
+    """An error text fit for the payload: one line, capped, token-like runs redacted."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    one = _SECRETISH.sub("[redacted]", " ".join(text.split()))
+    return one if len(one) <= _REASON_MAX else one[:_REASON_MAX - 1] + "…"
+
+
+def analysis_status(run_recs: list[dict]) -> dict:
+    """``{"state": ran|skipped|failed|not_started, "reason", "fix"}`` of the run's AI analysis, from a
+    ``model_credentials_missing`` record (skipped, with the fix), the lead agent's finish record (any
+    agent's when no lead ran), a failed lead stage, or the analysis phase's finish message. Never
+    carries a key or an environment value: only fixed text and redacted error lines."""
+    out = {"state": "not_started", "reason": None, "fix": None}
+    if any(r.get("kind") == "model_credentials_missing" for r in run_recs):
+        return {"state": "skipped", "reason": "no model credentials", "fix": NO_CREDENTIALS_FIX}
+    starts = {r["seq"]: r for r in run_recs if r.get("kind") == "agent_started"
+              and r.get("action_id") == r.get("seq") and (r.get("actor") or "").startswith("agent:")}
+    finishes = [r for r in run_recs if r.get("kind") == "agent_started" and r.get("action_id") in starts
+                and r.get("seq") != r.get("action_id")]
+    lead = [f for f in finishes if starts[f["action_id"]].get("actor") == "agent:lead"] or finishes
+    if lead:
+        f = lead[-1]
+        if f.get("status") in OK_STATUSES:
+            return {"state": "ran", "reason": None, "fix": None}
+        return {"state": "failed", "reason": _reason(f.get("error")) or f"lead {f.get('status')}", "fix": None}
+    failed = [r for r in run_recs if r.get("kind") == "stage_failed" and r.get("action") == "lead"]
+    if failed:
+        return {"state": "failed", "reason": _reason(failed[-1].get("error")) or "lead stage failed", "fix": None}
+    ends = [r for r in run_recs if r.get("phase") == "analysis" and r.get("kind") == "phase_finished"]
+    if ends:
+        end = ends[-1]
+        msg = end.get("message") or ""
+        if end.get("status") == "failed":
+            return {"state": "failed", "reason": _reason(msg) or "analysis failed", "fix": None}
+        if "skipped" in msg:
+            return {"state": "skipped", "reason": _reason(msg), "fix": None}
+        if starts:
+            return {"state": "ran", "reason": None, "fix": None}
+    return out
+
+
+# -- evidence processing status (A3) and attached-item notes (A5) ----------------
+def _limitation_note(note: str) -> bool:
+    return bool(note.strip()) and not note.startswith(_INFO_NOTES)
+
+
+def processing_status(item_steps: list[dict]) -> str:
+    """parsed | parsed_with_limitations | failed | not_started, from an item's examination steps'
+    final statuses: all ok -> parsed; any partial, a done step with a limitation note, ok steps
+    mixed with failed/interrupted steps, or ok steps next to skipped ones -> parsed_with_limitations;
+    every non-skipped step failed/interrupted -> failed (skipped steps are ignored, so failed plus
+    skipped is failed); none (or only skipped: nothing was processed) -> not_started."""
+    final = [s for s in item_steps if s.get("status") in FINAL_STATUSES]
+    skipped = [s for s in final if s["status"] == "skipped"]
+    final = [s for s in final if s["status"] != "skipped"]
+    if not final:
+        return "not_started"
+    if skipped and any(s["status"] in OK_STATUSES for s in final):
+        return "parsed_with_limitations"
+    bad = [s for s in final if s["status"] in ("failed", "interrupted")]
+    if len(bad) == len(final):
+        return "failed"
+    if bad or any(s["status"] == "partial" for s in final):
+        return "parsed_with_limitations"
+    if any(s["status"] == "done" and any(_limitation_note(n) for n in s.get("notes") or []) for s in final):
+        return "parsed_with_limitations"
+    return "parsed"
+
+
+def evidence_items(manifest: list[dict], step_list: list[dict]) -> list[dict]:
+    """The manifest items, each with ``processing`` (beside the unchanged manifest ``status``); an
+    attached item loses the "no M1 playbook for <kind>" note (it is processed with its parent)."""
+    by: dict = {}
+    for s in step_list:
+        by.setdefault(s.get("evidence_id"), []).append(s)
+    out = []
+    for it in manifest:
+        it = dict(it)
+        if it.get("status") in ATTACHED_STATUSES and isinstance(it.get("notes"), list):
+            it["notes"] = [n for n in it["notes"] if not (isinstance(n, str) and n.startswith(_NO_PLAYBOOK_NOTE))]
+        it["processing"] = processing_status(by.get(it.get("evidence_id"), []))
+        out.append(it)
+    return out
 
 
 # -- findings from the activity log ---------------------------------------------

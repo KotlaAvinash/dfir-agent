@@ -323,6 +323,22 @@ def test_prune_stale_exports_removes_unwritten_csvs_only(tmp_path):
     assert not stale_det.parent.exists()  # emptied folder is tidied
 
 
+def test_prune_keeps_raw_tool_outputs(tmp_path):
+    from dfir.export.parsed import prune_stale_exports
+    case = Case.at(tmp_path / "case dir")
+    ez = case.parsed_dir / "E001 label" / "ez" / "PECmd" / "C" / "pecmd.csv"
+    tools = case.parsed_dir / "E001 label" / "tools" / "capa" / "out.csv"
+    upper = case.parsed_dir / "L2" / "EZ" / "RECmd" / "batch.csv"
+    stale = case.parsed_dir / "E001 label" / "execution" / "gone.csv"
+    top_ez = case.parsed_dir / "ez" / "loose.csv"  # not under a label: an ordinary stale export
+    for p in (ez, tools, upper, stale, top_ez):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x", encoding="utf-8")
+    removed = prune_stale_exports(case, [])
+    assert sorted(Path(r).name for r in removed) == ["gone.csv", "loose.csv"]
+    assert ez.exists() and tools.exists() and upper.exists()
+
+
 def test_parsed_index_rewritten_when_empty(tmp_path):
     case = Case.at(tmp_path / "case")
     (case.parsed_dir / "_index.csv").write_text("evidence_id\nE001\n", encoding="utf-8")

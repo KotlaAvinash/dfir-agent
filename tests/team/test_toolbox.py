@@ -232,5 +232,7 @@ def test_load_skill_outside_catalog_is_error(con, ctx):
 def test_specs_match_role_tools(con, ctx):
     for role in [*ROLES.values(), specialist("eventlogs")]:
         box = _box(con, ctx, role, f"{role.name}-1")
-        assert {s.name for s in box.specs()} == set(role.tools), role.name
-        assert set(box._handlers) == set(role.tools), role.name
+        # no case folder here, so no tool_run (tests/team/test_roles.py::test_tool_run_roles has it)
+        want = set(role.tools) - {"tool_run"}
+        assert {s.name for s in box.specs()} == want, role.name
+        assert set(box._handlers) == want, role.name

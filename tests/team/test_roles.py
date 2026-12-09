@@ -118,5 +118,71 @@ def test_choice_json_says_choose_one():
 
 def test_tools_match_design():
     assert ROLES["reviewer"].tools == ("sql", "search", "timeline", "detections", "load_skill")
+    assert "tool_run" in ROLES["examiner"].tools and "tool_run" in ROLES["malware_analyst"].tools
     assert "web_lookup" in ROLES["researcher"].tools
     assert ROLES["report_writer"].tools == ("findings", "load_skill")
+
+
+TR_FAKE = "import sys\nprint('fake')\n"
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="registry cli tools are Windows tools")
+def test_tool_run_roles(tmp_path):
+    """examiner, every specialist and malware_analyst get `tool_run` (through TeamEnv.run_role, which
+    passes the case); the other roles and the team lead do not; voters get no tools at all."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/: toolreg.fakes
+    from toolreg.fakes import sha256, spaced, write_cmd_tool, write_lock
+
+    from dfir.case import Case
+    from dfir.llm.fake import FunctionModel
+    from dfir.llm.types import Turn
+    from dfir.settings import Settings
+    from dfir.store.schema import open_agent_store, open_store
+    from dfir.team.board import TaskBoard
+    from dfir.team.budget import Budget
+    from dfir.team.config import TeamSettings
+    from dfir.team.env import TeamEnv
+    from dfir.team.models import StaticModels
+    from dfir.team.records import TeamRecords
+    from dfir.team.skills import SkillLibrary
+    from dfir.team.toolbox import TeamContext
+    from dfir.team.votes import VoteQuestion, cast_votes
+    from dfir.toolreg import status as tstatus
+
+    tstatus.clear_caches()
+    base = spaced(tmp_path)
+    root = base / "tools root"
+    cmd = write_cmd_tool(root / "capa", "capa", TR_FAKE)
+    write_lock(root, {"capa": {"exe": cmd.name, "exe_sha256": sha256(cmd.read_bytes()), "version": "1"}})
+    settings = Settings(workers=1, tools={}, tools_dir=root)
+    case = Case.open(base / "cases", "c1")
+    open_store(case.db_path).close()
+    con = open_agent_store(case.db_path)
+    try:
+        model = FunctionModel(lambda state: Turn('done\n```json\n{"decision": "supported", "reason": "r"}\n```',
+                                                 [], "end", {"input_tokens": 1, "output_tokens": 1}))
+        with_tool = [ROLES["examiner"], ROLES["malware_analyst"], *(specialist(f) for f in (*FAMILIES, OTHER))]
+        without = [ROLES[n] for n in ("lead", "reviewer", "quality_auditor", "report_writer", "researcher",
+                                      "correlation_analyst", "evidence_officer")]
+        roster = with_tool + without
+        rec = TeamRecords(case.dir / "team")
+        ctx = TeamContext(TaskBoard(rec), rec, SkillLibrary.load(), [r.name for r in roster])
+        env = TeamEnv(con, case, settings, TeamSettings(), StaticModels(default=model, voters=[model]), rec,
+                      ctx.board, Budget(5_000_000, 25.0, {}), ctx, roster)
+        for role in roster:
+            n = len(model.conversations)
+            run = env.run_role(role, "task")
+            assert run.result.status != "model_error", (role.name, run.result.error)
+            names = {s.name for s in model.conversations[n].tools}
+            assert ("tool_run" in names) == (role in with_tool), role.name
+            assert ("tool_run" in role.tools) == (role in with_tool), role.name
+        n = len(model.conversations)
+        cast_votes(env, "d1", VoteQuestion("finding:1", "claim", "evidence", "no debate"))
+        voters = model.conversations[n:]
+        assert len(voters) == TeamSettings().votes and all(c.tools == [] for c in voters)
+    finally:
+        con.close()
+        tstatus.clear_caches()

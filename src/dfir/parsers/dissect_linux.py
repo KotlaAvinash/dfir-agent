@@ -15,3 +15,4 @@ class DissectLinux(DissectWindows):
     groups_setting = "linux_plugin_groups"
     os_accept = LINUX_OSES
     os_what = "linux/unix"
+    ez_handover = False  # the EZ tools parse Windows artifacts only (e.g. Linux `services` stays here)

@@ -17,6 +17,77 @@ steps:
     needs: []
     expand: dissect_plugin_groups
     expand_id: "dissect_{group}"
+  # Eric Zimmerman tools: one step per tool on the files extract_triage copied (ordering only:
+  # a failed extraction still lets the step fall back to Dissect).
+  - id: ez_pecmd
+    parser: ez_pecmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_evtxecmd   # the event logs dissect_evtx_extract copied
+    parser: ez_evtxecmd
+    needs: []
+    after: [dissect_evtx_extract]
+  - id: ez_mftecmd
+    parser: ez_mftecmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_amcacheparser
+    parser: ez_amcacheparser
+    needs: []
+    after: [extract_triage]
+  - id: ez_appcompatcacheparser
+    parser: ez_appcompatcacheparser
+    needs: []
+    after: [extract_triage]
+  - id: ez_recmd
+    parser: ez_recmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_lecmd
+    parser: ez_lecmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_jlecmd
+    parser: ez_jlecmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_sbecmd
+    parser: ez_sbecmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_rbcmd
+    parser: ez_rbcmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_srumecmd
+    parser: ez_srumecmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_sqlecmd
+    parser: ez_sqlecmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_wxtcmd
+    parser: ez_wxtcmd
+    needs: []
+    after: [extract_triage]
+  - id: ez_recentfilecacheparser
+    parser: ez_recentfilecacheparser
+    needs: []
+    after: [extract_triage]
+  # one step per tool-registry entry with `pipeline: true` (built-in or user), tool_<slug>; none
+  # when no entry asks for it (settings.registry_pipeline_tools is derived from the registry)
+  - id: registry_tool
+    parser: registry_tool
+    needs: []
+    after: [extract_triage]
+    expand: registry_pipeline_tools
+    expand_id: "tool_{group}"
+  # YARA rule sets (settings.yara_rule_sets) over every file in 02_extracted: matches are detections
+  - id: yara_scan
+    parser: yara_scan
+    needs: []
+    after: [extract_triage, dissect_evtx_extract]
   - id: hayabusa
     parser: hayabusa
     needs: [dissect_evtx_extract]

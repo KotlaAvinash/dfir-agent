@@ -5,6 +5,7 @@ write lock. Every query is parameterised.
 """
 from __future__ import annotations
 
+import re
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -99,11 +100,15 @@ def _finding_row(row, rec_ts: dict[int, str]) -> dict:
 _FINDING_COLS = "id, agent, title, severity, confidence, mitre, narrative, event_ids, status, verify_note"
 
 
+def _has_column(con, column: str, table: str = "events") -> bool:
+    n = con.execute("SELECT count(*) FROM duckdb_columns() WHERE table_name = ? AND column_name = ?",
+                    [table, column]).fetchone()[0]
+    return bool(n)
+
+
 def _source_file_sql(con) -> str:
     """``source_file`` came later (ALTER ... ADD COLUMN); a case DB from before it has none."""
-    n = con.execute("SELECT count(*) FROM duckdb_columns() WHERE table_name = ? AND column_name = ?",
-                    ["events", "source_file"]).fetchone()[0]
-    return "source_file" if n else "NULL AS source_file"
+    return "source_file" if _has_column(con, "source_file") else "NULL AS source_file"
 
 
 def short_reason(exc: BaseException, limit: int = 200) -> str:
@@ -175,32 +180,42 @@ def _escape_like(q: str) -> str:
 
 
 def timeline(case_dir, *, from_=None, to=None, host=None, user=None, artifact=None, q=None,
-             page: int = 1, page_size: int = 100) -> dict:
+             family=None, parser=None, has_ts: bool = False, page: int = 1, page_size: int = 100) -> dict:
+    """``has_ts``: only events with a timestamp; False (default here): all, those without one last.
+    The API's ``has_ts`` query parameter defaults to true (A6)."""
     page = max(1, page)
     page_size = max(1, page_size)
     lo = _parse_bound(from_, "from") if from_ else None
     hi = _parse_bound(to, "to") if to else None
     where: list[str] = []
     params: list = []
+    if has_ts:
+        where.append("ts_utc IS NOT NULL")
     if lo is not None:
         where.append("ts_utc >= ?")
         params.append(lo)
     if hi is not None:
         where.append("ts_utc <= ?")
         params.append(hi)
-    for col, val in (("host", host), ("user", user), ("artifact", artifact)):
+    for col, val in (("host", host), ("user", user), ("artifact", artifact), ("parser", parser)):
         if val:
             where.append(f'"{col}" = ?')
             params.append(val)
-    if q:
-        pat = f"%{_escape_like(q)}%"
-        cols = ("message", "host", '"user"', "artifact", "event_type", "raw_ref")
-        where.append("(" + " OR ".join(f"{c} ILIKE ? ESCAPE '\\'" for c in cols) + ")")
-        params.extend([pat] * len(cols))
-    clause = ("WHERE " + " AND ".join(where)) if where else ""
     with connect(case_dir) as con:
         if con is None:
             return {"rows": [], "page": page, "page_size": page_size, "total": 0}
+        if family:
+            if _has_column(con, "family"):
+                where.append('"family" = ?')
+                params.append(family)
+            else:  # a case DB from before the family column: nothing has a family
+                where.append("FALSE")
+        if q:
+            pat = f"%{_escape_like(q)}%"
+            cols = ("message", "host", '"user"', "artifact", "event_type", "raw_ref")
+            where.append("(" + " OR ".join(f"{c} ILIKE ? ESCAPE '\\'" for c in cols) + ")")
+            params.extend([pat] * len(cols))
+        clause = ("WHERE " + " AND ".join(where)) if where else ""
         total = con.execute(f"SELECT count(*) FROM events {clause}", params).fetchone()[0]
         rows = con.execute(
             f"SELECT id, {_TS_SQL}, host, \"user\", artifact, event_type, message, raw_ref, {_source_file_sql(con)} "
@@ -217,4 +232,56 @@ def timeline(case_dir, *, from_=None, to=None, host=None, user=None, artifact=No
     out = [{"event_id": int(r[0]), "ts_utc": r[1], "host": r[2], "user": r[3], "artifact": r[4] or "",
             "event_type": r[5], "message": r[6] or "", "raw_ref": r[7] or "", "source_file": r[8],
             "cited_by": cited.get(int(r[0]), [])} for r in rows]
+    return {"rows": out, "page": page, "page_size": page_size, "total": int(total)}
+
+
+_FACET_MAX = 500
+
+
+def facets(case_dir) -> dict:
+    """The distinct non-empty families, parsers and artifacts of the events (sorted, capped)."""
+    out = {"families": [], "parsers": [], "artifacts": []}
+    with connect(case_dir) as con:
+        if con is None:
+            return out
+        for key, col in (("families", "family"), ("parsers", "parser"), ("artifacts", "artifact")):
+            if not _has_column(con, col):
+                continue
+            rows = con.execute(f'SELECT DISTINCT "{col}" FROM events WHERE "{col}" IS NOT NULL AND "{col}" <> \'\' '
+                               f'ORDER BY 1 LIMIT {_FACET_MAX}').fetchall()
+            out[key] = [r[0] for r in rows]
+    return out
+
+
+_REF_SHA256 = re.compile(r"#sha256=([0-9a-fA-F]{64})$")
+
+
+def _ref_sha256(raw_ref) -> str | None:
+    """The file hash a yara_scan raw_ref ends in (``...#sha256=<hex>``); None otherwise."""
+    m = _REF_SHA256.search(raw_ref) if isinstance(raw_ref, str) else None
+    return m.group(1).lower() if m else None
+
+
+def detections(case_dir, *, parser=None, page: int = 1, page_size: int = 100) -> dict:
+    """Detections (filter ``parser``, e.g. yara_scan), each with its first cited event's id, time,
+    object path and message."""
+    page = max(1, page)
+    page_size = max(1, page_size)
+    where, params = "", []
+    if parser:
+        where, params = "WHERE d.parser = ?", [parser]
+    with connect(case_dir) as con:
+        if con is None:
+            return {"rows": [], "page": page, "page_size": page_size, "total": 0}
+        total = con.execute(f"SELECT count(*) FROM detections d {where}", params).fetchone()[0]
+        ts = _TS_SQL.replace("ts_utc", "e.ts_utc")
+        rows = con.execute(
+            f"SELECT d.id, d.rule_id, d.rule_name, d.severity, d.mitre, d.parser, d.evidence_id, "
+            f"d.event_ids[1] AS eid, CASE WHEN e.id IS NULL THEN NULL ELSE {ts} END, e.object_path, e.message, "
+            f"e.raw_ref FROM detections d LEFT JOIN events e ON e.id = d.event_ids[1] {where} "
+            f"ORDER BY d.id LIMIT ? OFFSET ?", params + [page_size, (page - 1) * page_size]).fetchall()
+    out = [{"id": int(r[0]), "rule_id": r[1], "rule_name": r[2], "severity": r[3], "mitre": list(r[4] or []),
+            "parser": r[5], "evidence_id": r[6], "event_id": int(r[7]) if r[7] is not None else None,
+            "ts": r[8] or None, "object_path": r[9], "message": r[10], "raw_ref": r[11],
+            "file_sha256": _ref_sha256(r[11])} for r in rows]
     return {"rows": out, "page": page, "page_size": page_size, "total": int(total)}

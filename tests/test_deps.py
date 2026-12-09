@@ -126,6 +126,66 @@ def test_download_release_asset_falls_back_to_windows_curl_on_tls_verify_failure
     assert sorted(p.name for p in (tmp_path / "dl dir").iterdir()) == ["tool-win-x64.zip"]
 
 
+def test_hayabusa_transport_recorded_in_cache_sidecars(tmp_path, monkeypatch):
+    """The transport of the Hayabusa zip (urllib or the Windows curl fallback) survives into the
+    cache's install.json, which record_hayabusa turns into the lock entry's `transport`."""
+    import ssl
+    import urllib.error
+    from types import SimpleNamespace
+
+    from dfir.toolreg import fetch as fetch_mod
+    z = _zip(["hayabusa-4.5.1-win-x64.exe", "rules/a.yml"])
+    _pin(monkeypatch, z)
+    asset_url = "https://github.com/x/hayabusa-4.5.1-win-x64.zip"
+    release = {"assets": [{"name": "hayabusa-4.5.1-win-x64.zip", "browser_download_url": asset_url}]}
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.close()
+
+    def opener(req, timeout=None):
+        if req.full_url.endswith(f"/releases/tags/{deps.HAYABUSA_TAG}"):
+            return Resp(json.dumps(release).encode())
+        raise urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed"))
+
+    sysroot = tmp_path / "Win Root"
+    (sysroot / "System32").mkdir(parents=True)
+    (sysroot / "System32" / "curl.exe").write_bytes(b"MZ")
+    monkeypatch.setenv("SystemRoot", str(sysroot))
+    monkeypatch.setattr(fetch_mod, "_on_windows", lambda: True)
+
+    def runner(argv, **kw):
+        Path(argv[argv.index("-o") + 1]).write_bytes(z)
+        Path(argv[argv.index("-D") + 1]).write_text("HTTP/1.1 200 OK\r\n\r\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="200", stderr="")
+
+    monkeypatch.setattr(fetch_mod, "_default_runner", runner)
+    cache = tmp_path / "cache dir"
+    install_hayabusa_into(tmp_path / "h one", opener=opener, os_name="windows", cache_dir=cache)
+    zip_path = cache / "hayabusa-4.5.1-win-x64.zip"
+    assert deps.hayabusa_zip_transport(zip_path) == "curl"
+    info = deps.hayabusa_install_info(cache)
+    assert (info["source"], info["transport"], info["archive"]) == ("url", "curl", zip_path.name)
+    # a later install served from the verified cache copy keeps the zip's transport
+    install_hayabusa_into(tmp_path / "h two", opener=_no_network, os_name="windows", cache_dir=cache)
+    assert deps.hayabusa_install_info(cache)["transport"] == "curl"
+    # an offline install: local, no transport
+    offline = tmp_path / "offline zips"
+    offline.mkdir()
+    (offline / "hayabusa-4.5.1-win-x64.zip").write_bytes(z)
+    install_hayabusa_into(tmp_path / "h three", opener=_no_network, os_name="windows", offline_dir=offline,
+                          cache_dir=cache)
+    info = deps.hayabusa_install_info(cache)
+    assert (info["source"], info["transport"]) == ("local", None)
+    assert deps.hayabusa_install_info(tmp_path / "nowhere") == {}
+    # the sidecars never look like a release zip to the cache scan
+    assert sorted(p.name for p in cache.iterdir()) == ["hayabusa-4.5.1-win-x64.zip",
+                                                       "hayabusa-4.5.1-win-x64.zip.fetch.json", "install.json"]
+
+
 def test_download_release_asset_renames_exe(tmp_path, monkeypatch):
     z = _zip(["hayabusa-4.5.1-win-x64.exe", "rules/a.yml", "config/c.txt"])
     _pin(monkeypatch, z)

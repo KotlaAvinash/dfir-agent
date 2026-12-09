@@ -378,6 +378,16 @@ def test_record_hayabusa(d, monkeypatch):
     assert e["version"] == "4.5.1" and e["exe_sha256"] == sha256(b"MZ hayabusa")
     assert e["exe_md5"] == md5(b"MZ hayabusa") and e["path"] == "hayabusa"
     assert len(e["rules_fingerprint"]) == 64
+    assert e["transport"] is None and "via Windows curl" not in res.detail  # no install record
+    assert inst.record_hayabusa(settings).action == "unchanged"
+    # deps' installer left a record: the zip came through the Windows curl fallback
+    info = root / ".cache" / "hayabusa" / "install.json"
+    info.parent.mkdir(parents=True)
+    info.write_text(json.dumps({"source": "url", "transport": "curl", "archive": "hayabusa-4.5.1-win-x64.zip"}),
+                    encoding="utf-8")
+    res = inst.record_hayabusa(settings)
+    assert (res.ok, res.action) == (True, "updated") and "via Windows curl" in res.detail
+    assert read_lock(root)["tools"]["hayabusa"]["transport"] == "curl"
     assert inst.record_hayabusa(settings).action == "unchanged"
     missing = inst.record_hayabusa(settings_for(root, tools={"hayabusa": root / "none" / "hayabusa.exe"}))
     assert (missing.ok, missing.action) == (False, "skipped")

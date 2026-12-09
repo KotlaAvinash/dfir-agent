@@ -62,13 +62,40 @@ def test_ssl_error_falls_back_to_windows_curl_with_exact_argv(tmp_path, win, wra
     part, hdr = Path(argv[argv.index("-o") + 1]), Path(argv[argv.index("-D") + 1])
     assert part.parent == dest.parent and part.name.startswith("tool.zip.") and part.name.endswith(".part")
     assert hdr.parent == dest.parent and hdr.name.endswith(".headers")
+    # 45 s is a connect / stall limit, never a whole-transfer cap: --max-time is the generous ceiling
     assert argv == [str(win), "--silent", "--show-error", "--fail", "--location", "--proto", "=https",
-                    "--proto-redir", "=https", "--tlsv1.2", "--max-time", "45", "-A", "dfir-install",
+                    "--proto-redir", "=https", "--tlsv1.2", "--connect-timeout", "45",
+                    "--speed-limit", "1", "--speed-time", "45", "--max-time", "3600", "-A", "dfir-install",
                     "-D", str(hdr), "-o", str(part), "--write-out", "%{http_code}",
                     "-H", 'If-None-Match: "old"', "--url", URL]
     assert not {"-k", "--insecure", "--ssl-no-revoke"} & set(argv)
-    assert kw.get("shell") in (None, False) and kw.get("timeout")
+    assert kw.get("shell") in (None, False) and kw["timeout"] == 3600 + fetch_mod.CURL_RUN_MARGIN_S
     assert not _no_leftovers(dest.parent)
+
+
+def test_curl_ceiling_scales_with_max_bytes(tmp_path, win):
+    curl = FakeCurl()
+    two_gib = 2 << 30
+    fetch(URL, spaced(tmp_path) / "t.zip", opener=ssl_opener(), timeout=60, max_bytes=two_gib, runner=curl)
+    argv, kw = curl.calls[0]
+    ceiling = -(-two_gib // fetch_mod.CURL_MIN_RATE_BPS)
+    assert ceiling > 3600
+    assert argv[argv.index("--max-time") + 1] == str(ceiling)
+    assert argv[argv.index("--connect-timeout") + 1] == "60" and argv[argv.index("--speed-time") + 1] == "60"
+    assert kw["timeout"] == ceiling + fetch_mod.CURL_RUN_MARGIN_S
+
+
+@pytest.mark.parametrize("bad", ['"a"\r\nX-Evil: 1', '"a"\nb', '"a\0"'])
+def test_unsafe_etag_is_dropped(tmp_path, win, bad):
+    d = spaced(tmp_path)
+    curl = FakeCurl()
+    fetch(URL, d / "t.zip", opener=ssl_opener(), etag=bad, runner=curl)
+    argv = curl.calls[0][0]
+    assert "If-None-Match" not in " ".join(argv) and not any("\n" in a or "\0" in a for a in argv)
+    opener = FakeOpener({URL: b"zip"})
+    res = fetch(URL, d / "u.zip", opener=opener, etag=bad)
+    assert res.status == 200 and opener.requests[0].get_header("If-none-match") is None
+    assert not _no_leftovers(d)
 
 
 def test_curl_extra_headers_and_size_cap(tmp_path, win):
@@ -78,6 +105,7 @@ def test_curl_extra_headers_and_size_cap(tmp_path, win):
           timeout=10, max_bytes=1000, runner=curl)
     argv = curl.calls[0][0]
     assert argv[argv.index("--max-filesize") + 1] == "1000"
+    assert argv[argv.index("--max-time") + 1] == "3600"  # small files still get the 60-minute floor
     assert argv[argv.index("-H") + 1] == "Accept: application/octet-stream"
     assert "If-None-Match" not in " ".join(argv)
 

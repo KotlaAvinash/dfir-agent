@@ -103,6 +103,13 @@ def download_release_asset(repo: str, asset_pattern: str, dest: Path,
     """Download the asset matching regex `asset_pattern` of release `tag` (latest if None) into `dest`.
     Both requests go through dfir.toolreg.fetch (urllib, then Windows curl on a TLS verification
     failure); a failure raises FetchError, a RuntimeError."""
+    return download_release_asset_with_transport(repo, asset_pattern, dest, opener=opener, tag=tag)[0]
+
+
+def download_release_asset_with_transport(repo: str, asset_pattern: str, dest: Path,
+                                          opener=urllib.request.urlopen,
+                                          tag: str | None = None) -> tuple[Path, str]:
+    """download_release_asset, also returning the asset's transport (urllib | curl)."""
     from dfir.toolreg.fetch import fetch
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -119,8 +126,45 @@ def download_release_asset(repo: str, asset_pattern: str, dest: Path,
     if asset is None:
         raise RuntimeError(f"no asset matching {asset_pattern!r} in release {tag or 'latest'} of {repo}")
     out = dest / Path(asset["name"]).name
-    fetch(asset["browser_download_url"], out, opener=opener, timeout=HTTP_TIMEOUT_S)
-    return out
+    got = fetch(asset["browser_download_url"], out, opener=opener, timeout=HTTP_TIMEOUT_S)
+    return out, got.transport
+
+
+# Sidecars in the Hayabusa cache folder (never matched by the release-zip pattern):
+#   <zip>.fetch.json  how that verified zip was downloaded ({"transport", "sha256", "fetched_utc"})
+#   install.json      the last install_hayabusa_into: {"source": url|local, "transport", "archive", ...}
+# record_hayabusa (dfir.toolreg.install) copies `transport` into the tools lock entry.
+HAYABUSA_INSTALL_INFO = "install.json"
+
+
+def _write_json(path: Path, data: dict) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass   # a sidecar is informational: never fail an install over it
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def hayabusa_zip_transport(zip_path: Path) -> str | None:
+    """How a cached Hayabusa zip was downloaded (urllib | curl), from its .fetch.json; None if unknown."""
+    t = _read_json(Path(zip_path).with_name(Path(zip_path).name + ".fetch.json")).get("transport")
+    return t if t in ("urllib", "curl") else None
+
+
+def hayabusa_install_info(cache_dir: Path) -> dict:
+    """The last Hayabusa install record in `cache_dir` ({} when there is none)."""
+    return _read_json(Path(cache_dir) / HAYABUSA_INSTALL_INFO)
 
 
 def _detect_os() -> str:
@@ -181,12 +225,17 @@ def fetch_hayabusa_zip(cache_dir: Path, *, opener=urllib.request.urlopen, os_nam
         for p in sorted(cache_dir.iterdir()):
             if p.is_file() and pat.search(p.name) and _file_sha256(p) == expected:
                 return p
-    archive = download_release_asset(HAYABUSA_REPO, pattern, cache_dir, opener=opener, tag=HAYABUSA_TAG)
+    archive, transport = download_release_asset_with_transport(HAYABUSA_REPO, pattern, cache_dir,
+                                                               opener=opener, tag=HAYABUSA_TAG)
     got = _file_sha256(archive)
     if got != expected:
         archive.unlink(missing_ok=True)
         raise RuntimeError(f"Hayabusa {HAYABUSA_TAG} download SHA-256 mismatch (got "
                            f"{got}, expected {expected}); refusing to install")
+    from datetime import datetime, timezone
+    _write_json(archive.with_name(archive.name + ".fetch.json"), {
+        "transport": transport, "sha256": got,
+        "fetched_utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")})
     return archive
 
 
@@ -201,6 +250,7 @@ def install_hayabusa_into(dest: Path, opener=urllib.request.urlopen, os_name: st
     with tempfile.TemporaryDirectory() as tmp:
         archive = fetch_hayabusa_zip(Path(cache_dir) if cache_dir is not None else Path(tmp),
                                      opener=opener, os_name=os_name, offline_dir=offline_dir)
+        transport = None if offline_dir is not None else hayabusa_zip_transport(archive)
         with zipfile.ZipFile(archive) as zf:
             zf.extractall(dest)
     found = next(iter(sorted(dest.rglob(exe_glob))), None)
@@ -220,6 +270,13 @@ def install_hayabusa_into(dest: Path, opener=urllib.request.urlopen, os_name: st
         found.rename(target)
     if os_name == "linux":
         target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    if cache_dir is not None:
+        from datetime import datetime, timezone
+        Path(cache_dir).mkdir(parents=True, exist_ok=True)
+        _write_json(Path(cache_dir) / HAYABUSA_INSTALL_INFO, {
+            "source": "local" if offline_dir is not None else "url", "transport": transport,
+            "archive": archive.name, "installed_to": str(dest),
+            "installed_utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")})
     return target
 
 

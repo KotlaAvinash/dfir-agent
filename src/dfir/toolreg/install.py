@@ -815,21 +815,26 @@ def record_hayabusa(settings) -> InstallResult:
         version = _hayabusa_version(exe) or deps.HAYABUSA_TAG.lstrip("v")
         fingerprint = deps.rules_fingerprint(exe.parent / "rules")
         os_name = "windows" if os.name == "nt" else "linux"
+        # how deps' installer fetched the zip (its cache sidecar); None when unknown or offline
+        transport = deps.hayabusa_install_info(deps._hayabusa_cache(settings)).get("transport")
+        transport = transport if transport in ("urllib", "curl") else None
+        via = "; via Windows curl (Python TLS verification failed)" if transport == "curl" else ""
         with _root_lock(root):
             prev = lock_entry(root, name)
-            if prev and (prev.get("exe_sha256"), prev.get("version"), prev.get("rules_fingerprint")) == (
-                    sha, version, fingerprint):
-                return InstallResult(name, True, "unchanged", f"{version} already recorded")
+            if prev and (prev.get("exe_sha256"), prev.get("version"), prev.get("rules_fingerprint"),
+                         prev.get("transport")) == (sha, version, fingerprint, transport):
+                return InstallResult(name, True, "unchanged", f"{version} already recorded{via}")
             write_lock_entry(root, name, {
                 "name": name, "kind": "cli", "version": version, "source": "deps",
                 "url": f"https://github.com/{deps.HAYABUSA_REPO}/releases/tag/{deps.HAYABUSA_TAG}",
-                "etag": None, "archive": None, "archive_sha256": deps.HAYABUSA_ZIP_SHA256.get(os_name),
+                "etag": None, "transport": transport, "archive": None,
+                "archive_sha256": deps.HAYABUSA_ZIP_SHA256.get(os_name),
                 "archive_md5": None, "path": _rel(exe.parent, root), "exe": exe.name, "exe_sha256": sha,
                 "exe_md5": md5, "verified_by": "sha256:pinned-release (dfir.deps installer)",
                 "signature": None, "runtime": "none", "runs": None, "runs_detail": "", "rules_files": None,
                 "rules_fingerprint": fingerprint, "installed_utc": _now()})
         return InstallResult(name, True, "updated" if prev else "installed",
-                             f"{version}; rules {fingerprint[:12]}")
+                             f"{version}; rules {fingerprint[:12]}{via}")
     except _Busy as e:
         return InstallResult(name, False, "failed", str(e))
     except Exception as e:  # noqa: BLE001

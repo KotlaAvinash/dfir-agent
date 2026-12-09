@@ -153,6 +153,26 @@ def _fix_world(monkeypatch, calls):
     monkeypatch.setattr(doctor, "record_hayabusa", fake_record)
 
 
+def test_doctor_fix_line_names_windows_curl_for_hayabusa(monkeypatch, tmp_path):
+    """The real record_hayabusa: when deps fetched the zip through the Windows curl fallback, the
+    `[fix] hayabusa` line says so."""
+    from dfir.settings import Settings
+    from dfir.toolreg import install as inst
+    root = tmp_path / "tools root"
+    exe = root / "hayabusa" / "hayabusa.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ hayabusa")
+    (root / ".cache" / "hayabusa").mkdir(parents=True)
+    (root / ".cache" / "hayabusa" / "install.json").write_text(
+        json.dumps({"source": "url", "transport": "curl", "archive": "hayabusa-4.5.1-win-x64.zip"}),
+        encoding="utf-8")
+    monkeypatch.setattr(inst, "_hayabusa_version", lambda exe: "4.5.1")
+    monkeypatch.setattr(doctor, "install_all", lambda settings, **kw: [])
+    settings = Settings(workers=1, tools={"hayabusa": exe}, tools_dir=root)
+    lines = doctor._fix_tools(settings, None)
+    assert lines[0].startswith("[fix] hayabusa: installed 4.5.1") and "via Windows curl" in lines[0]
+
+
 def test_doctor_fix_passes_offline(world, capsys, monkeypatch, tmp_path):
     cfg, _root = world
     calls = []

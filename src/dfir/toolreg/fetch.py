@@ -29,6 +29,12 @@ OFFLINE_HINT = ("install offline instead (install.ps1 -Offline <folder> with a b
                 "(the missing intermediate CA certificate)")
 _CURL_TOO_LARGE = 63        # curl: maximum file size exceeded
 _REPLACE_TRIES = 8
+# curl's --max-time caps the WHOLE transfer, so the per-request `timeout` becomes the connect and
+# stall limits (--connect-timeout, --speed-limit 1 --speed-time) and --max-time is only a generous
+# ceiling: at least 60 minutes, more for a large max_bytes at a slow-but-alive rate
+CURL_MIN_CEILING_S = 3600
+CURL_MIN_RATE_BPS = 256 * 1024
+CURL_RUN_MARGIN_S = 60      # subprocess timeout = ceiling + this, so curl reports its own timeout first
 
 
 @dataclass
@@ -143,6 +149,16 @@ def _last_etag(header_file: Path) -> str | None:
     return None
 
 
+def _curl_ceiling(max_bytes: int | None) -> int:
+    if not max_bytes:
+        return CURL_MIN_CEILING_S
+    return max(CURL_MIN_CEILING_S, -(-int(max_bytes) // CURL_MIN_RATE_BPS))
+
+
+def _safe_header_value(value: str) -> bool:
+    return not any(c in value for c in "\r\n\0")
+
+
 def _curl(url, dest, part, headers, etag, timeout, max_bytes, runner, first: str) -> FetchResult:
     lead = f"download {url}: TLS certificate verification failed in Python ({first})"
     exe = curl_exe()
@@ -151,8 +167,11 @@ def _curl(url, dest, part, headers, etag, timeout, max_bytes, runner, first: str
         raise FetchError(f"{lead}; the Windows curl fallback is unavailable (curl.exe not found at {where}); "
                          f"{OFFLINE_HINT}")
     header_file = dest.with_name(f"{dest.name}.{_token()}.headers")
+    limit = str(max(1, int(timeout)))
+    ceiling = _curl_ceiling(max_bytes)
     argv = [str(exe), "--silent", "--show-error", "--fail", "--location", "--proto", "=https",
-            "--proto-redir", "=https", "--tlsv1.2", "--max-time", str(max(1, int(timeout))),
+            "--proto-redir", "=https", "--tlsv1.2", "--connect-timeout", limit,
+            "--speed-limit", "1", "--speed-time", limit, "--max-time", str(ceiling),
             "-A", USER_AGENT]
     if max_bytes:
         argv += ["--max-filesize", str(int(max_bytes))]
@@ -160,7 +179,7 @@ def _curl(url, dest, part, headers, etag, timeout, max_bytes, runner, first: str
     for name, value in (headers or {}).items():
         if str(name).lower() in ("user-agent", "if-none-match"):
             continue
-        if any(c in f"{name}{value}" for c in "\r\n\0"):
+        if not _safe_header_value(f"{name}{value}"):
             raise FetchError(f"download {url}: header {name!r} contains a line break or NUL")
         argv += ["-H", f"{name}: {value}"]
     if etag:
@@ -169,7 +188,7 @@ def _curl(url, dest, part, headers, etag, timeout, max_bytes, runner, first: str
     try:
         try:
             r = runner(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       timeout=max(1, int(timeout)) + 30, stdin=subprocess.DEVNULL,
+                       timeout=ceiling + CURL_RUN_MARGIN_S, stdin=subprocess.DEVNULL,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except Exception as e:  # noqa: BLE001 - cannot start, timed out: a FetchError like any other
             raise FetchError(f"{lead}; the Windows curl fallback could not run ({type(e).__name__}: {e}); "
@@ -205,6 +224,9 @@ def fetch(url: str, dest: Path, *, headers: dict | None = None, opener=urllib.re
     no path. Raises FetchError (a RuntimeError) with a user-facing message on any failure."""
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if etag is not None and (not isinstance(etag, str) or not _safe_header_value(etag)):
+        etag = None   # an ETag (from a hand-edited lockfile or a server) never becomes a header line;
+                      # dropping If-None-Match only costs a full download
     part = dest.with_name(f"{dest.name}.{_token()}.part")
     try:
         try:

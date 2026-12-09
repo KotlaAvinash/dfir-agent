@@ -56,6 +56,8 @@ class Invocation:
     csv_dir: Path
     label: str
     inputs: list[Path] = field(default_factory=list)  # the input files this invocation covers
+    stdout: Path | None = None  # the tool's stdout goes to this file (registry ``run.stdout``)
+    timeout_s: float | None = None  # caps this invocation's share of the step budget (``run.timeout_s``)
 
 
 def _expand_braces(pattern: str) -> list[str]:
@@ -133,6 +135,7 @@ class EzStep:
     follows_inputs = True
     # one run over the whole extraction instead of one per input folder / file (see invocations)
     whole_extract = False
+    engine = "ez"  # the step result's artifacts["engine"] when the tool ran
 
     # --- what the tool owns --------------------------------------------------------------------
 
@@ -250,6 +253,28 @@ class EzStep:
     def extra_key(self, settings) -> str:
         """Anything else the step's result depends on (RECmd: the batch file)."""
         return ""
+
+    # --- output hooks (the generic registry-tool step overrides these) -------------------------
+
+    def output_files(self, folder: Path) -> list[Path]:
+        """The files one invocation wrote into ``folder`` (default: its CSVs, recursively)."""
+        return sorted(folder.rglob("*.csv"), key=lambda p: str(p).lower())
+
+    def maps(self, path: Path) -> bool:
+        """Is ``path`` mapped into rows (``map_file``)? Otherwise it is only declared as an output."""
+        return True
+
+    def output_format(self, path: Path) -> str:
+        """The declared format of an output file."""
+        return "csv"
+
+    def map_file(self, path: Path, rel: str, evidence_id: str, host: str) -> Iterator[dict]:
+        """Rows of one output file (default: ``map_csv``)."""
+        return self.map_csv(path, rel, evidence_id, host)
+
+    def no_data_note(self, outputs: list) -> str | None:
+        """The note of a run that ended without failure and without rows."""
+        return f"no data: {self.tool} found no records"
 
     # --- runner hooks --------------------------------------------------------------------------
 
@@ -376,7 +401,7 @@ class EzStep:
         readers.pop(str(path), None)
         n = 0
         try:
-            for row in self.map_csv(path, rel, item.evidence_id, host):
+            for row in self.map_file(path, rel, item.evidence_id, host):
                 out.write(json.dumps(row, ensure_ascii=True) + "\n")
                 n += 1
                 if time.monotonic() - clock[0] >= _FLUSH_S:
@@ -420,21 +445,26 @@ class EzStep:
                 while True:
                     # each invocation may use what is left of the budget (at least _MIN_INVOCATION_S)
                     per = min(budget, max(_MIN_INVOCATION_S, remaining))
+                    if inv.timeout_s:
+                        per = min(per, inv.timeout_s)
                     inv.csv_dir.mkdir(parents=True, exist_ok=True)
                     with open(log, "ab") as lf:
                         lf.write(f"== {inv.label}: {json.dumps(inv.argv)}\n".encode("utf-8"))
                     offset = log.stat().st_size
-                    res = run_tool(inv.argv, cwd=exe.parent, log_path=log, timeout_s=per)
-                    csvs = sorted((p for p in inv.csv_dir.rglob("*.csv") if str(p) not in mapped),
-                                  key=lambda p: str(p).lower())
+                    res = run_tool(inv.argv, cwd=exe.parent, log_path=log, timeout_s=per,
+                                   stdout_path=inv.stdout)
+                    csvs = [p for p in self.output_files(inv.csv_dir) if str(p) not in mapped]
                     counts: dict[str, int] = {}
                     for c in csvs:
                         mapped.add(str(c))
                         rel = _rel(c, ctx.case_dir)
+                        if not self.maps(c):
+                            outputs.append(declare_file(c, self.output_format(c)))
+                            continue
                         n, records = self._map_into(c, rel, item, host, out, notes, clock)
                         n_rows += n
                         counts[c.name] = counts.get(c.name, 0) + records
-                        outputs.append(declare_file(c, "csv", rows=records))
+                        outputs.append(declare_file(c, self.output_format(c), rows=records))
                     if sum(counts.values()) or res.timed_out or res.error is not None:
                         break
                     # no record read: the step may repair the input and run once more
@@ -489,10 +519,12 @@ class EzStep:
         else:
             status = "done"
             if not n_rows:
-                notes.append(f"no data: {self.tool} found no records")
+                note = self.no_data_note(outputs)
+                if note:
+                    notes.append(note)
         if len(invs) > 1:
             notes.append(f"{len(invs)} {self.tool} invocations; the command shown is the first")
-        return StepOutput(status, rows_file, {"host": host, "raw_dir": str(raw_dir), "engine": "ez"}, notes,
+        return StepOutput(status, rows_file, {"host": host, "raw_dir": str(raw_dir), "engine": self.engine}, notes,
                           tool=self.tool, tool_version=st.version, command=list(invs[0].argv),
                           outputs=[declare_file(rows_file, "jsonl", rows=n_rows), *outputs,
                                    declare_file(log, "text")],

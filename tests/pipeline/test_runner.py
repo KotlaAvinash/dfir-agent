@@ -117,7 +117,8 @@ def test_default_playbook_loads():
                                        "ez_pecmd", "ez_evtxecmd", "ez_mftecmd", "ez_amcacheparser",
                                        "ez_appcompatcacheparser", "ez_recmd", "ez_lecmd", "ez_jlecmd",
                                        "ez_sbecmd", "ez_rbcmd", "ez_srumecmd", "ez_sqlecmd", "ez_wxtcmd",
-                                       "ez_recentfilecacheparser", "hayabusa", "media_hash", "listing_check"]
+                                       "ez_recentfilecacheparser", "yara_scan", "hayabusa", "media_hash",
+                                       "listing_check"]  # no pipeline: true registry entry -> no tool_ steps
     steps = {s.id: s for s in pb.steps}
     assert steps["hayabusa"].needs == ["dissect_evtx_extract"]
     ez = steps["ez_pecmd"]  # ordering only: a failed extraction still lets it fall back to Dissect

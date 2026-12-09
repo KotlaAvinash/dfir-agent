@@ -510,6 +510,24 @@ def load_registry(settings=None, *, builtin_dir: Path | None = None,
     return reg
 
 
+def pipeline_tool_groups(entries) -> dict[str, list[str]]:
+    """``{slug: [name]}`` of ``pipeline: true`` entries, the ``registry_pipeline_tools`` setting the
+    playbook's ``registry_tool`` step expands into ``tool_<slug>`` steps. The slug is the name in
+    lower case with every character other than a-z 0-9 _ as ``_`` (``t_`` in front of a leading
+    digit); a slug already taken gets ``_2``, ``_3`` ..."""
+    out: dict[str, list[str]] = {}
+    for e in entries:
+        slug = re.sub(r"[^a-z0-9_]", "_", e.name.lower())
+        if slug[:1].isdigit():
+            slug = "t_" + slug
+        cand, n = slug, 1
+        while cand in out:
+            n += 1
+            cand = f"{slug}_{n}"
+        out[cand] = [e.name]
+    return out
+
+
 def tools_root(settings) -> Path:
     """Where registry tools are installed: settings.tools_dir, else tools/ in the dfir checkout,
     else tools/ in the current folder."""

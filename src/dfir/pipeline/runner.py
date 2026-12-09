@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import inspect
 import json
 import multiprocessing as mp
 import os
@@ -469,8 +470,12 @@ def _resume_key(item: EvidenceItem, st, settings: Settings, cache: dict, case: C
         return acquisition.listing_check_key(case, item) if case is not None else ""
     cls = pbase._REGISTRY.get(st.parser)
     if cls is not None and callable(getattr(cls, "resume_key", None)):
-        # the parser knows what its result depends on (an EZ step: tool version, exe hash, engines)
+        # the parser knows what its result depends on (an EZ step: tool version, exe hash, engines);
+        # a parser whose resume_key takes ``params`` gets the group step's params (registry_tool)
         try:
+            params = dict(getattr(st, "params", None) or {})
+            if params and "params" in inspect.signature(cls.resume_key).parameters:
+                return str(cls().resume_key(item, settings, params=params) or "")
             return str(cls().resume_key(item, settings) or "")
         except Exception:  # noqa: BLE001 - an unknown key only means 'reuse as before'
             return ""

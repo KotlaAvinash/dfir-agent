@@ -75,6 +75,19 @@ steps:
     parser: ez_recentfilecacheparser
     needs: []
     after: [extract_triage]
+  # one step per tool-registry entry with `pipeline: true` (built-in or user), tool_<slug>; none
+  # when no entry asks for it (settings.registry_pipeline_tools is derived from the registry)
+  - id: registry_tool
+    parser: registry_tool
+    needs: []
+    after: [extract_triage]
+    expand: registry_pipeline_tools
+    expand_id: "tool_{group}"
+  # YARA rule sets (settings.yara_rule_sets) over every file in 02_extracted: matches are detections
+  - id: yara_scan
+    parser: yara_scan
+    needs: []
+    after: [extract_triage, dissect_evtx_extract]
   - id: hayabusa
     parser: hayabusa
     needs: [dissect_evtx_extract]

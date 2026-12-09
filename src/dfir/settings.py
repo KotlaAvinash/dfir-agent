@@ -162,9 +162,14 @@ class Settings:
     tool_run_timeout_s: int = 600  # per agent tool_run call
     yara_rule_sets: list[str] = field(default_factory=lambda: ["yara-forge-core"])  # registry rules entries
     yara_max_file_bytes: int = 268435456  # larger files are not YARA-scanned
+    # derived by load_settings from the tool registry's `pipeline: true` entries ({slug: [name]}):
+    # the playbook's registry_tool step expands into one tool_<slug> step per entry
+    registry_pipeline_tools: dict[str, list[str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.dissect_plugin_groups = check_plugin_groups(self.dissect_plugin_groups)
+        self.registry_pipeline_tools = check_plugin_groups(self.registry_pipeline_tools,
+                                                           "registry_pipeline_tools")
         self.agent_db_memory_limit = check_memory_limit(self.agent_db_memory_limit, "agent_db_memory_limit")
         self.loader_memory_limit = check_memory_limit(self.loader_memory_limit, "loader_memory_limit")
         self.artifact_engine = check_artifact_engine(self.artifact_engine)
@@ -227,15 +232,21 @@ def load_settings(path: Path) -> Settings:
         raise ValueError("settings: team must be a mapping")
     if team.get("research_policy", "A") not in ("A", "B", "C"):
         raise ValueError(f"settings: team.research_policy must be A, B or C, not {team['research_policy']!r}")
+    if "registry_pipeline_tools" in data:
+        raise ValueError("settings: registry_pipeline_tools is derived from the tool registry (entries with "
+                         "pipeline: true); do not set it")
     settings = Settings(tools=tools, **data)
+    from dfir.toolreg.registry import load_registry, pipeline_tool_groups  # user entries: user_tools_dir
+    registry = load_registry(settings)
+    settings.registry_pipeline_tools = check_plugin_groups(pipeline_tool_groups(registry.pipeline_tools()),
+                                                           "registry_pipeline_tools")
     # a plugin group whose step id collides with a playbook step is a startup error here, not a
     # "duplicate step id" abort of the pipeline stage mid-run
     from dfir.pipeline.playbooks import check_playbooks
     check_playbooks(settings)
     from dfir.team.config import TeamSettings  # lazy: dfir.team.config imports this module
     TeamSettings.from_settings(settings)  # a typo in the team block fails at load time
-    from dfir.toolreg.registry import load_registry  # user rule sets live in user_tools_dir
-    rule_sets = {e.name for e in load_registry(settings).of_kind("rules")}
+    rule_sets = {e.name for e in registry.of_kind("rules")}
     unknown = [n for n in settings.yara_rule_sets if n not in rule_sets]
     if unknown:
         raise ValueError(f"settings: yara_rule_sets names {', '.join(unknown)}: not a rules entry of the "

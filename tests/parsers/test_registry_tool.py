@@ -274,6 +274,59 @@ def test_registry_tool_resume_key_and_describe(world):
     assert d["tool"] == "my-tool" and d["tool_version"] == "1.2" and d["command"][1:3] == ["-i", str(evil)]
 
 
+@pytest.mark.parametrize("pattern", ["../../*.txt", "Users/../../x", "Users/{a,..}/x", "C:/Windows/*",
+                                     "C:x", "/Windows/*", "\\Windows\\*", "Users\\*\\x", "$MFT:$DATA"])
+def test_registry_rejects_inputs_outside_the_drive_root(pattern):
+    from dfir.toolreg.registry import check_entry
+    raw = {**ENTRY, "run": {**ENTRY["run"], "inputs": ["Users/*/*.exe", pattern]}}
+    for origin in ("user:mine.yaml", "builtin:x.yaml"):
+        with pytest.raises(ValueError, match="run.inputs"):
+            check_entry(raw, origin)
+
+
+def test_builtin_registry_inputs_still_load():
+    from dfir.toolreg.registry import load_registry
+    reg = load_registry(None)
+    assert reg.get("PECmd") is not None and not reg.problems
+    assert all(e.run.inputs is not None for e in reg.entries.values() if e.run is not None)
+
+
+@windows_only
+def test_registry_tool_drops_inputs_outside_their_root(world, monkeypatch):
+    import dataclasses
+    from dfir.parsers import ez_step
+    item, ctx, _cmd, evil = world()
+    outside = ctx.extract_dir.parent / "other label"  # a sibling evidence item's extraction
+    outside.mkdir()
+    (outside / "stolen.exe").write_bytes(b"MZ other item")
+    real = ez_step.EzStep._entry
+
+    def entry(self, settings):  # an entry that slipped past the registry check
+        e = real(self, settings)
+        return dataclasses.replace(e, run=dataclasses.replace(
+            e.run, inputs=("Users/*/*.exe", "../../other label/*.exe")))
+
+    monkeypatch.setattr(ez_step.EzStep, "_entry", entry)
+    out = RegistryTool().run(item, ctx)
+    assert out.status == "done", out.notes
+    assert {r["object_path"] for r in _rows(out)} == {"C:\\Users\\bob smith\\evil file.exe"}
+    assert any("1 input path(s) outside 02_extracted" in n for n in out.notes), out.notes
+
+
+@windows_only
+def test_registry_tool_json_too_large_is_a_note(world, monkeypatch):
+    from dfir.parsers import registry_tool as rt
+    assert rt._JSON_MAX == 256 << 20
+    monkeypatch.setattr(rt, "_JSON_MAX", 10)
+    entry = {**ENTRY, "run": {**ENTRY["run"], "args": ["-i", "{input}", "-o", "{out_file}"]},
+             "output": {"format": "json", "records": "result.items"}}
+    item, ctx, _cmd, _evil = world(entry, mode="json")
+    out = RegistryTool().run(item, ctx)
+    assert _rows(out) == []
+    assert "my-tool.json" in _outputs(out)  # still declared
+    assert any("my-tool.json" in n and "not mapped" in n for n in out.notes), out.notes
+
+
 def test_runner_passes_params_to_resume_key(tmp_path):
     from dfir.pipeline import runner
     from dfir.pipeline.playbooks import PlaybookStep

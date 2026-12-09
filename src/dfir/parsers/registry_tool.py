@@ -32,7 +32,7 @@ from dfir.toolreg.status import tool_status
 
 _FIELDS = ("user", "process", "object_path", "action", "src_ip", "dst_ip", "message")
 _EXT = {"csv": ".csv", "json": ".json", "jsonl": ".jsonl"}
-_JSON_MAX = 1 << 30  # a json output larger than this is kept, not parsed (one document in memory)
+_JSON_MAX = 256 << 20  # a json output larger than this is kept, not parsed (one document in memory)
 _TEMPLATE = re.compile(r"\{([^{}]*)\}")
 
 
@@ -197,8 +197,8 @@ class RegistryTool(EzStep):
         counts = self._counts(path)
         size = path.stat().st_size
         if size > _JSON_MAX:
-            raise ValueError(f"{size} bytes is more than the {_JSON_MAX} bytes a json output may have to be "
-                             f"mapped; the file is kept")
+            raise ValueError(f"not mapped: {size} bytes is more than the {_JSON_MAX} bytes a json output "
+                             f"may have to be read into rows; the file is kept and declared")
         data = json.loads(path.read_bytes().decode("utf-8", errors="replace").lstrip("﻿"))
         where = self._spec.records or ""
         if where:
@@ -256,9 +256,17 @@ class RegistryTool(EzStep):
             self._bind(ctx.params)
         except ValueError as e:
             return StepOutput("failed", None, notes=[str(e)], tool=self.name)
-        settings = ctx.settings
         self.__dict__["_extract_dir"] = ctx.extract_dir
         self.__dict__["_links"] = 0
+        self.__dict__["_outside"] = 0
+        out = self._run_registry(item, ctx)
+        note = self.outside_note()
+        if note:
+            out.notes = [note, *out.notes]
+        return out
+
+    def _run_registry(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
+        settings = ctx.settings
         host = item.host or ""
         ctx.work_dir.mkdir(parents=True, exist_ok=True)
         raw_dir = self._raw_dir(ctx)

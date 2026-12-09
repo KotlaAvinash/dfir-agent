@@ -186,6 +186,103 @@ def test_yara_scan_resume_key(world):
     assert YaraScan().resume_key(item, ctx.settings) != k1
 
 
+def test_yara_scan_detection_is_on_disk_before_the_next_files(world, monkeypatch):
+    """A detection followed by many files without a match: it must reach rows.jsonl at once (a step
+    killed while the scan goes on keeps it)."""
+    from dfir.parsers import yara_scan as ys
+    item, ctx, _hit, _loose = world()
+    many = ctx.extract_dir / "zz many"
+    many.mkdir()
+    for i in range(40):
+        (many / f"f{i:03d}.txt").write_bytes(b"nothing here %d" % i)
+    seen: list[int] = []
+    real = ys._match
+
+    def spy(rules, path, data, externals):
+        if path.parent.name == "zz many":  # sorted after both hits
+            seen.append(len(ctx.work_dir.joinpath("rows.jsonl").read_text(encoding="utf-8").splitlines()))
+        return real(rules, path, data, externals)
+
+    monkeypatch.setattr(ys, "_match", spy)
+    out = YaraScan().run(item, ctx)
+    assert out.status == "done", out.notes
+    assert len(seen) == 40 and all(n == 2 for n in seen), seen
+
+
+def test_yara_scan_externals_filename_rule(world):
+    rule = ("rule By_Name {\n  condition:\n    filename == \"note file.txt\" and extension == \".txt\"\n"
+            "    and filepath contains \"\\\\Users\\\\bob smith\\\\\" and owner == \"\" and filetype == \"\"\n}\n")
+    item, ctx, _hit, _loose = world({"names.yar": rule})
+    out = YaraScan().run(item, ctx)
+    assert out.status == "done", out.notes
+    rows = _rows(out)
+    assert [r["event"]["object_path"] for r in rows] == ["C:/Users/bob smith/note file.txt"]
+
+
+def test_yara_scan_combines_rule_files_and_dedups_fallback(world):
+    from dfir.parsers import yara_scan as ys
+    other = RULE.replace("Test_Marker", "Other_Marker")
+    item, ctx, _hit, _loose = world({"a.yar": RULE, "b.yar": other})
+    sets, _ = ys._rule_sets(ctx.settings)
+    compiled, notes, bad = ys._compile(yara, sets)
+    assert len(compiled) == 1 and compiled[0][2] == 2 and not bad  # one ruleset through include
+    rows = _rows(YaraScan().run(item, ctx))
+    assert sorted({r["rule_id"] for r in rows}) == ["test-rules:Other_Marker", "test-rules:Test_Marker"]
+    assert len(rows) == 4  # 2 files x 2 rules
+    # the same rule name in two files: the combined compile fails, each file runs on its own, and one
+    # file and one rule still give one detection
+    item, ctx, _hit, _loose = world({"a.yar": RULE, "b.yar": RULE})
+    sets, _ = ys._rule_sets(ctx.settings)
+    compiled, notes, bad = ys._compile(yara, sets)
+    assert len(compiled) == 2 and not bad
+    out = YaraScan().run(item, ctx)
+    rows = _rows(out)
+    assert out.status == "done", out.notes
+    assert sorted(r["event"]["object_path"] for r in rows) == ["C:/Users/bob smith/note file.txt",
+                                                               "loose dir/other hit.bin"]
+
+
+def test_yara_scan_unhashable_file_note(world, monkeypatch):
+    from dfir.parsers import yara_scan as ys
+
+    def boom(path, fmt, rows=None):
+        raise OSError("locked")
+
+    monkeypatch.setattr(ys, "describe_file", boom)
+    item, ctx, _hit, _loose = world()
+    out = YaraScan().run(item, ctx)
+    loose = next(r for r in _rows(out) if r["event"]["object_path"] == "loose dir/other hit.bin")
+    assert loose["event"]["raw_ref"].endswith("other hit.bin#sha256=unhashed")
+    assert loose["event"]["extra"]["file_sha256"] is None
+    assert any("1 matched file(s) could not be hashed" in n for n in out.notes), out.notes
+
+
+def test_yara_scan_stops_at_its_deadline(world, monkeypatch):
+    import time as _time
+    from dfir.parsers import yara_scan as ys
+    item, ctx, _hit, _loose = world()
+    many = ctx.extract_dir / "zz many"
+    many.mkdir()
+    for i in range(20):
+        (many / f"f{i:03d}.txt").write_bytes(b"x")
+    monkeypatch.setattr(ys, "_MARGIN_S", 60)
+    monkeypatch.setattr(ys, "_MIN_BUDGET_S", 0)
+    ctx.timeout_s = 61  # one second for the scan
+    real = ys._match
+
+    def slow(rules, path, data, externals):
+        _time.sleep(0.3)
+        return real(rules, path, data, externals)
+
+    monkeypatch.setattr(ys, "_match", slow)
+    t0 = _time.monotonic()
+    out = YaraScan().run(item, ctx)
+    assert _time.monotonic() - t0 < 5
+    assert out.status == "partial", out.notes
+    note = next(n for n in out.notes if "not scanned: the step's time budget" in n)
+    assert int(note.split()[0]) >= 10
+
+
 def test_yara_detection_loads_into_store(world, tmp_path):
     item, ctx, _hit, _loose = world()
     out = YaraScan().run(item, ctx)

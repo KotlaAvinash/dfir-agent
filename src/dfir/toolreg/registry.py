@@ -316,8 +316,26 @@ def _run(raw) -> RunSpec | None:
     timeout = r.get("timeout_s")
     if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0):
         raise ValueError("run.timeout_s must be a positive integer")
+    inputs = tuple(_check_input(p) for p in _str_list(r.get("inputs"), "run.inputs"))
     return RunSpec(args=tuple(_check_arg(a) for a in args), input_flag_mode=mode,
-                   inputs=_str_list(r.get("inputs"), "run.inputs"), stdout=stdout, timeout_s=timeout)
+                   inputs=inputs, stdout=stdout, timeout_s=timeout)
+
+
+def _check_input(pattern: str) -> str:
+    """A ``run.inputs`` glob stays under the drive root it is applied to: / separated, relative, no
+    ``..`` segment (brace alternatives included), no drive letter or ``:`` stream, no backslash."""
+    bad = None
+    if pattern.startswith("/"):
+        bad = "must be relative (no leading /)"
+    elif "\\" in pattern:
+        bad = "must use / separators (no backslash)"
+    elif ":" in pattern:
+        bad = "must not name a drive or a : stream"
+    elif ".." in re.split(r"[/{},]", pattern):
+        bad = "must not contain a .. segment"
+    if bad:
+        raise ValueError(f"run.inputs item {pattern!r} {bad}: it is a glob under each drive root of 02_extracted")
+    return pattern
 
 
 def _output(raw) -> OutputSpec | None:

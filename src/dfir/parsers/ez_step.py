@@ -160,19 +160,41 @@ class EzStep:
     # --- hooks ---------------------------------------------------------------------------------
 
     def inputs(self, ctx: StepContext, roots: list[Path]) -> list[Path]:
-        """Files matching the registry entry's ``run.inputs`` globs under each drive root."""
+        """Files matching the registry entry's ``run.inputs`` globs under each drive root. A hit whose
+        resolved path is not under its root (a ``..`` pattern, a link or junction out of it) is
+        dropped and counted (``outside_note``)."""
         patterns = [p for g in self._entry(ctx.settings).run.inputs for p in _expand_braces(g)]
         found: dict[str, Path] = {}
+        outside: set[str] = set()
         for root in roots:
+            try:
+                base = root.resolve()
+            except OSError:
+                continue
             for pat in patterns:
                 try:
                     hits = list(root.glob(pat))
                 except (OSError, ValueError):
                     continue
                 for h in hits:
-                    if h.is_file():
+                    try:
+                        inside = h.resolve().is_relative_to(base)
+                    except (OSError, RuntimeError):
+                        inside = False
+                    if not inside:
+                        outside.add(os.path.normcase(str(h)))
+                    elif h.is_file():
                         found.setdefault(os.path.normcase(str(h)), h)
+        self.__dict__["_outside"] = len(outside)
         return sorted(found.values(), key=lambda p: str(p).lower())
+
+    def outside_note(self) -> str | None:
+        """The note of the last ``inputs`` call when it dropped paths outside their drive root."""
+        n = self.__dict__.get("_outside", 0)
+        if not n:
+            return None
+        return (f"{n} input path(s) outside 02_extracted/<label>/<drive> matched {self.tool}'s run.inputs and "
+                f"were dropped (a .. pattern, or a link or junction out of the drive folder)")
 
     def extra_args(self, argv: list[str], *, ctx: StepContext, exe: Path) -> list[str]:
         """The final argv of one invocation (default: unchanged). Use ``toolreg.argv.set_flag`` to
@@ -347,6 +369,14 @@ class EzStep:
         return make_row(**kw)
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
+        self.__dict__["_outside"] = 0
+        out = self._run_ez(item, ctx)
+        note = self.outside_note()
+        if note:
+            out.notes = [note, *out.notes]
+        return out
+
+    def _run_ez(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         settings = ctx.settings
         wanted = self._wanted(settings)
         if not wanted:

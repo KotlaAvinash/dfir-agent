@@ -515,10 +515,15 @@ def _limitation_note(note: str) -> bool:
 def processing_status(item_steps: list[dict]) -> str:
     """parsed | parsed_with_limitations | failed | not_started, from an item's examination steps'
     final statuses: all ok -> parsed; any partial, a done step with a limitation note, or a mix with
-    failed/interrupted steps -> parsed_with_limitations; all failed -> failed; none -> not_started."""
+    failed/interrupted/skipped steps -> parsed_with_limitations; all failed -> failed; none (or
+    only skipped: nothing was processed) -> not_started."""
     final = [s for s in item_steps if s.get("status") in FINAL_STATUSES]
+    skipped = [s for s in final if s["status"] == "skipped"]
+    final = [s for s in final if s["status"] != "skipped"]
     if not final:
         return "not_started"
+    if skipped and any(s["status"] in OK_STATUSES for s in final):
+        return "parsed_with_limitations"
     bad = [s for s in final if s["status"] in ("failed", "interrupted")]
     if len(bad) == len(final):
         return "failed"

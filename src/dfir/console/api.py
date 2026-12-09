@@ -92,30 +92,44 @@ def _json_body(req: Request) -> dict | Response:
     return body
 
 
-def default_settings(config: Path | None):
-    """The settings of ``dfir console --config`` (default: doctor's config dir), else built-in
-    defaults: the console works without a readable settings file."""
+_logged_problems: set[str] = set()
+
+
+def default_settings(config: Path | None) -> tuple[object, str | None]:
+    """``(settings, problem)``: the settings of ``dfir console --config`` (default: doctor's config
+    dir); when they cannot be loaded, built-in defaults and a one-line problem, logged once to
+    stderr (the console still works, but artifact_engine / tools_dir may not be the analyst's)."""
+    import sys
     from types import SimpleNamespace
 
     from dfir.eztools.catalog import DEFAULT_ARTIFACT_ENGINE
     from dfir.settings import load_settings
+    path = None
     try:
         if config is None:
             from dfir import doctor
             config = doctor.default_config_dir()
-        return load_settings(Path(config) / "settings.yaml")
-    except Exception:  # noqa: BLE001
+        path = Path(config) / "settings.yaml"
+        return load_settings(path), None
+    except Exception as exc:  # noqa: BLE001
+        reason = " ".join(str(exc).split()) or type(exc).__name__
+        problem = (f"{path or 'settings.yaml'} could not be loaded ({type(exc).__name__}: {reason[:200]}); "
+                   f"the console uses built-in defaults")
+        if problem not in _logged_problems:
+            _logged_problems.add(problem)
+            print(f"warning: {problem}", file=sys.stderr, flush=True)
         return SimpleNamespace(artifact_engine=dict(DEFAULT_ARTIFACT_ENGINE), dissect_plugin_groups={},
-                               tools_dir=None, user_tools_dir=None)
+                               tools_dir=None, user_tools_dir=None), problem
 
 
 class Api:
     def __init__(self, root: Path, runs: RunManager, cache: IndexCache | None = None, *,
-                 settings=None) -> None:
+                 settings=None, settings_problem: str | None = None) -> None:
         self.root = Path(root)
         self.runs = runs
         self._cache = cache or IndexCache()
         self._settings = settings
+        self.settings_problem = settings_problem
         self.launcher = openin._popen
 
     @property
@@ -125,7 +139,7 @@ class Api:
     @property
     def settings(self):
         if self._settings is None:
-            self._settings = default_settings(self.config)
+            self._settings, self.settings_problem = default_settings(self.config)
         return self._settings
 
     # -- public ----------------------------------------------------------------
@@ -166,7 +180,12 @@ class Api:
             "open_questions": caseread.open_question_count(questions),
             "case_dir": str(Path(case_dir).resolve()),
             "analysis": derive.analysis_status(run_recs),
+            "settings_problem": self._settings_problem(),
         }
+
+    def _settings_problem(self) -> str | None:
+        _ = self.settings  # loads them (and any problem) on first use
+        return self.settings_problem
 
     def handle(self, req: Request) -> Response | None:
         segs = req.path.split("/")
@@ -423,8 +442,12 @@ class Api:
             return _err(404, "question not found")
         except qmod.AnswerError as exc:  # (an archive answer is never validated, so never echoed)
             return _err(400, str(exc))
-        except (ValueError, OSError) as exc:
+        except OSError as exc:  # PermissionError, a locked or read-only questions.json / secret file
             return _err(409, f"the case folder cannot be written: {type(exc).__name__}")
+        except ValueError as exc:  # an unusable case layout or profile set: says what is wrong
+            return _err(400, " ".join(str(exc).split()) or type(exc).__name__)
+        except Exception:  # noqa: BLE001 - never a traceback (or the value) in the response
+            return _err(500, "the answer could not be recorded")
         return Response(200, {"ok": True, "id": q.get("id"), "kind": q.get("kind"),
                               "answer": qmod.shown_answer(q), "status": q.get("status")})
 

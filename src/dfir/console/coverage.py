@@ -2,8 +2,8 @@
 found and what its step made of it. Reads the extraction index (``02_extracted/<label>/_index.csv``)
 and the steps derived from the activity log; never the case database.
 
-state: parsed (rows loaded) | no_records (the step finished, no rows) | not_parsed (input found,
-no finished step) | missing (no input in the extraction) | failed (the step failed) |
+state: parsed (rows loaded) | no_records (the step finished ok, no rows) | not_parsed (input found,
+no step finished ok on it: none, running or skipped) | missing (no input in the extraction) | failed (the step failed) |
 engine_dissect (the key's artifact_engine is dissect: a dissect_<group> step parses it).
 """
 from __future__ import annotations
@@ -13,47 +13,18 @@ import re
 from pathlib import Path
 
 from dfir.eztools import catalog
+from dfir.toolreg.globs import input_regexes
 
 INDEX_NAME = "_index.csv"
 YARA_KEY = "yara"
 YARA_STEP = "yara_scan"
 _DRIVE = re.compile(r"^[A-Za-z]:[\\/]+")
-_BRACES = re.compile(r"\{([^{}]*)\}")
 _INDEX_MAX_ROWS = 2_000_000
-
-
-def _expand(pattern: str) -> list[str]:
-    m = _BRACES.search(pattern)
-    if m is None:
-        return [pattern]
-    out: list[str] = []
-    for alt in m.group(1).split(","):
-        out.extend(_expand(pattern[:m.start()] + alt + pattern[m.end():]))
-    return out
-
-
-def _glob_re(pattern: str) -> re.Pattern:
-    """A run.inputs glob (relative to a drive root; ``**/``, ``*``, ``?``) as a case-insensitive regex."""
-    out, i = [], 0
-    while i < len(pattern):
-        if pattern.startswith("**/", i):
-            out.append("(?:.*/)?")
-            i += 3
-        elif pattern[i] == "*":
-            out.append("[^/]*")
-            i += 1
-        elif pattern[i] == "?":
-            out.append("[^/]")
-            i += 1
-        else:
-            out.append(re.escape(pattern[i]))
-            i += 1
-    return re.compile("".join(out) + r"\Z", re.IGNORECASE)
 
 
 def _patterns(tool: str) -> list[re.Pattern]:
     t = catalog.TOOLS.get(tool)
-    return [_glob_re(p) for g in (t.inputs if t else ()) for p in _expand(g)]
+    return input_regexes(t.inputs if t else ())
 
 
 def _index_paths(case_dir: Path, label: str) -> list[str] | None:
@@ -95,9 +66,9 @@ def _state(engine: str, found: int, step: dict | None) -> str:
         return "parsed"
     if found == 0:
         return "missing"
-    if status in ("done", "partial", "skipped"):
+    if status in ("done", "partial"):
         return "no_records"
-    return "not_parsed"
+    return "not_parsed"  # input found, but no step ran on it (none, running, or skipped)
 
 
 def _row(key, family, tool, engine, found, step_id, step) -> dict:

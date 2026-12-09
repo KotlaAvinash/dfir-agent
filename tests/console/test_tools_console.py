@@ -124,7 +124,9 @@ def test_steps_carry_family_tool_and_raw_files(case_root, tmp_path):
     pe = by["ez_pecmd"]
     assert pe["family"] == "execution" and pe["tool_name"] == "PECmd"
     assert pe["raw_files"] == ["03_parsed/HOST1/ez/PECmd/pecmd.csv", "03_parsed/HOST1/ez/PECmd/pecmd_Timeline.csv"]
-    assert pe["log"] == "logs/3-examination/tools/E001-ez_pecmd.log" or pe["log"].startswith("logs/3-examination/tools/")
+    tool_log = ActivityLog(case_dir, RUN).tool_log_path("E001", "ez_pecmd")
+    assert pe["log"] == tool_log.relative_to(case_dir).as_posix()
+    assert pe["log"].startswith("logs/3-examination/tools/") and (case_dir / pe["log"]).is_file()
     assert pe["log"] == pe["log_path"]
     assert pe["tool"] == "PECmd" and pe["rows"] == 7  # existing keys keep their names
     assert by["yara_scan"]["family"] == "malware"
@@ -179,6 +181,43 @@ def test_coverage_not_parsed_and_no_db(case_root, tmp_path, monkeypatch):
     out = coverage_mod.coverage(case_dir, [{"evidence_id": "E001", "label": "HOST1"}], steps, _settings(tmp_path))
     pf = next(a for a in out["items"][0]["artifacts"] if a["key"] == "prefetch")
     assert pf["state"] == "not_parsed" and pf["step_id"] == "ez_pecmd" and pf["step_status"] is None
+
+
+def test_coverage_skipped_step_with_input_is_not_parsed(case_root, tmp_path):
+    case_dir = _tool_case(case_root)
+    steps = derive.steps(derive.run_records(_records(case_dir), RUN), case_dir, False, settings=_settings(tmp_path))
+    for s in steps:
+        if s["action"] in ("ez_pecmd", "ez_evtxecmd"):
+            s["status"], s["rows"] = "skipped", 0
+    out = coverage_mod.coverage(case_dir, [{"evidence_id": "E001", "label": "HOST1"}], steps, _settings(tmp_path))
+    arts = {a["key"]: a for a in out["items"][0]["artifacts"]}
+    assert arts["prefetch"]["found"] == 2 and arts["prefetch"]["step_status"] == "skipped"
+    assert arts["prefetch"]["state"] == "not_parsed"
+    assert arts["evtx"]["state"] == "not_parsed"
+
+
+def test_coverage_counts_match_pathlib_glob(tmp_path):
+    """The shared globs module: the coverage regexes find what the EZ steps' pathlib glob finds."""
+    from dfir.eztools import catalog
+    from dfir.toolreg.globs import expand_braces, input_regexes
+    files = ["Windows/Prefetch/A.EXE-1.pf", "Windows/prefetch/b.pf", "Windows/Prefetch/sub/C.pf",
+             "Windows/System32/config/SYSTEM", "Windows/System32/config/SOFTWARE", "Users/u/NTUSER.DAT",
+             "Users/u/AppData/Local/Microsoft/Windows/UsrClass.dat", "x.lnk", "a/b/c/y.LNK",
+             "Users/u/AppData/Roaming/Microsoft/Windows/Recent/AutomaticDestinations/1.automaticDestinations-ms",
+             "$MFT", "$Extend/$J", "Windows/System32/winevt/Logs/Security.evtx", "other/z.evtx"]
+    root = tmp_path / "drive root" / "C"
+    for f in files:
+        (root / f).parent.mkdir(parents=True, exist_ok=True)
+        (root / f).write_bytes(b"x")
+    for tool in catalog.TOOLS.values():
+        if not tool.inputs:
+            continue
+        by_glob = {p.relative_to(root).as_posix() for g in tool.inputs for pat in expand_braces(g)
+                   for p in root.glob(pat) if p.is_file()}
+        regs = input_regexes(tool.inputs)
+        by_regex = {f for f in files if any(r.match(f) for r in regs)}
+        if os.name == "nt":  # pathlib's glob is case-insensitive on Windows, like the regexes
+            assert {x.lower() for x in by_glob} == {x.lower() for x in by_regex}, tool.name
 
 
 def _records(case_dir):
@@ -482,6 +521,45 @@ def test_answer_endpoint_rejects(case_root, tmp_path, qid, body, status):
     assert all(q["status"] == "open" for q in qmod.load_state(qmod.Case.at(case_dir))["questions"])
 
 
+@pytest.mark.parametrize("exc,status", [
+    (PermissionError("denied"), 409),
+    (OSError("disk"), 409),
+    (ValueError("case layout 9 is not supported"), 400),
+    (RuntimeError("boom"), 500),
+])
+def test_answer_endpoint_error_mapping(case_root, tmp_path, monkeypatch, exc, status):
+    _tool_case(case_root)
+    from dfir import questions as qmod
+
+    def boom(*a, **kw):
+        raise exc
+    monkeypatch.setattr(qmod, "answer_question", boom)
+    api = _api(case_root, tmp_path)
+    r = call(api, "POST", "/api/cases/case%20t/questions/Q1/answer", body=json.dumps({"value": "2025"}).encode())
+    assert r.status == status
+    if status == 400:
+        assert r.body["detail"] == "case layout 9 is not supported"
+    if status == 500:
+        assert "boom" not in r.body["detail"]
+
+
+def test_settings_problem_reported_once(case_root, tmp_path, capsys):
+    from dfir.console import api as api_mod
+    _tool_case(case_root)
+    cfg = tmp_path / "bad config"
+    cfg.mkdir()
+    (cfg / "settings.yaml").write_text("workers: [unclosed\n", encoding="utf-8")
+    s1, p1 = api_mod.default_settings(cfg)
+    s2, p2 = api_mod.default_settings(cfg)
+    assert p1 and p1 == p2 and "settings.yaml" in p1 and "built-in defaults" in p1
+    assert capsys.readouterr().err.count("could not be loaded") == 1
+    assert s1.artifact_engine and s1.dissect_plugin_groups == {}
+    a = Api(case_root, RunManager(holder=lambda d: None, runtime_dir=tmp_path / "rt", config=cfg))
+    d = call(a, "GET", "/api/cases/case%20t").body
+    assert d["settings_problem"] == p1
+    assert call(_api(case_root, tmp_path), "GET", "/api/cases/case%20t").body["settings_problem"] is None
+
+
 def test_answer_endpoint_method_and_cli_share_function(case_root, tmp_path):
     case_dir = _tool_case(case_root)
     _questions(case_dir)
@@ -589,6 +667,15 @@ def test_evidence_processing(case_root, tmp_path):
     assert ev["E005"]["processing"] == "parsed_with_limitations"
     assert ev["E002"]["notes"] == ["attached to E001"]  # A5: no stale playbook note
     assert ev["E003"]["notes"] == []
+
+
+def test_processing_status_skipped_steps():
+    ok = {"status": "done", "notes": []}
+    skip = {"status": "skipped", "notes": ["no input"]}
+    assert derive.processing_status([skip, dict(skip)]) == "not_started"
+    assert derive.processing_status([ok, skip]) == "parsed_with_limitations"
+    assert derive.processing_status([ok]) == "parsed"
+    assert derive.processing_status([{"status": "failed"}, skip]) == "failed"
 
 
 # -- A4 / A7: one definition for the counts ---------------------------------------------------

@@ -61,7 +61,7 @@ def check_keys(obj, required, optional=()):
 
 SUMMARY = {"id", "status", "phase", "started", "evidence_count", "finding_count", "event_count", "analysis"}
 DETAIL = SUMMARY | {"run_id", "runs", "has_activity_log", "elapsed_s", "brief", "phases", "agents_active",
-                    "tools_running", "last_seq", "open_questions", "case_dir"}
+                    "tools_running", "last_seq", "open_questions", "case_dir", "settings_problem"}
 STEP = {"step_id", "action_id", "tool", "tool_version", "action", "evidence_id", "status", "rows",
         "elapsed_s", "timeout_s", "command", "outputs", "log_path", "log_tail", "error", "worker_slot",
         "family", "tool_name", "raw_files", "log", "notes"}

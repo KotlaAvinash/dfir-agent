@@ -26,6 +26,7 @@ from dfir.parsers import dissect_windows as dw
 from dfir.pipeline.base import StepContext, StepOutput, register
 from dfir.toolreg.argv import fill_args
 from dfir.toolreg.csvrows import CsvReader, make_row, parse_ts
+from dfir.toolreg.globs import expand_braces
 from dfir.toolreg.proc import run_tool
 from dfir.toolreg.registry import ToolEntry, load_registry
 from dfir.toolreg.status import ToolStatus, tool_status
@@ -41,7 +42,6 @@ _TRUNCATED = "…[truncated]"
 # (the same expression as dfir.parsers.hayabusa)
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]"
                    r"|[\x00-\x08\x0b-\x1f\x7f]")
-_BRACES = re.compile(r"\{([^{}]*)\}")
 # what the EZ tools print when they catch an exception and still exit 0: "There was an error"
 # (AppCompatCacheParser on a file that is not a hive), "Error processing <file>. Message: ..."
 # (JLECmd on a damaged jump list), "Error processing file! Message: ..." (SrumECmd)
@@ -60,15 +60,6 @@ class Invocation:
     timeout_s: float | None = None  # caps this invocation's share of the step budget (``run.timeout_s``)
 
 
-def _expand_braces(pattern: str) -> list[str]:
-    """``a/{X,Y}/b`` -> ``["a/X/b", "a/Y/b"]`` (pathlib's glob has no brace sets)."""
-    m = _BRACES.search(pattern)
-    if m is None:
-        return [pattern]
-    out: list[str] = []
-    for alt in m.group(1).split(","):
-        out.extend(_expand_braces(pattern[:m.start()] + alt + pattern[m.end():]))
-    return out
 
 
 def _tail(log: Path, offset: int, n: int = _TAIL_LINES) -> str:
@@ -163,7 +154,7 @@ class EzStep:
         """Files matching the registry entry's ``run.inputs`` globs under each drive root. A hit whose
         resolved path is not under its root (a ``..`` pattern, a link or junction out of it) is
         dropped and counted (``outside_note``)."""
-        patterns = [p for g in self._entry(ctx.settings).run.inputs for p in _expand_braces(g)]
+        patterns = [p for g in self._entry(ctx.settings).run.inputs for p in expand_braces(g)]
         found: dict[str, Path] = {}
         outside: set[str] = set()
         for root in roots:

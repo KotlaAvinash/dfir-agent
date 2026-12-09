@@ -292,6 +292,43 @@ def test_csv_read_failure_declares_log_csv_and_partial_rows(tmp_path, evtx, monk
     assert _files(out) == {"hayabusa.log": "text", "hayabusa.csv": "csv", "rows.jsonl": "jsonl"}
 
 
+def _av_error(code=225):
+    """OSError as Windows raises it when antivirus blocks a file (winerror 225 / 226)."""
+    e = OSError(22, "Operation did not complete successfully because the file contains a virus")
+    e.winerror = code
+    return e
+
+
+@pytest.mark.parametrize("code", [225, 226])
+def test_csv_blocked_by_antivirus_is_the_av_limitation(tmp_path, evtx, monkeypatch, code):
+    # benchmark2 B1: Defender quarantined hayabusa.csv; it surfaced as "[Errno 22] Invalid argument"
+    from dfir.pipeline.avblock import quarantine_note
+    real_open = Path.open
+
+    def blocked(self, *a, **kw):
+        if self.name == "hayabusa.csv" and "w" not in (a[0] if a else kw.get("mode", "r")):
+            raise _av_error(code)
+        return real_open(self, *a, **kw)
+    monkeypatch.setattr(Path, "open", blocked)
+    out, _ = _run(tmp_path, evtx, monkeypatch, _Fake(0, FIXTURE.read_text(encoding="utf-8")))
+    assert out.status == "failed"
+    assert out.notes == [quarantine_note("hayabusa.csv")]
+    assert out.blocked == ["hayabusa.csv"]
+
+
+def test_csv_blocked_after_some_rows_keeps_them_partial(tmp_path, evtx, monkeypatch):
+    from dfir.pipeline.avblock import quarantine_note
+
+    def rows_then_blocked(path, eid):
+        yield {"kind": "detection"}
+        raise _av_error(226)
+    monkeypatch.setattr(hb, "csv_to_rows", rows_then_blocked)
+    out, _ = _run(tmp_path, evtx, monkeypatch, _Fake(0, FIXTURE.read_text(encoding="utf-8")))
+    assert out.status == "partial" and out.blocked == ["hayabusa.csv"]
+    assert quarantine_note("hayabusa.csv") in out.notes
+    assert len(out.rows_file.read_text(encoding="utf-8").splitlines()) == 1
+
+
 # ---- Task 4: reproducible detections
 
 def _rules(tmp_path):

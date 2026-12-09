@@ -41,7 +41,10 @@ from dfir.intake.log_sources import (Hints, apply_log_sources, check_tz, check_y
 from dfir.intake.manifest import DISK_KINDS, Manifest, apply_os_routing, build_manifest
 from dfir.intake.probe import needs_probe, note_gave_up, probe_disk, record_probe
 from dfir.intake.register import write_member_lists, write_register
+from dfir import keys_cli
+from dfir.keys_cli import keys_app
 from dfir.logs.profiles import load_profiles
+from dfir.llm import credentials as model_credentials
 from dfir.llm.router import Router
 from dfir.pipeline.runner import StepRecord, forget_evidence, recheck_outputs, run_pipeline
 from dfir.report.markdown import write_report
@@ -51,7 +54,9 @@ from dfir.store.schema import open_agent_store, open_store
 from dfir.verify.deterministic import verify_findings
 
 app = typer.Typer(add_completion=False, no_args_is_help=True,
+                  pretty_exceptions_show_locals=False,  # a crash must never print a key held in a local
                   help="Autonomous DFIR agent: process evidence and write a cited report.")
+app.add_typer(keys_app, name="keys")
 
 
 def make_router(config_dir: Path) -> Router:
@@ -63,6 +68,33 @@ def make_router(config_dir: Path) -> Router:
 
 def _say(msg: str) -> None:
     typer.echo(msg, err=True)
+
+
+def _model_credentials_ok(config: Path, activity) -> bool:
+    """Before intake: does any configured model provider have credentials? If none does, say so once
+    and record it (the lead stage is then skipped). Only variable names are used, never a key."""
+    try:
+        ok = model_credentials.any_usable(model_credentials.router_status(make_router(config)))
+    except Exception:  # noqa: BLE001 - an unusable models.yaml is reported by the lead stage itself
+        return True
+    if not ok:
+        _say("warning: no model credentials: the AI analysis stage will be skipped "
+             "(run `dfir keys set`, or set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN; see README Install)")
+        activity.event("analysis", "model_credentials_missing", _ACTOR, "model_credentials",
+                       status="skipped", message=model_credentials.MISSING_EVENT_MESSAGE)
+    return ok
+
+
+def _offer_api_key(config: Path) -> None:
+    """Interactive run with no model credentials at all: ask for the Anthropic key before anything
+    else happens (hidden input; saved to the credential store or kept in memory for this run)."""
+    try:
+        statuses = model_credentials.router_status(make_router(config))
+    except Exception:  # noqa: BLE001 - an unusable models.yaml is reported by the lead stage itself
+        return
+    if model_credentials.any_usable(statuses) or not any(s.provider == "anthropic" for s in statuses):
+        return
+    keys_cli.prompt_for_key("anthropic", _say)
 
 
 def _data_fingerprint(con, records: list[StepRecord], brief: str) -> str:
@@ -202,6 +234,9 @@ def run(
     log_year: Optional[List[str]] = typer.Option(
         None, "--log-year", help="SUBSTRING=YYYY: year for year-less timestamps of matching "
                                  "log sources (repeatable)."),
+    no_prompt: bool = typer.Option(
+        False, "--no-prompt", help="Do not ask for a missing model API key (the AI analysis stage "
+                                   "is then skipped with a warning)."),
 ) -> None:
     """Run the whole investigation for EVIDENCE and write <case folder>/07_reports/final/report.md."""
     from dfir import doctor as _doctor
@@ -226,6 +261,8 @@ def run(
         raise typer.Exit(1)
 
     interactive = _interactive()
+    if interactive and not no_prompt:
+        _offer_api_key(config)  # before intake: never ask hours into a run
     root = Path(cases_dir) if cases_dir is not None else default_cases_root(settings)
     if case_dir is not None:
         folder = Path(case_dir).expanduser().resolve()
@@ -430,6 +467,7 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
         _say(f"[case] {the_case.dir}")
 
     stage("case", open_case)
+    model_creds_ok = _model_credentials_ok(config, activity)  # up front, not hours later at the lead
 
     def check_deps() -> None:
         # registry tools and .NET are not run dependencies: a missing one falls back to Dissect
@@ -526,7 +564,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             if apply_os_routing(it):
                 activity.event("identification", "step_finished", "system:intake", "os_routing",
                                evidence_id=it.evidence_id, status="done",
-                               message=f"{it.path.name}: OS {it.os}: no playbook yet",
+                               message=f"{it.path.name}: OS {it.os}: "
+                               + (f"routed to {it.playbook}" if it.playbook else "no playbook yet"),
                                details={"os": it.os, "status": it.status})
         assign_labels(manifest)
         for it in manifest.items:  # matched by content this run (a note exists only on that run)
@@ -854,6 +893,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             if prev.get("status") == "done" and prev.get("fingerprint") == fp:
                 return AgentResult("skipped", prev.get("final_text", ""), 0,
                                    "lead skipped: no new data since last run")
+            if not model_creds_ok:  # a call bound to fail is not tried (no state saved: re-run later)
+                return AgentResult("skipped", "", 0, model_credentials.NO_CREDENTIALS)
             rnd = 1 + (con.execute("SELECT coalesce(max(round), 0) FROM findings").fetchone()[0] or 0)
             if team_mode:
                 from dfir.team import orchestrator
@@ -864,6 +905,8 @@ def _execute(evidence, case, brief_text, config, settings, the_case, custody, ac
             else:
                 res = run_lead(the_case, manifest, records, con, make_router(config), settings, round=rnd,
                                activity=activity)
+            if res.status == "model_error":  # a rejected key is said plainly, not as the raw exception
+                res.error = model_credentials.explain_model_error(res.error)
             the_case.save_state(state_name, {"status": res.status, "fingerprint": fp, "round": rnd,
                                              "final_text": res.final_text})
             return res

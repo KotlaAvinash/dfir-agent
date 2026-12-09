@@ -13,6 +13,41 @@ tools:
 #   accounts: [users]
 #   filesystem: [lnk]
 #   browser: [browser.history]
+#   mft: [mft.records]
+#   usnjrnl: [usnjrnl]
+#   registry_activity: [shellbags, userassist, bam, recentfilecache, mru.opensave, mru.lastvisited, mru.recentdocs, mru.run, mru.acmru, mru.mstsc, mru.networkdrive, mru.msoffice]
+#   defender: [defender.quarantine, defender.exclusions, defender.mplog, defender.mpcmdrun]
+#   sru: [sru.application, sru.network_data, sru.network_connectivity]
+# The same for Linux/unix images (step `dissect_<group>` of the linux_disk playbook).
+# linux_plugin_groups:
+#   auth: [authlog]
+#   syslog: [messages]
+#   journal: [journal]
+#   audit: [audit]
+#   logins: [wtmp, btmp, lastlog]
+#   shell_history: [commandhistory]
+#   accounts: [users]
+#   persistence: [cronjobs, services]
+#   ssh: [ssh.authorized_keys, ssh.known_hosts]
+#   packages: [packagemanager.logs, dpkg.log, dpkg.status]
+# Volatility 3 plugins for memory images by group: each group is its own pipeline step
+# `volatility_<group>`. The heavy handles plugin is not a default; to enable it add a group named
+# handles with the single plugin windows.handles.Handles.
+# memory_plugin_groups:
+#   processes: [windows.pslist.PsList, windows.pstree.PsTree]
+#   psscan: [windows.psscan.PsScan]
+#   cmdline: [windows.cmdline.CmdLine]
+#   network: [windows.netscan.NetScan]
+#   dlls: [windows.dlllist.DllList]
+#   malfind: [windows.malware.malfind.Malfind]
+#   services: [windows.svcscan.SvcScan]
+#   registry: [windows.registry.hivelist.HiveList, windows.registry.userassist.UserAssist]
+# Never download Volatility symbols (offline lab); the doctor then reports a missing Windows pack.
+# volatility_offline: false
+# Dotted module:function that runs one Volatility plugin (tests point it at a fake).
+# volatility_backend: dfir.parsers.vol_backend:run_plugin
+# Extra directory searched for Volatility symbol packs (windows.zip). Unset by default; a relative
+# path resolves against the repo root, e.g. volatility_symbols_dir set to tools/volatility/symbols.
 # sql_row_cap: 200
 # tool_output_chars: 20000
 # agent_max_steps: 60
@@ -62,6 +97,19 @@ tools:
 #   - $Extend/$UsnJrnl:$J   # path:stream = a named NTFS stream, written sparse to <drive>/$Extend/$J
 #   - $Recycle.Bin/*/$I*
 #   - Users/*/AppData/Local/ConnectedDevicesPlatform/*/{ActivitiesCache.db,ActivitiesCache.db-wal}
+# Same for Linux images (extract_triage_linux); copied under rootfs/. Paths are relative to /.
+# linux_triage_targets:
+#   - "var/log/{auth.log,secure,syslog,messages,kern.log,wtmp,btmp,lastlog}*"
+#   - var/log/audit/audit.log*
+#   - var/log/journal/**
+#   - "etc/{passwd,group,shadow,sudoers,crontab,hosts,hostname,fstab,os-release}"
+#   - etc/sudoers.d/*
+#   - "etc/cron.{d,daily,hourly,weekly,monthly}/*"
+#   - var/spool/cron/**
+#   - etc/systemd/system/**
+#   - etc/ssh/sshd_config
+#   - "{root,home/*}/.{bash_history,zsh_history}"
+#   - "{root,home/*}/.ssh/{authorized_keys,known_hosts}"
 # extract_max_bytes:   # by file name ("$J": bytes actually written, holes excluded)
 #   "$MFT": 4294967296
 #   "$J": 4294967296
@@ -90,11 +138,30 @@ tools:
 #   registry: registry
 #   windows_timeline: execution
 #   sqlite: browser
-#   recentfilecache: execution
-#   shellbags: filesystem
-#   sru: execution
 #   yara: edr
 #   capa: edr
+#   shellbags: filesystem
+#   userassist: execution
+#   recentfilecache: execution
+#   mru: registry
+#   defender: edr
+#   sru: execution
+#   sru.network_data: network
+#   sru.network_connectivity: network
+#   authlog: auth
+#   messages: syslog
+#   journal: syslog
+#   audit: auth
+#   wtmp: auth
+#   btmp: auth
+#   lastlog: auth
+#   commandhistory: execution
+#   cronjobs: persistence
+#   ssh: persistence
+#   dpkg: other
+#   packagemanager: other
+#   memory: memory
+#   pcap: network
 # Category -> family (the group an examiner picks a specialist for)
 # category_families:
 #   eventlogs: eventlogs
@@ -110,7 +177,8 @@ tools:
 #   auth: linux_logs
 #   web: web
 #   cloud: cloud
-#   network: other
+#   memory: memory
+#   network: network
 #   other: other
 # Analysis tool registry (see config/tools/README.md). Empty tools_dir = tools/ in the dfir checkout;
 # empty user_tools_dir = the tools folder next to this file (your own tool entries).

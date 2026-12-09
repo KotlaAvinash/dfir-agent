@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
-import os
 
 import anthropic
 
+from . import keystore
 from .types import Exchange, ModelError, ToolCall, ToolResult, ToolSpec, Turn
 
 BETAS = ["server-side-fallback-2026-07-01", "context-management-2025-06-27"]
@@ -153,9 +153,16 @@ class AnthropicModel:
     @property
     def client(self):
         if self._client is None:
-            if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
-                raise ModelError("anthropic: no credentials; set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN")
-            self._client = anthropic.Anthropic(max_retries=self.max_retries)
+            cred = keystore.resolve("anthropic")
+            if cred is None:
+                raise ModelError("anthropic: no credentials; run `dfir keys set anthropic` or set "
+                                 "ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN")
+            # the key goes straight to the client: never into os.environ, a log or this object
+            if cred.kind == "auth_token":
+                self._client = anthropic.Anthropic(auth_token=cred.value, api_key=None,
+                                                   max_retries=self.max_retries)
+            else:
+                self._client = anthropic.Anthropic(api_key=cred.value, max_retries=self.max_retries)
         return self._client
 
     def start(self, system: str, tools: list[ToolSpec]) -> AnthropicConversation:

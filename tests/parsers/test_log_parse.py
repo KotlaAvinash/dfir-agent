@@ -143,6 +143,28 @@ def test_unreadable_member_makes_partial(tmp_path):
     assert out.status == "partial" and len(rows) > 0 and "gone.csv" in " ".join(out.notes)
 
 
+def test_member_blocked_by_antivirus_is_the_av_limitation(tmp_path, monkeypatch):
+    # benchmark2 B1: a read blocked by antivirus (winerror 225) is the antivirus limitation and
+    # the member is listed for a re-run, not a plain "read failed" error
+    import builtins
+
+    from dfir.pipeline.avblock import quarantine_note
+    blocked = _put(tmp_path, "z.csv", (FIX / "zscaler_nss_web.csv").read_text(encoding="utf-8"))
+    real_open = builtins.open
+
+    def fake_open(path, *a, **kw):
+        if Path(path) == blocked:
+            e = OSError(22, "Operation did not complete successfully because the file contains a virus")
+            e.winerror = 225
+            raise e
+        return real_open(path, *a, **kw)
+    monkeypatch.setattr(builtins, "open", fake_open)
+    out, rows = _run(tmp_path, _item([FIX / "zscaler_nss_web.csv", blocked], "zscaler_nss_web_csv"))
+    assert out.status == "partial" and len(rows) > 0
+    assert out.blocked == ["z.csv"]
+    assert any(n.startswith("z.csv:") and quarantine_note("z.csv") in n for n in out.notes), out.notes
+
+
 def test_ts_unparsed_counted_and_rows_kept(tmp_path):
     lines = (FIX / "zscaler_nss_web.csv").read_text(encoding="utf-8").splitlines()
     bad = lines[1].replace("Fri Sep 18 04:17:00 2020", "not a time")
@@ -157,7 +179,7 @@ def test_ts_unparsed_counted_and_rows_kept(tmp_path):
     ("zscaler_nss_web_csv", "proxy", "proxy"),
     ("sysinternals_autoruns_csv", "persistence", "execution_persistence"),
     ("ftk_listing", "filesystem", "filesystem"),
-    ("windows_firewall", "network", "other"),
+    ("windows_firewall", "network", "network"),
     ("generic_csv", "other", "other"),
 ])
 def test_category_from_profile(profile, category, family):

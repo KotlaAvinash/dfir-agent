@@ -24,7 +24,11 @@ def test_prefetch_row():
     assert r["object_path"].endswith("evil.exe")
     assert "_classification" not in r["extra"] and "_version" not in r["extra"]
     assert r["extra"]["_source"].endswith(".pf")
-    assert r["source_file"] == r["extra"]["_source"]
+    # F2: a record's own path field wins; Dissect's _source (on real records the image path) is
+    # only the fallback for a record that carries no artifact path at all
+    assert r["source_file"] == FIX["prefetch"]["path"]
+    r = record_to_row({k: v for k, v in FIX["prefetch"].items() if k != "path"}, "prefetch", "E1", "H")
+    assert r["source_file"] == FIX["prefetch"]["_source"]
 
 
 def test_evtx_row_tz_converted_and_fields():
@@ -75,6 +79,85 @@ def test_message_truncated_to_8_fields():
     r = record_to_row(rec, "x", "E", "H")
     assert r["message"].count("=") == 8 and r["message"].startswith("x: k0=0")
     assert len(r["extra"]) == 12 + 1
+
+
+IMG = "F:/ev/disk.E01"  # Dissect sets _source = target.path (the image) on every real record
+
+
+def test_new_windows_records_map():
+    dt1, dt2 = datetime(2024, 3, 1, 10), datetime(2024, 3, 2, 11)
+    sb = record_to_row({"ts_mtime": None, "ts_atime": dt1, "regf_mtime": dt2, "path": "C:\\x",
+                        "username": "bob", "regf_hive_path": "sysvol/users/bob/ntuser.dat",
+                        "_source": IMG}, "shellbags", "E1", "H")
+    assert sb["ts_utc"] == "2024-03-01T10:00:00+00:00" and sb["user"] == "bob"
+    assert sb["source_file"] == "sysvol/users/bob/ntuser.dat"
+    assert sb["raw_ref"] == "E1:shellbags:sysvol/users/bob/ntuser.dat#"
+    us = record_to_row({"ts": dt1, "usn": 0, "path": "c:/a.txt", "reason": "FILE_CREATE",
+                        "source": "DATA_MANAGEMENT", "_source": IMG}, "usnjrnl", "E1", "H")
+    assert us["raw_ref"].endswith("#0") and us["source_file"] == "c:/a.txt"
+    mp = record_to_row({"ts": dt1, "source_log": "sysvol/programdata/x/MPLog-1.log", "threat": "x",
+                        "_source": IMG}, "defender.mplog", "E1", "H")
+    assert mp["source_file"] == "sysvol/programdata/x/MPLog-1.log"
+    assert mp["extra"]["_source"] == IMG  # kept, only no longer the source file
+
+
+def test_source_flag_string_is_never_a_path():
+    # usnjrnl's `source` is a flag string: neither the source file nor the object path
+    us = record_to_row({"ts": datetime(2024, 3, 1), "usn": 5, "source": "DATA_MANAGEMENT",
+                        "_source": IMG}, "usnjrnl", "E1", "H")
+    assert us["object_path"] is None
+    assert us["source_file"] == IMG and us["raw_ref"] == f"E1:usnjrnl:{IMG}#5"
+    # a path-typed `source` (flow.record path fields are not str) is used for both
+    r = record_to_row({"ts": datetime(2024, 3, 1), "source": PurePosixPath("/root/.bash_history"),
+                       "_source": IMG}, "commandhistory", "E1", "H")
+    assert r["source_file"] == "/root/.bash_history" and r["object_path"] == "/root/.bash_history"
+    # no artifact path at all: the image (Dissect's _source) is the fallback
+    r = record_to_row({"ts": datetime(2024, 3, 1), "name": "x", "_source": IMG}, "users", "E1", "H")
+    assert r["source_file"] == IMG
+
+
+def test_message_field_record_message():
+    r = record_to_row({"ts": datetime(2024, 3, 1), "service": "sshd", "pid": 42,
+                       "message": "Accepted password for bob from 192.0.2.7",
+                       "source": "/var/log/auth.log", "_source": IMG}, "authlog", "E1", "H")
+    assert r["message"] == "authlog: sshd[42]: Accepted password for bob from 192.0.2.7"
+    assert r["pid"] == 42 and r["source_file"] == "/var/log/auth.log"
+    r = record_to_row({"ts": datetime(2024, 3, 1), "service": "cron", "message": "job ran"},
+                      "syslog", "E1", "H")
+    assert r["message"] == "syslog: cron: job ran"
+
+
+def test_src_ip_from_utmp():
+    dt = datetime(2024, 3, 1)
+    r = record_to_row({"ts": dt, "ut_user": "bob", "ut_addr": "192.0.2.9", "ut_host": "x"},
+                      "wtmp", "E1", "H")
+    assert r["user"] == "bob" and r["src_ip"] == "192.0.2.9"
+    r = record_to_row({"ts": dt, "ut_user": "bob", "ut_addr": "not-an-ip", "ut_host": "198.51.100.1"},
+                      "wtmp", "E1", "H")
+    assert r["src_ip"] == "198.51.100.1"
+
+
+def test_default_plugin_names_exist_in_installed_dissect(known_dissect_names):
+    from dissect.target.plugins.os.windows._os import WindowsPlugin
+    known = known_dissect_names(WindowsPlugin)  # OS-plugin exports such as users
+    groups = Settings(workers=1, tools={}).dissect_plugin_groups
+    missing = [p for ps in groups.values() for p in ps if p not in known]
+    assert not missing, missing
+    assert {"mft", "usnjrnl", "registry_activity", "defender", "sru"} <= set(groups)
+
+
+def test_mft_runs_with_macb_aggregation(tmp_path, monkeypatch):
+    calls = []
+
+    def mft(**kw):
+        calls.append(kw)
+        yield _Rec({"ts": datetime(2024, 1, 1), "path": "c:/a.txt", "macb": "M.C."})
+
+    item, ctx = _setup(tmp_path, {"mft.records": mft}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert calls == [{"macb": True}]
+    assert out.status == "done"
+    assert len(out.rows_file.read_text(encoding="utf-8").splitlines()) == 1
 
 
 # ---- run() control flow with a fake target ----
@@ -140,7 +223,7 @@ class _FakeTarget:
         spec = self.plugins[name]
         if spec == "unsupported":
             raise UnsupportedPluginError("nope")
-        return object(), lambda: spec()
+        return object(), lambda **kw: spec(**kw)
 
 
 def _gen_ok():
@@ -186,7 +269,7 @@ def test_run_partial_with_skips_and_midstream_errors(tmp_path, monkeypatch):
     lines = [json.loads(x) for x in out.rows_file.read_text(encoding="utf-8").splitlines()]
     assert len(lines) == 3 and {r["artifact"] for r in lines} == {"prefetch", "runkeys"}
     assert lines[0]["host"] == "FAKEHOST"
-    assert any(n.startswith("plugin evtx skipped:") for n in out.notes)
+    assert "evtx: not present on this image" in out.notes  # B2: not a skip, a note
     assert any(n.startswith("plugin runkeys stopped after 1 records:") for n in out.notes)
     assert out.artifacts == {"host": "FAKEHOST"}  # I5: EVTX extraction is its own step now
     assert not (ctx.work_dir / "evtx").exists()
@@ -257,6 +340,58 @@ def test_zero_rows_with_any_other_error_still_fails(tmp_path, monkeypatch):
     item, ctx = _setup(tmp_path / "c", {"lnk": "unsupported", "users": _gen_only_bad}, monkeypatch)
     out = DissectWindows().run(item, ctx)
     assert out.status == "failed" and not any(n.startswith("no data:") for n in out.notes)
+
+
+def _gen_empty():
+    return
+    yield  # noqa: unreachable - makes this a generator
+
+
+def test_unsupported_plugin_beside_good_ones_is_a_note_not_partial(tmp_path, monkeypatch):
+    # benchmark2 B2: prefetch is off on Windows Server; Dissect raises UnsupportedPluginError.
+    # The artifact is not on the image: a note, and the step stays done.
+    item, ctx = _setup(tmp_path, {"prefetch": "unsupported", "runkeys": _gen_ok}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert out.status == "done", out.notes
+    assert "prefetch: not present on this image" in out.notes
+    assert not any("skipped" in n for n in out.notes)
+    log = (ctx.work_dir / "dissect.log").read_text(encoding="utf-8")
+    assert "plugin=prefetch records=0 status=unsupported reason=nope" in log
+    # the same when the record iterator raises it (namespace plugins)
+
+    def lazy():
+        from dissect.target.exceptions import UnsupportedPluginError
+        raise UnsupportedPluginError("No prefetch files found")
+        yield  # noqa: unreachable - makes this a generator
+    item, ctx = _setup(tmp_path / "b", {"prefetch": lazy, "runkeys": _gen_ok}, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert (out.status, out.notes) == ("done", ["prefetch: not present on this image"])
+
+
+def test_unsupported_plugin_with_a_real_error_is_still_partial(tmp_path, monkeypatch):
+    item, ctx = _setup(tmp_path, {"prefetch": "unsupported", "runkeys": _gen_boom, "users": _gen_ok},
+                       monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert out.status == "partial"
+    assert "prefetch: not present on this image" in out.notes
+    assert any(n.startswith("plugin runkeys stopped after 1 records:") for n in out.notes)
+
+
+def test_group_whose_plugins_ran_but_found_nothing_is_done_no_data(tmp_path, monkeypatch):
+    # benchmark2 B3: every defender plugin ran fine with 0 records -> the step was "failed" with
+    # no note at all. Nothing failed: it is "no data", with the reason said.
+    plugins = {"defender.quarantine": _gen_empty, "defender.exclusions": _gen_empty}
+    item, ctx = _setup(tmp_path, plugins, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert (out.status, out.notes) == (
+        "done", ["no data: defender.quarantine, defender.exclusions returned no records"])
+    # some ran empty, some are not on the image: both said
+    plugins = {"defender.quarantine": _gen_empty, "defender.mplog": "unsupported"}
+    item, ctx = _setup(tmp_path / "b", plugins, monkeypatch)
+    out = DissectWindows().run(item, ctx)
+    assert out.status == "done"
+    assert out.notes == ["defender.mplog: not present on this image",
+                         "no data: defender.quarantine returned no records"]
 
 
 def _gen_boom_first():
@@ -333,8 +468,9 @@ def test_run_non_windows_and_no_logs_dir(tmp_path, monkeypatch):
     item, ctx = _setup(tmp_path, {"prefetch": _gen_ok}, monkeypatch, osname="linux")
     out = DissectWindows().run(item, ctx)
     assert out.status == "failed"
-    assert out.notes == ["OS detected: linux; M1 supports windows only"]
-    assert DissectEvtxExtract().run(item, ctx).notes == ["OS detected: linux; M1 supports windows only"]
+    assert out.notes == ["OS detected: linux; this step supports windows only"]
+    assert DissectEvtxExtract().run(item, ctx).notes == [
+        "OS detected: linux; this step supports windows only"]
     item, ctx = _setup(tmp_path / "c", {"prefetch": _gen_ok}, monkeypatch, logs=False)
     out = DissectEvtxExtract().run(item, ctx)
     assert out.status == "failed"

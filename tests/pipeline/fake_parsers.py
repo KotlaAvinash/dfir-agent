@@ -106,6 +106,37 @@ class QuarantinedOutputParser:
 
 
 @register
+class BlockedReadParser:
+    """Writes one row, then says antivirus blocked its tool's output (tool.csv) when it read it."""
+    name = "blocked_read_parser"
+
+    def run(self, item, ctx):
+        ctx.work_dir.mkdir(parents=True, exist_ok=True)
+        rows = ctx.work_dir / "rows.jsonl"
+        rows.write_text(json.dumps({"kind": "event", "ts_utc": "2024-01-01T00:00:00Z",
+                                    "artifact": "test", "message": "m"}) + "\n", encoding="utf-8")
+        return StepOutput("done", rows, {}, [], tool="fake", blocked=["tool.csv"])
+
+
+@register
+class SilentFailParser:
+    """Fails without saying why (the bug the runner's guard reports)."""
+    name = "silent_fail_parser"
+
+    def run(self, item, ctx):
+        return StepOutput("failed", None, {}, [], tool="fake")
+
+
+@register
+class BlankFailParser:
+    """Fails with only a blank note."""
+    name = "blank_fail_parser"
+
+    def run(self, item, ctx):
+        return StepOutput("failed", None, {}, ["  "], tool="fake")
+
+
+@register
 class RowsThenHangParser:
     """Writes 3 good rows, 1 complete but malformed line and a cut-off last line to rows.jsonl plus a
     tool log, then hangs past any short timeout."""

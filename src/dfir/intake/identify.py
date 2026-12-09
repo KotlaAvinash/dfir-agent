@@ -203,7 +203,7 @@ def _identify(path: Path) -> Identification:
             return Identification("registry_hive")
         if head[:4] in PCAP_MAGICS or (
                 head[:4] == b"\x0a\x0d\x0d\x0a" and head[8:12] in PCAPNG_BYTE_ORDER):
-            return Identification("pcap")  # no playbook yet: the item is unsupported
+            return Identification("pcap")
 
         # Encrypted volumes (reported as raw_disk with the flag set).
         if head[:6] == b"LUKS\xba\xbe":

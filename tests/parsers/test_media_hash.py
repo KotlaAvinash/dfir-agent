@@ -82,6 +82,82 @@ def test_media_hash_ewf_content_not_container(tmp_path, monkeypatch):
     assert all(h.closed for h in handles)  # the segment handles are released
 
 
+def _no_read(paths):
+    raise AssertionError("the image must not be read a second time")
+    yield  # pragma: no cover
+
+
+def _hash_artifacts(data: bytes, files):
+    md5, sha1, sha256 = _digests(data)
+    return {"sha256": sha256, "md5": md5, "sha1": sha1, "bytes": len(data),
+            "files": [str(f) for f in files]}
+
+
+def test_media_hash_raw_reuses_hash_step(tmp_path, monkeypatch):
+    data = b"raw sectors" * 500
+    p = tmp_path / "disk.dd"
+    p.write_bytes(data)
+    monkeypatch.setattr(media_hash, "_raw_stream", _no_read)
+    ctx = _ctx(tmp_path)
+    ctx.dep_artifacts = {"hash": _hash_artifacts(data, [p])}
+    out = MediaHash().run(EvidenceItem("E001", p, kind="raw_disk"), ctx)
+    md5, sha1, sha256 = _digests(data)
+    assert out.status == "done"
+    assert (out.artifacts["media_md5"], out.artifacts["media_sha1"], out.artifacts["media_sha256"]) == (
+        md5, sha1, sha256)
+    assert out.artifacts["media_bytes"] == len(data) and out.artifacts["duration_s"] == 0.0
+    assert "raw image: content = container; digests of the hash step reused (no second read)" in out.notes
+    assert out.command[:3] == ["dfir-media-hash", "md5+sha1+sha256", "raw_disk"]
+
+
+def test_media_hash_raw_reuse_with_segments_in_manifest_order(tmp_path, monkeypatch):
+    parts = [b"A" * 500, b"B" * 700]
+    f1, f2 = tmp_path / "i.001", tmp_path / "i.002"
+    f1.write_bytes(parts[0])
+    f2.write_bytes(parts[1])
+    monkeypatch.setattr(media_hash, "_raw_stream", _no_read)
+    ctx = _ctx(tmp_path)
+    ctx.dep_artifacts = {"hash": _hash_artifacts(b"".join(parts), [f1, f2])}
+    out = MediaHash().run(EvidenceItem("E001", f1, segments=[f2], kind="raw_disk"), ctx)
+    assert out.status == "done" and out.artifacts["media_bytes"] == 1200
+
+
+def test_media_hash_raw_reads_when_hash_artifacts_incomplete(tmp_path):
+    data = b"raw sectors" * 500
+    p = tmp_path / "disk.dd"
+    p.write_bytes(data)
+    full = _hash_artifacts(data, [p])
+    no_sha1 = {k: v for k, v in full.items() if k != "sha1"}
+    wrong_files = {**full, "files": [str(tmp_path / "other.dd")]}
+    bad_bytes = {**full, "bytes": "12"}
+    md5, sha1, sha256 = _digests(data)
+    for dep in (no_sha1, wrong_files, bad_bytes, {}):
+        ctx = _ctx(tmp_path)
+        ctx.dep_artifacts = {"hash": dep}
+        out = MediaHash().run(EvidenceItem("E001", p, kind="raw_disk"), ctx)
+        assert out.status == "done" and out.artifacts["media_sha1"] == sha1
+        assert out.artifacts["media_md5"] == md5 and out.artifacts["media_sha256"] == sha256
+        assert not any("reused" in n for n in out.notes)
+
+
+def test_media_hash_ewf_never_reuses(tmp_path, monkeypatch):
+    container = tmp_path / "d.E01"
+    container.write_bytes(b"EVF container")
+    content = b"decompressed disk" * 100
+    calls = []
+
+    def fake_open(paths):
+        calls.append(list(paths))
+        return io.BytesIO(content), []
+
+    monkeypatch.setattr(media_hash, "open_ewf", fake_open)
+    ctx = _ctx(tmp_path)
+    ctx.dep_artifacts = {"hash": _hash_artifacts(container.read_bytes(), [container])}
+    out = MediaHash().run(EvidenceItem("E001", container, kind="ewf"), ctx)
+    assert calls == [[container]]
+    assert out.artifacts["media_md5"] == _digests(content)[0]
+
+
 def test_media_hash_failures_are_step_failures(tmp_path, monkeypatch):
     def boom(paths):
         raise RuntimeError("bad chunk table")

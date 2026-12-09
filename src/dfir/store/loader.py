@@ -84,6 +84,7 @@ import duckdb
 from dfir.export.parsed import categorise
 from dfir.hostnorm import host_norm_sql
 from dfir.settings import memory_limit_bytes
+from dfir.timestamps import unset_ts_sql
 
 _EVENT_FIELDS = (
     "ts_utc", "ts_source_tz", "host", "artifact", "event_type", "user", "process",
@@ -281,8 +282,13 @@ def _insert_events(con, params: dict, fix: bool) -> int:
         f"CASE WHEN t.kind = 'detection' THEN json_extract_string(t.event, '$.{c}') "
         f"ELSE {_val(c, fix)} END AS {c}" for c in _EVENT_FIELDS)
     extra = f"coalesce(x.extra::JSON, {_fast_extra('t.extra')})" if fix else _fast_extra("t.extra")
-    ts_extra = ("CASE WHEN f.ts_utc IS NOT NULL AND try_cast(f.ts_utc AS TIMESTAMPTZ) IS NULL "
+    ts_cast = "try_cast(f.ts_utc AS TIMESTAMPTZ)"
+    unset = unset_ts_sql(ts_cast)  # FILETIME 0 / Unix epoch 0: no timestamp, the original kept
+    ts_col = f"CASE WHEN {unset} THEN NULL ELSE {ts_cast} END"
+    ts_extra = (f"CASE WHEN f.ts_utc IS NOT NULL AND {ts_cast} IS NULL "
                 "THEN json_merge_patch(coalesce(f.extra, '{}'::JSON), json_object('_ts_raw', f.ts_utc)) "
+                f"WHEN {unset} "
+                "THEN json_merge_patch(coalesce(f.extra, '{}'::JSON), json_object('ts_raw', f.ts_utc)) "
                 "ELSE f.extra END")
     # the original host goes to extra.host_raw, only when normalising changed it (and never over a
     # host_raw the parser wrote itself, or into an extra that is not an object)
@@ -294,7 +300,7 @@ def _insert_events(con, params: dict, fix: bool) -> int:
             event_type, user, process, pid, parent_process, src_ip, dst_ip, object_path,
             action, message, extra, raw_ref, category, family, source_file)
         SELECT $base + row_number() OVER (ORDER BY f.ord) AS id,
-            try_cast(f.ts_utc AS TIMESTAMPTZ), f.ts_source_tz, $eid, f.hn, f.artifact, $parser,
+            {ts_col}, f.ts_source_tz, $eid, f.hn, f.artifact, $parser,
             f.event_type, f.user, f.process, try_cast(f.pid AS BIGINT), f.parent_process,
             f.src_ip, f.dst_ip, f.object_path, f.action, f.message,
             CASE WHEN f.host IS NOT NULL AND f.hn <> f.host

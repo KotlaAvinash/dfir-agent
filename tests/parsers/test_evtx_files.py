@@ -92,6 +92,28 @@ def test_partial_when_one_member_fails(tmp_path, monkeypatch):
     assert out.status == "partial" and len(rows) == 2 and "b.evtx" in " ".join(out.notes)
 
 
+def test_member_blocked_by_antivirus_is_the_av_limitation(tmp_path, monkeypatch):
+    # benchmark2 B1
+    import builtins
+
+    from dfir.pipeline.avblock import quarantine_note
+    monkeypatch.setattr(evtx_files, "Evtx", _FakeEvtx)
+    a = _evtx(tmp_path, "a.evtx")
+    b = _evtx(tmp_path, "b.evtx")
+    real_open = builtins.open
+
+    def fake_open(path, *args, **kw):
+        if Path(path) == b:
+            e = OSError(22, "Operation did not complete successfully because the file contains a virus")
+            e.winerror = 226
+            raise e
+        return real_open(path, *args, **kw)
+    monkeypatch.setattr(builtins, "open", fake_open)
+    out, rows = _run(tmp_path, [a, b])
+    assert out.status == "partial" and len(rows) == 2 and out.blocked == ["b.evtx"]
+    assert any(n.startswith("b.evtx:") and quarantine_note("b.evtx") in n for n in out.notes)
+
+
 def test_duplicate_member_skipped(tmp_path, monkeypatch):
     monkeypatch.setattr(evtx_files, "Evtx", _FakeEvtx)
     a = _evtx(tmp_path, "a.evtx")

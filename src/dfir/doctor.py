@@ -116,6 +116,41 @@ def defender_lines(settings: Settings, query=None) -> list[str]:
             f"Add-MpPreference -ExclusionPath {quoted}"]
 
 
+def model_credentials_lines(config_dir: Path) -> list[str]:
+    """The model_credentials check: per provider in models.yaml, are its credentials set? Advisory
+    (WARN, never FAIL: the pipeline runs without a key and skips the AI analysis). Only variable
+    names are printed, never a key's value, prefix, length or hash. Never raises."""
+    from dfir.llm import credentials as cr
+    from dfir.llm import keystore
+
+    name = "model_credentials"
+    try:
+        statuses = cr.models_yaml_status(Path(config_dir) / "models.yaml")
+    except Exception as e:  # noqa: BLE001
+        return [f"[WARN] {name}: models.yaml not readable ({type(e).__name__}); "
+                "the AI analysis stage may be skipped"]
+    if not statuses:
+        return [f"[WARN] {name}: no model providers in models.yaml"]
+    usable = cr.any_usable(statuses)
+    lines = []
+    for s in statuses:
+        if s.ok is None:
+            lines.append(f"[WARN] {name}: {s.provider}: credentials not checked (unknown provider)")
+        elif s.ok:
+            lines.append(f"[OK] {name}: {s.provider}: credentials present "
+                         f"({keystore.describe_source(s.source)})")
+        else:
+            effect = ("this provider will not be used" if usable
+                      else "the AI analysis stage will be skipped")
+            how = f"run `dfir keys set {s.provider}` or set" if keystore.known(s.provider) else "set"
+            lines.append(f"[WARN] {name}: no credentials for {s.provider}: {effect}; "
+                         f"{how} {s.missing_hint}")
+    if not keystore.available():
+        lines.append(f"[WARN] {name}: no secure credential store available on this system; "
+                     "API keys come from environment variables only")
+    return lines
+
+
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config"
 
 
@@ -225,12 +260,16 @@ def run_doctor(config_dir: Path | None = None, fix: bool = False, offline: Path 
     for c in checks:
         if deps.is_registry_dependency(c.name):
             continue  # printed by the registry section, with its own tags
-        print(f"[{'OK' if c.ok else 'FAIL'}] {c.name}: {c.detail}")
-        if not c.ok and required.get(c.name, True):
+        needed = required.get(c.name, True)
+        # a missing optional tool is a warning: it never fails doctor
+        print(f"[{'OK' if c.ok else ('FAIL' if needed else 'WARN')}] {c.name}: {c.detail}")
+        if not c.ok and needed:
             failed_required = True
     for line in fix_lines + [pip_line(settings)] + registry_lines(settings):  # advisory: never fails doctor
         print(line)
     for line in defender_lines(settings):  # advisory only: never fails doctor
+        print(line)
+    for line in model_credentials_lines(config_dir):  # advisory only: never fails doctor
         print(line)
     return 1 if failed_required else 0
 

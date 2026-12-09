@@ -31,6 +31,20 @@ DEFAULT_TRIAGE_TARGETS = [
     "Users/*/AppData/Local/ConnectedDevicesPlatform/*/{ActivitiesCache.db,ActivitiesCache.db-wal}",
 ]
 
+DEFAULT_LINUX_TRIAGE_TARGETS = [
+    "var/log/{auth.log,secure,syslog,messages,kern.log,wtmp,btmp,lastlog}*",
+    "var/log/audit/audit.log*",
+    "var/log/journal/**",
+    "etc/{passwd,group,shadow,sudoers,crontab,hosts,hostname,fstab,os-release}",
+    "etc/sudoers.d/*",
+    "etc/cron.{d,daily,hourly,weekly,monthly}/*",
+    "var/spool/cron/**",
+    "etc/systemd/system/**",
+    "etc/ssh/sshd_config",
+    "{root,home/*}/.{bash_history,zsh_history}",
+    "{root,home/*}/.ssh/{authorized_keys,known_hosts}",
+]
+
 # Dissect record plugins, one pipeline step per group (`dissect_<group>`, all run in parallel).
 # A new plugin is just a new entry; a new group is a new step.
 DEFAULT_DISSECT_PLUGIN_GROUPS = {
@@ -40,6 +54,43 @@ DEFAULT_DISSECT_PLUGIN_GROUPS = {
     "accounts": ["users"],
     "filesystem": ["lnk"],
     "browser": ["browser.history"],
+    "mft": ["mft.records"],
+    "usnjrnl": ["usnjrnl"],
+    "registry_activity": ["shellbags", "userassist", "bam", "recentfilecache",
+                          "mru.opensave", "mru.lastvisited", "mru.recentdocs", "mru.run",
+                          "mru.acmru", "mru.mstsc", "mru.networkdrive", "mru.msoffice"],
+    # no defender.evtx: the evtx group already parses the Defender Operational log
+    "defender": ["defender.quarantine", "defender.exclusions", "defender.mplog", "defender.mpcmdrun"],
+    "sru": ["sru.application", "sru.network_data", "sru.network_connectivity"],
+}
+
+
+# Dissect record plugins of Linux/unix images, one `dissect_<group>` step per group (linux_disk playbook).
+DEFAULT_LINUX_PLUGIN_GROUPS = {
+    "auth": ["authlog"],
+    "syslog": ["messages"],
+    "journal": ["journal"],
+    "audit": ["audit"],
+    "logins": ["wtmp", "btmp", "lastlog"],
+    "shell_history": ["commandhistory"],
+    "accounts": ["users"],
+    "persistence": ["cronjobs", "services"],
+    "ssh": ["ssh.authorized_keys", "ssh.known_hosts"],
+    "packages": ["packagemanager.logs", "dpkg.log", "dpkg.status"],
+}
+
+
+# Volatility 3 plugins, one pipeline step per group (`volatility_<group>`). `handles` is optional and
+# heavy: add `handles: [windows.handles.Handles]` in settings.yaml to enable it.
+DEFAULT_MEMORY_PLUGIN_GROUPS = {
+    "processes": ["windows.pslist.PsList", "windows.pstree.PsTree"],
+    "psscan": ["windows.psscan.PsScan"],
+    "cmdline": ["windows.cmdline.CmdLine"],
+    "network": ["windows.netscan.NetScan"],
+    "dlls": ["windows.dlllist.DllList"],
+    "malfind": ["windows.malware.malfind.Malfind"],
+    "services": ["windows.svcscan.SvcScan"],
+    "registry": ["windows.registry.hivelist.HiveList", "windows.registry.userassist.UserAssist"],
 }
 
 
@@ -105,8 +156,14 @@ DEFAULT_ARTIFACT_CATEGORIES = {
     "mft": "filesystem", "usnjrnl": "filesystem", "lnk": "filesystem", "jumplist": "filesystem",
     "recyclebin": "filesystem",
     "browser": "browser", "registry": "registry",
-    "windows_timeline": "execution", "sqlite": "browser", "recentfilecache": "execution",
-    "shellbags": "filesystem", "sru": "execution", "yara": "edr", "capa": "edr",
+    "windows_timeline": "execution", "sqlite": "browser", "yara": "edr", "capa": "edr",
+    "shellbags": "filesystem", "userassist": "execution", "recentfilecache": "execution",
+    "mru": "registry", "defender": "edr", "sru": "execution",
+    "sru.network_data": "network", "sru.network_connectivity": "network",
+    "authlog": "auth", "messages": "syslog", "journal": "syslog", "audit": "auth",
+    "wtmp": "auth", "btmp": "auth", "lastlog": "auth", "commandhistory": "execution",
+    "cronjobs": "persistence", "ssh": "persistence", "dpkg": "other", "packagemanager": "other",
+    "memory": "memory", "pcap": "network",
 }
 DEFAULT_CATEGORY_FAMILIES = {
     "eventlogs": "eventlogs",
@@ -114,7 +171,7 @@ DEFAULT_CATEGORY_FAMILIES = {
     "registry": "execution_persistence", "accounts": "execution_persistence",
     "filesystem": "filesystem", "browser": "browser", "edr": "edr", "proxy": "proxy",
     "syslog": "linux_logs", "auth": "linux_logs", "web": "web", "cloud": "cloud",
-    "network": "other", "other": "other",
+    "memory": "memory", "network": "network", "other": "other",
 }
 
 
@@ -124,6 +181,13 @@ class Settings:
     tools: dict[str, Path]
     dissect_plugin_groups: dict[str, list[str]] = field(
         default_factory=lambda: {g: list(p) for g, p in DEFAULT_DISSECT_PLUGIN_GROUPS.items()})
+    linux_plugin_groups: dict[str, list[str]] = field(
+        default_factory=lambda: {g: list(p) for g, p in DEFAULT_LINUX_PLUGIN_GROUPS.items()})
+    memory_plugin_groups: dict[str, list[str]] = field(
+        default_factory=lambda: {g: list(p) for g, p in DEFAULT_MEMORY_PLUGIN_GROUPS.items()})
+    volatility_symbols_dir: Path | None = None  # extra Volatility symbol directory (windows.zip packs)
+    volatility_offline: bool = False  # never try to download symbols
+    volatility_backend: str = "dfir.parsers.vol_backend:run_plugin"  # "module:function"
     sql_row_cap: int = 200
     tool_output_chars: int = 20000
     agent_max_steps: int = 60
@@ -139,6 +203,8 @@ class Settings:
     cases_root: Path | None = None
     probe_timeout_s: int = 120
     triage_targets: list[str] = field(default_factory=lambda: list(DEFAULT_TRIAGE_TARGETS))
+    linux_triage_targets: list[str] = field(
+        default_factory=lambda: list(DEFAULT_LINUX_TRIAGE_TARGETS))
     extract_max_bytes: dict[str, int] = field(
         default_factory=lambda: {"$MFT": 4294967296, "$J": 4294967296, "*": 2147483648})
     log_json_array_max_bytes: int = 268435456
@@ -168,6 +234,8 @@ class Settings:
 
     def __post_init__(self) -> None:
         self.dissect_plugin_groups = check_plugin_groups(self.dissect_plugin_groups)
+        self.linux_plugin_groups = check_plugin_groups(self.linux_plugin_groups, "linux_plugin_groups")
+        self.memory_plugin_groups = check_plugin_groups(self.memory_plugin_groups, "memory_plugin_groups")
         self.registry_pipeline_tools = check_plugin_groups(self.registry_pipeline_tools,
                                                            "registry_pipeline_tools")
         self.agent_db_memory_limit = check_memory_limit(self.agent_db_memory_limit, "agent_db_memory_limit")
@@ -202,6 +270,11 @@ def load_settings(path: Path) -> Settings:
         tools[name] = p if p.is_absolute() else root / p
     if data.get("cases_root"):
         data["cases_root"] = Path(str(data["cases_root"])).expanduser()
+    if data.get("volatility_symbols_dir"):
+        vs = Path(str(data["volatility_symbols_dir"])).expanduser()
+        data["volatility_symbols_dir"] = vs if vs.is_absolute() else root / vs
+    if not isinstance(data.get("volatility_offline", False), bool):
+        raise ValueError(f"settings: volatility_offline must be true or false, not {data['volatility_offline']!r}")
     if data.get("log_profiles_dir"):
         data["log_profiles_dir"] = Path(str(data["log_profiles_dir"])).expanduser()
     else:

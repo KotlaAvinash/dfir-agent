@@ -150,7 +150,9 @@ def _limitations(manifest, step_records, lead, rejected, extra) -> list[str]:
     if rejected:
         out.append(f"{rejected} finding(s) rejected by the deterministic verifier (no or missing cited events, "
                    "or claims not found in the cited events); see \"Rejected by verifier\".")
-    if lead.status != "done":
+    if lead.status != "done" and (lead.error or "").startswith("AI analysis "):
+        out.append(lead.error)  # already a plain sentence (no credentials / credentials rejected)
+    elif lead.status != "done":
         out.append(f"Lead agent status: {lead.status}" + (f": {lead.error}" if lead.error else ""))
     out.extend(extra)
     return out

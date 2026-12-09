@@ -482,3 +482,62 @@ def test_tool_dependency_checks_status_and_installs_through_install_tool(tmp_pat
     with pytest.raises(RuntimeError, match="rejected: bad signer"):
         dep.install(s)
     assert seen == [("PECmd", tmp_path / "tools root")]
+
+
+# ---- memory / PCAP and keyring dependencies (main)
+
+def test_memory_pcap_deps_registered_and_optional_tools():
+    names = {d.name: d for d in deps.REGISTRY}
+    assert {"volatility3", "dpkt", "volatility_symbols", "tshark", "zeek"} <= set(names)
+    assert not names["volatility_symbols"].required and not names["tshark"].required and not names["zeek"].required
+    assert deps.PINS["volatility3"] == "volatility3>=2.28.2,<2.29" and deps.PINS["dpkt"] == "dpkt>=1.9.8,<1.10"
+
+
+def test_keyring_is_pinned_registered_and_locked():
+    assert deps.PINS["keyring"] == "keyring>=25.7,<26"
+    assert "keyring" in {d.name for d in deps.REGISTRY}
+    lock = (Path(__file__).resolve().parents[1] / "requirements.lock").read_text(encoding="utf-8")
+    assert "keyring==25.7.0" in lock.splitlines()
+
+
+def test_volatility_symbols_check(tmp_path, monkeypatch):
+    monkeypatch.setattr(deps, "_volatility_default_symbol_dirs", lambda: [])
+    s = Settings(workers=1, tools={}, volatility_symbols_dir=tmp_path, volatility_offline=True)
+    r = deps._volatility_symbols_check(s)
+    assert not r.ok and str(tmp_path) in r.detail          # offline, no pack: names the dir to fill
+    (tmp_path / "windows.zip").write_bytes(b"PK\x05\x06" + bytes(18))
+    assert deps._volatility_symbols_check(s).ok
+    s2 = Settings(workers=1, tools={}, volatility_symbols_dir=tmp_path / "none")
+    r2 = deps._volatility_symbols_check(s2)
+    assert r2.ok and "internet" in r2.detail               # online, no pack: downloads on first use
+
+
+def test_volatility_symbols_check_finds_windows_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(deps, "_volatility_default_symbol_dirs", lambda: [])
+    (tmp_path / "windows" / "ntkrnlmp.pdb").mkdir(parents=True)
+    (tmp_path / "windows" / "ntkrnlmp.pdb" / "x.json.xz").write_bytes(b"x")
+    s = Settings(workers=1, tools={}, volatility_symbols_dir=tmp_path, volatility_offline=True)
+    assert deps._volatility_symbols_check(s).ok
+
+
+def test_volatility_symbols_check_ignores_helper_jsons(tmp_path, monkeypatch):
+    monkeypatch.setattr(deps, "_volatility_default_symbol_dirs", lambda: [])
+    (tmp_path / "windows" / "bigpools").mkdir(parents=True)
+    (tmp_path / "windows" / "bigpools" / "x.json").write_text("{}")
+    (tmp_path / "windows" / "callbacks-x64.json").write_text("{}")
+    s = Settings(workers=1, tools={}, volatility_symbols_dir=tmp_path, volatility_offline=True)
+    assert not deps._volatility_symbols_check(s).ok
+
+
+def test_volatility_symbols_check_real_default_dirs_offline(tmp_path):
+    if any(deps._has_windows_symbols(d) for d in deps._volatility_default_symbol_dirs()):
+        pytest.skip("a real Windows kernel symbol pack is installed on this machine")
+    s = Settings(workers=1, tools={}, volatility_symbols_dir=tmp_path, volatility_offline=True)
+    r = deps._volatility_symbols_check(s)
+    assert not r.ok and str(tmp_path) in r.detail
+
+
+def test_optional_tool_check_reports_absence(monkeypatch):
+    monkeypatch.setattr(deps.shutil, "which", lambda n: None)
+    r = deps._optional_tool_check("tshark")(Settings(workers=1, tools={}))
+    assert not r.ok and "optional" in r.detail

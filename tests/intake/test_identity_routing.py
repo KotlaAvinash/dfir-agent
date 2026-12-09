@@ -42,7 +42,7 @@ def test_drive_letter_move_keeps_id_label_and_state(tmp_path):
     assert Manifest.load(tmp_path / "m.json").items[0].moved_from == str(old.resolve())
 
 
-def test_pcap_is_unsupported_with_network_label(tmp_path):
+def test_pcap_routed_to_pcap_playbook(tmp_path):
     from dfir.intake.labels import assign_labels
     p = tmp_path / "in" / "cap.pcap"
     p.parent.mkdir()
@@ -50,8 +50,40 @@ def test_pcap_is_unsupported_with_network_label(tmp_path):
     m = build_manifest([p.parent])
     assign_labels(m)
     it = m.items[0]
-    assert it.kind == "pcap" and it.status == "unsupported" and it.playbook is None
+    assert it.kind == "pcap" and it.status == "pending" and it.playbook == "pcap"
+    assert not any("no M1 playbook" in n for n in it.notes)
     assert it.label.startswith("N001_")
+
+
+def test_memory_routed_to_memory_playbook(tmp_path):
+    import random
+    from dfir.intake.labels import assign_labels
+    d = tmp_path / "in"
+    d.mkdir()
+    (d / "a_ws.vmem").write_bytes(random.Random(11).randbytes(64 * 1024))
+    (d / "b_lime.bin").write_bytes(b"EMiL" + b"\x01\x00\x00\x00" + b"\x00" * 4088)
+    m = build_manifest([d])
+    assign_labels(m)
+    assert len(m.items) == 2
+    for it in m.items:
+        assert it.kind == "memory", (it.path.name, it.kind)
+        assert it.status == "pending" and it.playbook == "memory"
+        assert not any("no M1 playbook" in n for n in it.notes)
+        assert it.label.startswith("M")
+
+
+def test_encrypted_memory_or_pcap_stays_encrypted(tmp_path, monkeypatch):
+    from dfir.intake import manifest as mf
+    from dfir.intake.identify import Identification
+    d = tmp_path / "in"
+    d.mkdir()
+    (d / "cap.pcap").write_bytes(b"\x00" * 64)
+    (d / "ram.mem").write_bytes(b"\x00" * 64)
+    kinds = {"cap.pcap": "pcap", "ram.mem": "memory"}
+    monkeypatch.setattr(mf, "_safe_identify", lambda p: Identification(kinds[p.name], True, []))
+    m = build_manifest([d])
+    assert {(i.kind, i.status, i.playbook) for i in m.items} == {
+        ("pcap", "encrypted", None), ("memory", "encrypted", None)}
 
 
 def test_different_size_is_not_a_move(tmp_path):
@@ -191,12 +223,52 @@ def test_missing_item_reappears_at_same_path(tmp_path):
 
 def test_os_routing_non_windows_is_unsupported():
     it = EvidenceItem("E001", None, kind="raw_disk", status="pending", playbook="windows_disk",
-                      os="linux", probed=True)
+                      os="macos", probed=True)
     assert apply_os_routing(it) is True
     assert it.playbook is None and it.status == "unsupported"
-    assert "OS linux: no playbook yet (Linux playbook planned)" in it.notes
+    assert "OS macos: no playbook yet" in it.notes
     apply_os_routing(it)  # idempotent
-    assert it.notes.count("OS linux: no playbook yet (Linux playbook planned)") == 1
+    assert it.notes.count("OS macos: no playbook yet") == 1
+
+
+def test_os_routing_linux_goes_to_linux_disk():
+    for os_ in ("linux", "Linux", "unix", "proxmox", "vyos", " linux "):
+        it = EvidenceItem("E001", None, kind="raw_disk", status="pending", playbook="windows_disk",
+                          os=os_, probed=True)
+        assert apply_os_routing(it) is True, os_
+        assert it.playbook == "linux_disk" and it.status == "pending", os_
+        assert not any("no playbook yet" in n for n in it.notes), os_
+        assert apply_os_routing(it) is False, os_  # already routed: nothing changes
+        assert it.playbook == "linux_disk" and it.status == "pending", os_
+
+
+def test_os_routing_other_unix_unsupported():
+    for os_ in ("macos", "android", "esxi"):
+        it = EvidenceItem("E001", None, kind="raw_disk", status="pending", playbook="windows_disk",
+                          os=os_, probed=True)
+        assert apply_os_routing(it) is True, os_
+        assert it.playbook is None and it.status == "unsupported", os_
+        assert it.notes == [f"OS {os_}: no playbook yet"], os_
+        assert apply_os_routing(it) is False, os_  # idempotent
+        assert it.notes == [f"OS {os_}: no playbook yet"], os_
+    # an older note with the "(Linux playbook planned)" suffix is replaced, not duplicated
+    it = EvidenceItem("E001", None, kind="raw_disk", status="pending", playbook="windows_disk",
+                      os="macos", notes=["OS macos: no playbook yet (Linux playbook planned)", "keep"])
+    assert apply_os_routing(it) is True
+    assert it.notes == ["keep", "OS macos: no playbook yet"]
+
+
+def test_os_routing_linux_reroutes_old_unsupported_item():
+    it = EvidenceItem("E001", None, kind="ewf", status="pending", playbook="windows_disk", os="linux",
+                      probed=True, notes=["OS linux: no playbook yet (Linux playbook planned)", "keep"])
+    assert apply_os_routing(it) is True
+    assert it.playbook == "linux_disk" and it.status == "pending"
+    assert it.notes == ["keep"]
+    # an item still marked unsupported by the old routing (no playbook) is routed too
+    old = EvidenceItem("E002", None, kind="raw_disk", status="unsupported", playbook=None, os="linux",
+                       notes=["OS linux: no playbook yet (Linux playbook planned)"])
+    assert apply_os_routing(old) is True
+    assert old.playbook == "linux_disk" and old.status == "pending" and old.notes == []
 
 
 def test_os_routing_keeps_windows_and_unknown():
@@ -210,7 +282,14 @@ def test_os_routing_keeps_windows_and_unknown():
 
 def test_os_routing_reaches_the_report_as_a_limitation(tmp_path):
     it = EvidenceItem("E001", tmp_path / "l.dd", kind="raw_disk", status="pending", playbook="windows_disk",
-                      os="linux")
+                      os="macos")
     apply_os_routing(it)
     lims = _limitations(Manifest([it]), [], SimpleNamespace(status="done", error=None), 0, [])
-    assert any("OS linux: no playbook yet (Linux playbook planned)" in l for l in lims)
+    assert any("OS macos: no playbook yet" in l for l in lims)
+    assert not any("Linux playbook planned" in l for l in lims)
+    # a Linux disk is parsed, not a limitation
+    lin = EvidenceItem("E002", tmp_path / "m.dd", kind="raw_disk", status="pending", playbook="windows_disk",
+                       os="linux")
+    apply_os_routing(lin)
+    lims = _limitations(Manifest([lin]), [], SimpleNamespace(status="done", error=None), 0, [])
+    assert not any("no playbook yet" in l or "unsupported" in l for l in lims)

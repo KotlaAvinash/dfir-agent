@@ -17,6 +17,7 @@ from dfir.intake.manifest import EvidenceItem
 from dfir.parsers.dissect_windows import record_to_row
 from dfir.parsers.log_parse import duplicate_keys
 from dfir.pathsafe import fs_key
+from dfir.pipeline.avblock import av_blocked, quarantine_note
 from dfir.pipeline.base import StepContext, StepOutput, register
 
 
@@ -61,6 +62,7 @@ class EvtxFiles:
         log_file = ctx.work_dir / "evtx_parse.log"
         dups = duplicate_keys(item, ctx)
         notes: list[str] = []
+        blocked: list[str] = []
         total = 0
         degraded = False
         with rows_file.open("w", encoding="utf-8", newline="\n") as out, \
@@ -89,7 +91,11 @@ class EvtxFiles:
                                 dropped += 1
                                 err = err or f"event skipped: {type(e).__name__}: {e}"
                 except Exception as e:  # noqa: BLE001 - bad header, truncated file, unreadable
-                    err = f"{type(e).__name__}: {e}"
+                    if av_blocked(e, member):  # B1: antivirus blocked it: the limitation, rerun
+                        err = quarantine_note(member.name)
+                        blocked.append(member.name)
+                    else:
+                        err = f"{type(e).__name__}: {e}"
                 total += n
                 line = f"{member.name}: events {n}"
                 if dropped:
@@ -106,4 +112,4 @@ class EvtxFiles:
                           tool="dissect.eventlog", tool_version="", command=cmd,
                           outputs=[declare_file(rows_file, "jsonl", rows=total),
                                    declare_file(log_file, "text")],
-                          log_file=log_file)
+                          log_file=log_file, blocked=blocked)

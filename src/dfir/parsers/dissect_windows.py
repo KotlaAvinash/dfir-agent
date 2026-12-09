@@ -3,6 +3,7 @@ EVTX extraction for Hayabusa (dissect_evtx_extract, a separate early step)."""
 from __future__ import annotations
 
 import importlib.metadata
+import ipaddress
 import json
 import math
 import time
@@ -17,9 +18,15 @@ from dfir.eztools.catalog import ENGINE_KEYS, TOOLS, engine_for, engine_key_for_
 from dfir.intake.manifest import EvidenceItem
 from dfir.pipeline.base import StepContext, StepOutput, register
 from dfir.store.artifacts import copy_hashed, stat_times, write_index_part
+from dfir.timestamps import is_unset_timestamp
 
-_USER_KEYS = ("username", "user", "user_id")
-_PATH_KEYS = ("path", "target_path", "filename", "source")
+_USER_KEYS = ("username", "user", "user_id", "ut_user", "requested_by_user")
+_REF_KEYS = ("record_id", "offset", "usn", "segment", "order", "index")
+_IP_KEYS = ("remote_ip", "ut_addr", "ut_host")
+# Dissect's MACB aggregation: one row per distinct (path, timestamp) with a macb flag string over
+# $SI/$FN, instead of up to 8 rows per file name.
+PLUGIN_KWARGS: dict[str, dict] = {"mft.records": {"macb": True}}
+_PATH_KEYS = ("path", "target_path", "filename", "source")  # source: only a file path (_path_source)
 _MSG_SKIP = {"hostname", "domain"}
 _MAX_MSG_FIELDS = 8
 _EVTX_DIRS = ("sysvol/windows/system32/winevt/logs", "c:/windows/system32/winevt/logs")
@@ -44,7 +51,10 @@ def _json_safe(v):
     return str(v)
 
 
-def _utc(dt: datetime) -> tuple[str, str]:
+def _utc(dt: datetime) -> tuple[str | None, str | None]:
+    """(ISO UTC, source zone); (None, None) for an unset timestamp (FILETIME 0, Unix epoch 0)."""
+    if is_unset_timestamp(dt):
+        return None, None
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc).isoformat(), "UTC"
     return dt.astimezone(timezone.utc).isoformat(), str(dt.tzinfo)
@@ -56,6 +66,31 @@ def _first(rec: dict, keys):
         if v not in (None, ""):
             return v
     return None
+
+
+def _path_source(rec: dict) -> str | None:
+    """``source`` only when it names a file (contains a separator): usnjrnl's ``source`` is a flag
+    string. flow.record path fields are not ``str``, so the value is compared as text."""
+    s = rec.get("source")
+    if s is None:
+        return None
+    s = str(s)
+    return s if ("/" in s or "\\" in s) else None
+
+
+def _object_path(rec: dict):
+    for k in _PATH_KEYS:
+        v = _path_source(rec) if k == "source" else rec.get(k)
+        if v not in (None, ""):
+            return v
+    return None
+
+
+def _source_file(rec: dict):
+    """The artifact file a record came from. Dissect sets ``_source`` to the image path on every
+    record, so it is only the fallback after the record's own file fields."""
+    return (_first(rec, ("source_log", "regf_hive_path")) or _path_source(rec)
+            or _first(rec, ("path", "_source")) or "")
 
 
 def _int_or_none(v):
@@ -73,21 +108,48 @@ def record_to_row(rec: dict, plugin: str, evidence_id: str, host: str) -> dict:
             ts = datetime.fromisoformat(ts)
         except ValueError:
             ts = None
-    if not isinstance(ts, datetime):
-        ts = next((v for k, v in rec.items()
-                   if not k.startswith("_") and isinstance(v, datetime)), None)
+    if not isinstance(ts, datetime):  # the first set datetime field, else the first unset one
+        found = [v for k, v in rec.items() if not k.startswith("_") and isinstance(v, datetime)]
+        ts = next((v for v in found if not is_unset_timestamp(v)), found[0] if found else None)
     ts_utc, tz = _utc(ts) if ts is not None else (None, None)
+    ts_raw = ts.isoformat() if ts is not None and ts_utc is None else None  # "not set": kept as found
 
     user = _first(rec, _USER_KEYS)
-    obj = _first(rec, _PATH_KEYS)
-    shown = [(k, v) for k, v in rec.items()
-             if not k.startswith("_") and v is not None and k not in _MSG_SKIP]
-    message = f"{plugin}: " + " ".join(
-        f"{k}={_json_safe(v)}" for k, v in shown[:_MAX_MSG_FIELDS])
+    obj = _object_path(rec)
+    msg_field = rec.get("message")
+    if isinstance(msg_field, str) and msg_field:
+        svc, spid = _first(rec, ("service", "syslog_identifier")), _first(rec, ("pid", "syslog_pid"))
+        prefix = ""
+        if svc is not None:
+            prefix = f"{svc}[{spid}]: " if spid is not None else f"{svc}: "
+        message = f"{plugin}: {prefix}{msg_field}"
+    else:
+        shown = [(k, v) for k, v in rec.items()
+                 if not k.startswith("_") and v is not None and k not in _MSG_SKIP]
+        message = f"{plugin}: " + " ".join(
+            f"{k}={_json_safe(v)}" for k, v in shown[:_MAX_MSG_FIELDS])
     extra = {k: _json_safe(v) for k, v in rec.items()
              if not k.startswith("_") or k == "_source"}
-    src = rec.get("_source") or rec.get("path") or ""
-    ref = rec.get("record_id") or rec.get("offset") or ""
+    if ts_raw is not None:
+        extra["ts_raw"] = ts_raw
+    src = _source_file(rec)
+    ref = ""
+    for k in _REF_KEYS:
+        v = rec.get(k)
+        if v is not None and v != "":
+            ref = v
+            break
+    src_ip = None
+    for k in _IP_KEYS:
+        v = rec.get(k)
+        if v in (None, ""):
+            continue
+        try:
+            ipaddress.ip_address(str(v))
+        except ValueError:
+            continue
+        src_ip = str(v)
+        break
     return {
         "kind": "event",
         "ts_utc": ts_utc,
@@ -99,7 +161,7 @@ def record_to_row(rec: dict, plugin: str, evidence_id: str, host: str) -> dict:
         "process": rec.get("name") if plugin == "prefetch" and rec.get("name") else None,
         "pid": _int_or_none(rec.get("pid")),
         "parent_process": None,
-        "src_ip": None,
+        "src_ip": src_ip,
         "dst_ip": None,
         "object_path": None if obj is None else str(obj),
         "action": None,
@@ -114,7 +176,7 @@ def _call_plugin(target, name: str):
     p, func = target.get_function(name)
     if isinstance(func, property):
         return func.__get__(p)
-    return func()
+    return func(**PLUGIN_KWARGS.get(name, {}))
 
 
 def _safe_name(raw: str, dest: Path, used: set[str]) -> str | None:
@@ -202,8 +264,10 @@ def _close_all(holder: list) -> None:
             pass
 
 
-def _open_windows(item: EvidenceItem, holder: list, command: list[str]):
-    """Open the image as a dissect Target; return (target, host, None) or (None, None, failure)."""
+def _open_target(item: EvidenceItem, holder: list, command: list[str],
+                 accept: frozenset[str], what: str):
+    """Open the image as a dissect Target whose OS is in ``accept``; return (target, host, None)
+    or (None, None, failure)."""
     tool, version = "dissect.target", _version()
     try:
         target = Target.open(item.path)
@@ -212,15 +276,19 @@ def _open_windows(item: EvidenceItem, holder: list, command: list[str]):
                                       tool=tool, tool_version=version, command=command)
     holder.append(target)
     os_name = str(getattr(target, "os", "") or "")
-    if os_name != "windows":
+    if os_name not in accept:
         return None, None, StepOutput(
-            "failed", notes=[f"OS detected: {os_name}; M1 supports windows only"],
+            "failed", notes=[f"OS detected: {os_name}; this step supports {what} only"],
             tool=tool, tool_version=version, command=command)
     try:
         host = str(target.hostname or "") or item.evidence_id
     except Exception:
         host = item.evidence_id
     return target, host, None
+
+
+def _open_windows(item: EvidenceItem, holder: list, command: list[str]):
+    return _open_target(item, holder, command, frozenset({"windows"}), "windows")
 
 
 @register
@@ -261,12 +329,13 @@ class DissectEvtxExtract:
             _close_all(holder)
 
 
-def _all_plugins(ctx: StepContext) -> list[str]:
-    """The step's plugin group (playbook params); without one, every configured plugin in order."""
+def _all_plugins(ctx: StepContext, setting: str = "dissect_plugin_groups") -> list[str]:
+    """The step's plugin group (playbook params); without one, every plugin configured in the
+    ``setting`` mapping, in order."""
     plugins = (ctx.params or {}).get("plugins")
     if plugins:
         return list(plugins)
-    return list(dict.fromkeys(p for group in ctx.settings.dissect_plugin_groups.values() for p in group))
+    return list(dict.fromkeys(p for group in getattr(ctx.settings, setting).values() for p in group))
 
 
 def _ez_step_registered(step: str | None) -> bool:
@@ -304,9 +373,12 @@ def _owned_notes(owned: dict[str, tuple[str, list[str]]]) -> list[str]:
             for key, (step, ps) in owned.items()]
 
 
-def _plugins(ctx: StepContext) -> list[str]:
-    """The plugins this step runs: its group minus those the EZ steps own."""
-    return _split_owned(_all_plugins(ctx), ctx.settings)[0]
+def _plugins(ctx: StepContext, setting: str = "dissect_plugin_groups", ez_handover: bool = True
+             ) -> list[str]:
+    """The plugins this step runs: its group, minus those the EZ steps own when ``ez_handover``
+    (Windows groups only: the EZ tools never parse a Linux image)."""
+    plugins = _all_plugins(ctx, setting)
+    return _split_owned(plugins, ctx.settings)[0] if ez_handover else plugins
 
 
 class _UnsplitCommands:
@@ -358,15 +430,19 @@ def _run_plugin(target, plugin: str, evidence_id: str, host: str, out, notes: li
     An exception from Dissect's own record iterator ends it (a generator that raised is finished
     and cannot be resumed): the rows before it are kept, the rest of that plugin is lost.
     State ``unsupported``: Dissect raised UnsupportedPluginError before any record (the artifact is
-    not on this image), from ``Target.get_function`` or from the iterator's first step."""
+    not on this image), from ``Target.get_function`` or from the iterator's first step; the note is
+    ``<plugin>: not present on this image`` and it is not a problem of the step."""
     n = bad = 0
     first: BaseException | None = None
     last_flush = time.monotonic()
     try:
         it = iter(_call_plugin(target, plugin))
     except Exception as e:
+        if isinstance(e, UnsupportedPluginError):  # the artifact is not on this image: a note
+            notes.append(_not_present(plugin))
+            return 0, "unsupported", _oneline(e)
         notes.append(f"plugin {plugin} skipped: {e}")
-        return 0, "unsupported" if isinstance(e, UnsupportedPluginError) else "skipped", _oneline(e)
+        return 0, "skipped", _oneline(e)
     died: BaseException | None = None
     while True:
         try:
@@ -400,11 +476,22 @@ def _run_plugin(target, plugin: str, evidence_id: str, host: str, out, notes: li
             notes.append(f"plugin {plugin} stopped {where}: {died}; the remaining records "
                          f"of this plugin are lost (Dissect's record iterator ended)")
             state = "stopped"
+        elif isinstance(died, UnsupportedPluginError):
+            notes.append(_not_present(plugin))
+            state = "unsupported"
         else:
             notes.append(f"plugin {plugin} skipped: {died}")
-            state = "unsupported" if isinstance(died, UnsupportedPluginError) else "skipped"
+            state = "skipped"
         reason = _oneline(died)
     return n, state, reason
+
+
+def _not_present(plugin: str) -> str:
+    return f"{plugin}: not present on this image"
+
+
+# plugin states that are not a problem: ran (any number of records), or artifact not on the image
+_FINE = frozenset({"ok", "unsupported"})
 
 
 def _run_plugins(target, plugins: list[str], evidence_id: str, host: str, out, plog
@@ -431,14 +518,21 @@ def _run_plugins(target, plugins: list[str], evidence_id: str, host: str, out, p
 def plugins_status(total: int, states: list[str], plugins: list[str], notes: list[str]
                    ) -> tuple[str, list[str]]:
     """The step status for a plugin run: ``done`` with a "no data" note when Dissect says none of the
-    artifacts exist on the image, ``failed`` with no rows, else ``partial`` when any plugin was not
-    fully read, else ``done``."""
+    artifacts exist on the image or the plugins ran and found nothing, ``failed`` with no rows after
+    a real error, else ``partial`` when any plugin was not fully read, else ``done``."""
+    # B2: an unsupported plugin (artifact not on this image) is a note, never a problem; only
+    # real errors (skipped / stopped / records skipped) make the step partial, or failed at 0
+    problems = any(s not in _FINE for s in states)
     if total == 0 and states and all(s == "unsupported" for s in states):
         # Dissect says none of the group's artifacts exist on this image: nothing failed
         return "done", [f"no data: {', '.join(plugins)} not present on this image"]
+    if total == 0 and not problems:
+        # B3: the plugins ran and found nothing (e.g. no Defender quarantine on the image)
+        empty = [p for p, s in zip(plugins, states) if s == "ok"]
+        return "done", [*notes, f"no data: {', '.join(empty)} returned no records"]
     if total == 0:
         return "failed", notes
-    return ("partial" if any(s != "ok" for s in states) else "done"), notes
+    return ("partial" if problems else "done"), notes
 
 
 def owned_plugins(plugins: list[str], settings) -> dict[str, str]:
@@ -453,13 +547,17 @@ class DissectWindows:
     expansion) -> event rows. Each group step opens the image itself (steps are processes)."""
 
     name = "dissect_windows"
+    groups_setting = "dissect_plugin_groups"
+    os_accept: frozenset[str] = frozenset({"windows"})
+    os_what = "windows"
+    ez_handover = True  # plugins whose artifact_engine is ez go to the EZ steps (Windows only)
 
     def describe(self, item: EvidenceItem, ctx: StepContext) -> dict:
         """Tool, version and command of this step, known before it runs (the runner records them
         for a step it has to kill on timeout)."""
         return {"tool": "dissect.target", "tool_version": _version(),
                 "command": ["dissect.target", "Target.open", str(item.path),
-                            "plugins=" + ",".join(_plugins(ctx))]}
+                            "plugins=" + ",".join(_plugins(ctx, self.groups_setting, self.ez_handover))]}
 
     def run(self, item: EvidenceItem, ctx: StepContext) -> StepOutput:
         holder: list = []
@@ -471,7 +569,10 @@ class DissectWindows:
     def _run(self, item: EvidenceItem, ctx: StepContext, holder: list) -> StepOutput:
         info = self.describe(item, ctx)
         version, tool, command = info["tool_version"], info["tool"], info["command"]
-        plugins, owned = _split_owned(_all_plugins(ctx), ctx.settings)
+        plugins = _all_plugins(ctx, self.groups_setting)
+        owned: dict[str, tuple[str, list[str]]] = {}
+        if self.ez_handover:
+            plugins, owned = _split_owned(plugins, ctx.settings)
         owned_notes = _owned_notes(owned)
         ctx.work_dir.mkdir(parents=True, exist_ok=True)
         rows_file = ctx.work_dir / "rows.jsonl"
@@ -482,7 +583,7 @@ class DissectWindows:
                 for p in ps:
                     plog.write(f"plugin={p} records=0 status=owned_by_ez reason=artifact_engine {key}: ez\n")
 
-        if not plugins:  # every plugin of the group is parsed by an EZ step: the image is not opened
+        if owned and not plugins:  # every plugin of the group is parsed by an EZ step: the image is not opened
             rows_file.write_text("", encoding="utf-8")
             with plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog:
                 log_owned(plog)
@@ -492,7 +593,7 @@ class DissectWindows:
                                        declare_file(plugin_log, "text")],
                               log_file=plugin_log)
 
-        target, host, failure = _open_windows(item, holder, command)
+        target, host, failure = _open_target(item, holder, command, self.os_accept, self.os_what)
         if failure is not None:
             failure.notes = [*owned_notes, *failure.notes]
             return failure

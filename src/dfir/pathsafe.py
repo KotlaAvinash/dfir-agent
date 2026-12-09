@@ -30,12 +30,14 @@ def long_path(p) -> Path:
         return Path("\\\\?\\UNC\\" + s[2:])
     return Path("\\\\?\\" + s)
 ILLEGAL = set('<>:"|?*')
+SEPARATORS = {"\\", "/"}
 RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
             *(f"lpt{i}" for i in range(1, 10)), "conin$", "conout$"}
 
 
 def bad_path(dest: Path, rel: list[str], long_paths: bool = False) -> str | None:
     """Why ``dest`` (built from the name components ``rel``) cannot be written, else None.
+    A component holding a path separator or a control character (0x00-0x1F) is refused.
     ``long_paths``: the writer uses ``long_path`` (``\\\\?\\``), so only a path beyond about 32k
     characters is refused instead of one beyond 259."""
     if long_paths:
@@ -47,6 +49,13 @@ def bad_path(dest: Path, rel: list[str], long_paths: bool = False) -> str | None
         return (f"destination folder path longer than {MAX_DIR} characters ({len(str(dest.parent))}); "
                 "Windows cannot create it")
     for comp in rel:
+        # one source name must stay one destination name: ext4 allows "\" in a name, which a
+        # Windows path would split (or root: "\abs\x", or climb: "..\..\x")
+        if SEPARATORS & set(comp):
+            return f"path separator in the name {comp!r} (not valid in a Windows file name)"
+        ctl = sorted({f"0x{ord(c):02x}" for c in comp if ord(c) < 0x20})
+        if ctl:
+            return f"control character(s) {', '.join(ctl)} in {comp!r} (not valid on Windows)"
         bad = sorted(set(comp) & ILLEGAL)
         if bad:
             return f"illegal character(s) {''.join(bad)} in {comp!r}"

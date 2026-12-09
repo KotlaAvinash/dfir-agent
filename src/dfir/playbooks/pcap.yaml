@@ -1,0 +1,11 @@
+name: pcap
+# A packet capture (pcap / pcapng): flows, DNS, HTTP, TLS ClientHello rows and network
+# detections (rare TLDs, beacons, cleartext credentials) via dpkt.
+steps:
+  - id: hash
+    parser: hash
+    needs: []
+    timeout_s: null   # a multi-GB capture may take long to hash
+  - id: pcap_parse
+    parser: pcap_parse
+    needs: []         # reads the capture itself; runs alongside the hash

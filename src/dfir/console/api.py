@@ -134,6 +134,9 @@ class Api:
         except ValueError:
             return _err(400, "malformed percent-encoding in the path")
         method = req.method.upper()
+        if len(segs) >= 2 and segs[1] == "keys":
+            from dfir.console import keys
+            return keys.handle(method, segs[2:], req, getattr(self.runs, "config", None))
         if len(segs) < 2 or segs[1] != "cases":
             return _err(404, "unknown endpoint")
         if len(segs) == 2:

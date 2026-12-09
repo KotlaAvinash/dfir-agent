@@ -5,6 +5,10 @@ loads everything into a per-case DuckDB, lets an LLM lead investigator query it 
 read-only toolbox, verifies every finding against the cited events, and writes a cited report.
 Evidence is only ever read.
 
+![System overview](docs/images/diagrams/01-system-overview.png)
+
+**Documentation:** [docs/project](docs/project/README.md) has a build-from-scratch guide, the complete architecture with diagrams, the status report and the handover. The same content is also available as one Word document, [DFIR-Agent-Project-Document.docx](docs/project/DFIR-Agent-Project-Document.docx).
+
 ## Analyst console (in development)
 
 The console lets the main analyst watch an autonomous case end to end. Processing is shown as
@@ -144,15 +148,20 @@ memory sources are planned), with host, user and the findings that cite each eve
 
 ## Current scope (milestone 1)
 
-- Windows disk images only (E01/EWF, raw/dd, VMDK, VHD/VHDX): hashing, Dissect artifact
+- Windows disk images (E01/EWF, raw/dd, VMDK, VHD/VHDX): hashing, Dissect artifact
   plugins, EVTX extraction, Hayabusa (Sigma) detections, lead agent, deterministic verifier, report.
+- Linux disk images (detected OS linux, unix, proxmox or vyos), same containers: the `linux_disk`
+  playbook runs Dissect's Linux plugins and copies key logs and configs out of the image
+  (triage extraction); no Hayabusa. Disks of any other non-Windows OS are listed as `unsupported`.
 - Loose logs, and logs inside zip / 7z / tar triage packages, are identified, grouped into log
   sources and parsed (see [Loose logs and log packages](#loose-logs-and-log-packages)).
 - Every other input is still identified, hashed and listed in the report, but marked
-  `unsupported`: a disk with a recognised non-Windows OS (Linux playbook planned), memory images
-  (planned) and pcap files (identified as kind `pcap`, no playbook yet, planned). Memory and
-  network analysis, Eric Zimmerman tools, Volatility, Plaso and a multi-agent team do not exist
-  yet. Encrypted volumes (BitLocker, LUKS) are flagged `encrypted`.
+  `unsupported`: a disk with another recognised non-Windows OS, memory images (planned) and pcap
+  files (identified as kind `pcap`, no playbook yet, planned). Memory and network analysis,
+  Eric Zimmerman tools, Volatility and Plaso do not exist yet. Encrypted volumes (BitLocker, LUKS)
+  are flagged `encrypted`.
+- A multi-agent team (lead, specialists, reviewer, independent votes, quality auditor) is available
+  behind the `agent_mode: team` setting; the default is still the single lead agent.
 
 ## Install (Windows)
 
@@ -181,6 +190,45 @@ The executables live in the venv: `.venv\Scripts\dfir.exe` (activate with
 `install.ps1` (through `dfir doctor --fix`) also installs and verifies every analysis tool of the
 tool registry; see [Analysis tools](#analysis-tools). Without internet, see
 [Offline install](#offline-install).
+
+### Model API key
+
+The AI analysis stage needs credentials for a model provider (see
+[Models and environment variables](#models-and-environment-variables)). Save the Anthropic key once:
+
+```powershell
+.\.venv\Scripts\dfir.exe keys set            # asks for the key (hidden input); default provider: anthropic
+.\.venv\Scripts\dfir.exe keys status         # per provider: present or not, and where it comes from
+.\.venv\Scripts\dfir.exe keys test           # one small real API call: does the provider accept it?
+.\.venv\Scripts\dfir.exe keys delete         # remove the stored key
+```
+
+The key is stored in **Windows Credential Manager** (generic credential, service `dfir-agent`, one
+entry per provider: `anthropic`, `openai_compat`). It is never written to case files, logs, the
+activity log, custody records or reports, and no command prints it (not even a prefix, its length
+or a hash). The console can set and delete it too (`/api/keys`).
+
+If `dfir run` finds no key at all and is started from a terminal, it asks for one before intake
+("press Enter to skip") and offers to save it in Credential Manager; answer `n` to use it for that
+run only (held in memory). `--no-prompt`, or a run without a terminal (e.g. started from the
+console), never asks.
+
+**Alternative: environment variable.** `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) still
+works and takes precedence over the stored key:
+
+```powershell
+[Environment]::SetEnvironmentVariable('ANTHROPIC_API_KEY','<key>','User')   # then open a new terminal
+```
+
+On a system with no credential store (e.g. headless Linux without a keyring service), keys come
+from environment variables only; `dfir doctor` and `dfir keys status` say so.
+
+`dfir doctor` reports `model_credentials` per provider: `[OK] anthropic: credentials present
+(Windows Credential Manager)` or `(environment variable)`, or a `[WARN]` when none is set. Without
+credentials the pipeline still runs: `dfir run` says so before intake starts, records it in the
+activity log, and skips only the AI analysis stage; the report lists "AI analysis skipped: no model
+credentials". A key the provider rejects is reported as "AI analysis failed: the model provider
+rejected the credentials (401)".
 
 ## Analysis tools
 
@@ -494,8 +542,10 @@ roles:
 
 | Variable | Used for |
 |---|---|
-| `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) | Anthropic models |
-| `DFIR_ALT_MODEL`, `DFIR_ALT_BASE_URL`, `DFIR_ALT_API_KEY` | optional OpenAI-compatible fallback model |
+| `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) | Anthropic models (alternative to `dfir keys set anthropic`) |
+| `DFIR_ALT_MODEL`, `DFIR_ALT_BASE_URL`, `DFIR_ALT_API_KEY` | optional OpenAI-compatible fallback model (the key can be stored instead with `dfir keys set openai_compat`) |
+
+An API key is looked up in the environment variable first, then in Windows Credential Manager.
 
 `config\settings.yaml` only carries overrides: worker count and tool paths are active, and every
 other key is commented out with its default value (the defaults live in `src\dfir\settings.py`).

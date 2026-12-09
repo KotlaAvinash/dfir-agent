@@ -18,6 +18,7 @@ from dfir.logs.profiles import Profile, load_profiles, map_value_lower
 from dfir.logs.reader import LogTooLarge, Record, iter_records
 from dfir.logs.timeparse import _resolve_tz, parse_ts
 from dfir.pathsafe import fs_key
+from dfir.pipeline.avblock import av_blocked, quarantine_note
 from dfir.pipeline.base import StepContext, StepOutput, register
 
 _STD = ("host", "user", "process", "parent_process", "src_ip", "dst_ip", "object_path", "action",
@@ -114,6 +115,7 @@ class LogParse:
         log_file = ctx.work_dir / "log_parse.log"
         dups = duplicate_keys(item, ctx)
         notes: list[str] = []
+        blocked: list[str] = []
         total = 0
         degraded = False
         with rows_file.open("w", encoding="utf-8", newline="\n") as out, \
@@ -150,7 +152,11 @@ class LogParse:
                 except LogTooLarge as e:
                     err = f"too large to read as one JSON array ({e})"
                 except Exception as e:  # noqa: BLE001 - one unreadable member must not stop the rest
-                    err = f"{type(e).__name__}: {e}"
+                    if av_blocked(e, member):  # B1: antivirus blocked it: the limitation, rerun
+                        err = quarantine_note(member.name)
+                        blocked.append(member.name)
+                    else:
+                        err = f"{type(e).__name__}: {e}"
                 total += n
                 line = f"{member.name}: records {n}, skipped {skipped}"
                 if reasons:
@@ -171,4 +177,4 @@ class LogParse:
         return StepOutput(status, rows_file, {"records": total}, notes,
                           outputs=[declare_file(rows_file, "jsonl", rows=total),
                                    declare_file(log_file, "text")],
-                          log_file=log_file, **kw)
+                          log_file=log_file, blocked=blocked, **kw)

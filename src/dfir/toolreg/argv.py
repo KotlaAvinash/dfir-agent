@@ -11,6 +11,19 @@ from dfir.toolreg.registry import PLACEHOLDERS
 
 _PLACEHOLDER_RE = re.compile(r"\{([^{}]*)\}")  # the registry's placeholder syntax
 
+# EZ tools that open a copy of each database they read (with its logs / -wal) in a ``Temp`` folder
+# next to their exe unless given ``--temp``. The one list used by the pipeline steps and tool_run.
+TEMP_COPY_TOOLS = frozenset({"SrumECmd", "SQLECmd", "WxTCmd"})
+
+
+def with_temp(argv: list[str], tool: str, tmp_dir: Path) -> list[str]:
+    """For a ``TEMP_COPY_TOOLS`` tool: a copy of ``argv`` with ``--temp <tmp_dir>`` (created), so
+    its evidence copies stay in a folder the caller owns. Any other tool: ``argv`` unchanged."""
+    if tool not in TEMP_COPY_TOOLS:
+        return list(argv)
+    Path(tmp_dir).mkdir(parents=True, exist_ok=True)
+    return set_flag(argv, "--temp", os.path.abspath(str(tmp_dir)))
+
 
 def _abs(p: Path) -> str:
     return os.path.abspath(str(p))

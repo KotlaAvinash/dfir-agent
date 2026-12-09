@@ -19,13 +19,15 @@ import json
 import ntpath
 import os
 import re
+import shutil
+import stat
 from pathlib import Path
 
 from dfir.activity import describe_file
-from dfir.toolreg.argv import fill_args, set_flag
+from dfir.toolreg.argv import fill_args, set_flag, with_temp
 from dfir.toolreg.csvrows import CsvReader
 from dfir.toolreg.proc import run_tool
-from dfir.toolreg.registry import _DEVICES, _FORBIDDEN, ToolEntry, load_registry
+from dfir.toolreg.registry import _DEVICES, _FORBIDDEN, ToolEntry, load_registry, tools_root
 from dfir.toolreg.status import tool_status
 
 TOOL_RUN_ROOTS = ("01_evidence", "02_extracted", "03_parsed", "06_analysis/tool_run")
@@ -176,18 +178,15 @@ def build_argv(entry: ToolEntry, exe: Path, input_path: Path, out_dir: Path, opt
     inp = Path(input_path)
     is_dir = inp.is_dir()
     template = list(entry.run.args)
-    mode = entry.run.input_flag_mode
     kw: dict = {"input": inp, "input_dir": inp if is_dir else inp.parent}
-    if mode in ("file", "each_file"):
+    if entry.run.input_flag_mode in ("file", "each_file"):
         if is_dir:
             raise ValueError(f"{entry.name} takes one file, not a folder")
     elif not is_dir:  # dir mode, one file
-        i = next((n for n in range(len(template) - 1)
-                  if template[n] == "-d" and template[n + 1] == "{input_dir}"), None)
-        if (i is not None and entry.origin.startswith("builtin:") and entry.ez is not None
-                and entry.name not in _DIR_ONLY):
+        i = _file_flag_at(entry)
+        if i is not None:
             template[i:i + 2] = ["-f", "{input}"]  # EZ tools take one file with -f
-        # otherwise the file's folder is the input folder
+        # otherwise the file's folder is the input folder (see parent_fallback)
     out_file = Path(out_dir) / f"{entry.name.lower()}.{_out_ext(entry)}"
     argv = fill_args(tuple(template), exe=Path(exe), out_dir=Path(out_dir), name=entry.name.lower(),
                      out_file=out_file, **kw)
@@ -205,6 +204,38 @@ def build_argv(entry: ToolEntry, exe: Path, input_path: Path, out_dir: Path, opt
         else:
             argv = set_flag(argv, spec["flag"], val)
     return argv
+
+
+def _file_flag_at(entry: ToolEntry) -> int | None:
+    """Index of ``-d {input_dir}`` in a built-in EZ template that also takes one file with ``-f``."""
+    t = entry.run.args if entry.run is not None else ()
+    i = next((n for n in range(len(t) - 1) if t[n] == "-d" and t[n + 1] == "{input_dir}"), None)
+    if i is None or not entry.origin.startswith("builtin:") or entry.ez is None or entry.name in _DIR_ONLY:
+        return None
+    return i
+
+
+def parent_fallback(entry: ToolEntry, input_path: Path) -> Path | None:
+    """The folder a dir-mode tool gets for one file it cannot take by itself (the file's parent),
+    else None."""
+    inp = Path(input_path)
+    if entry.run is None or entry.run.input_flag_mode != "dir" or inp.is_dir() or _file_flag_at(entry) is not None:
+        return None
+    return inp.parent
+
+
+def _too_broad(case_dir: Path, folder: Path) -> bool:
+    """Is ``folder`` an allowed root itself, or an evidence item's top folder (``<root>/<label>``)?"""
+    try:
+        parts = Path(folder).resolve().relative_to(Path(case_dir).resolve()).parts
+    except ValueError:
+        return True
+    for root in TOOL_RUN_ROOTS:
+        want = len(root.split("/"))
+        per_item = 1 if root in ("01_evidence", "02_extracted", "03_parsed") else 0
+        if _matches(parts, root) and len(parts) <= want + per_item:
+            return True
+    return False
 
 
 def _out_ext(entry: ToolEntry) -> str:
@@ -279,10 +310,30 @@ def _jsonl_rows(p: Path) -> int | None:
         return None
 
 
-def _collect(out_dir: Path) -> tuple[list, dict]:
-    """(described outputs, tool outputs first and the log last; {path: preview} of the first)."""
-    files = sorted((p for p in out_dir.rglob("*") if p.is_file()),
-                   key=lambda p: (p.name == _LOG, p.relative_to(out_dir).as_posix().lower()))
+def _files(out_dir: Path) -> tuple[list[Path], int]:
+    """(regular files under ``out_dir``, links skipped): a symlink or junction the tool made is
+    never followed, hashed or previewed."""
+    files, links, stack = [], 0, [Path(out_dir)]
+    while stack:
+        try:
+            entries = list(os.scandir(stack.pop()))
+        except OSError:
+            continue
+        for e in entries:
+            if e.is_symlink() or e.is_junction():
+                links += 1
+            elif e.is_dir(follow_symlinks=False):
+                stack.append(Path(e.path))
+            elif e.is_file(follow_symlinks=False):
+                files.append(Path(e.path))
+    return files, links
+
+
+def _collect(out_dir: Path) -> tuple[list, dict, int]:
+    """(described outputs, tool outputs first and the log last; {path: preview} of the first;
+    number of links skipped)."""
+    found, links = _files(out_dir)
+    files = sorted(found, key=lambda p: (p.name == _LOG, p.relative_to(out_dir).as_posix().lower()))
     described, preview = [], {}
     for p in files:
         fmt = _format(p)
@@ -298,7 +349,7 @@ def _collect(out_dir: Path) -> tuple[list, dict]:
                 pv = _json_preview(p) if fmt == "json" else _head(p)
             preview[p] = pv
         described.append(describe_file(p, fmt, rows))
-    return described, preview
+    return described, preview, links
 
 
 def _log_tail(log: Path, n: int = 1500) -> str:
@@ -312,10 +363,30 @@ def _log_tail(log: Path, n: int = 1500) -> str:
 # --- the tool ---------------------------------------------------------------------------------------
 
 def _rel(case_dir: Path, p: Path) -> str:
+    """``p`` relative to the case folder; its bare name when outside (never a host path)."""
     try:
         return Path(p).resolve().relative_to(Path(case_dir).resolve()).as_posix()
-    except ValueError:
-        return str(p)
+    except (ValueError, OSError):
+        return Path(p).name
+
+
+_ABS_PATH = re.compile(r"(?:\b[A-Za-z]:[\\/]|\\\\|//)[^\s'\"<>|]*")
+
+
+def _scrub(text: str, case_dir: Path, settings, exe: Path | None = None) -> str:
+    """``text`` with no host path: the case folder prefix dropped (case-relative paths stay), the
+    tools folder and exe folder shown as ``<tools>``, any other absolute path as ``<path>``."""
+    subs: list[tuple[str, str]] = []
+    for base in {os.path.abspath(str(case_dir)), str(Path(case_dir).resolve())}:
+        subs.append((base, ""))
+    tool_dirs = [tools_root(settings)] + ([Path(exe).parent] if exe is not None else [])
+    for d in tool_dirs:
+        for base in {os.path.abspath(str(d)), str(Path(d).resolve())}:
+            subs.append((base, "<tools>"))
+    for base, new in sorted(subs, key=lambda s: -len(s[0])):  # the longest prefix first
+        for b in {base, base.replace("\\", "/")}:
+            text = re.sub(re.escape(b) + (r"[\\/]?" if not new else ""), new, text, flags=re.IGNORECASE)
+    return _ABS_PATH.sub("<path>", text)
 
 
 def _find(settings, tool) -> ToolEntry:
@@ -350,9 +421,15 @@ def run_request(case_dir: Path, settings, tool, input_path, options, *, agent: s
                 activity=None) -> tuple[bool, str]:
     """(ok, text) of one agent tool run; never raises. ok is False when nothing usable ran."""
     try:
-        return _run(Path(case_dir), settings, tool, input_path, options, agent=agent, activity=activity)
+        ok, text = _run(Path(case_dir), settings, tool, input_path, options, agent=agent, activity=activity)
     except Exception as e:  # noqa: BLE001 - an agent tool never raises into the loop
-        return False, f"error: tool_run failed: {type(e).__name__}: {e}"
+        ok, text = False, f"error: tool_run failed: {type(e).__name__}: {e}"
+    if not ok:  # what the model reads about a refusal or failure names no host path
+        try:
+            text = _scrub(text, Path(case_dir), settings)
+        except Exception:  # noqa: BLE001
+            text = _ABS_PATH.sub("<path>", text)
+    return ok, text
 
 
 def tool_run(case_dir: Path, settings, tool: str, input_path: str, options: dict | None, *,
@@ -366,9 +443,14 @@ def _run(case_dir: Path, settings, tool, input_path, options, *, agent, activity
     try:
         entry = _find(settings, tool)
         st = tool_status(entry.name, settings)
-        if not st.available or st.exe is None:
-            raise ValueError(f"{entry.name} is not available: {st.reason}: {st.detail}")
+        if not st.available or st.exe is None:  # the detail names host paths: the reason code only
+            raise ValueError(f"{entry.name} is not available ({st.reason}); `dfir doctor` shows the fix")
         inp = resolve_case_input(case_dir, input_path)
+        folder = parent_fallback(entry, inp)
+        if folder is not None and _too_broad(case_dir, folder):
+            raise ValueError(f"{entry.name} reads whole folders (recursively) and would get "
+                             f"{_rel(case_dir, folder)}, which is too broad: give a narrower folder "
+                             f"that holds the file")
         exe = Path(st.exe)
         batch_dir = exe.parent / "BatchExamples"
         opts = dict(options) if isinstance(options, dict) else options
@@ -383,23 +465,34 @@ def _run(case_dir: Path, settings, tool, input_path, options, *, agent, activity
     except ValueError as e:
         return False, f"error: {e}"
     out_dir = _claim_out_dir(out_root, entry.name)
-    argv = build_argv(entry, exe, inp, out_dir, opts, batch_dir=batch_dir)
+    # a tool that copies the databases it opens (TEMP_COPY_TOOLS) copies them into a scratch folder
+    # next to the output folder (inside the case, never listed as an output), removed after the run
+    scratch = out_dir.with_name(out_dir.name + ".tmp")
+    argv = with_temp(build_argv(entry, exe, inp, out_dir, opts, batch_dir=batch_dir), entry.name, scratch)
     timeout = entry.run.timeout_s or getattr(settings, "tool_run_timeout_s", None) or 600
     log = out_dir / _LOG
     stdout_path = out_dir / entry.run.stdout if entry.run.stdout else None
     run = run_tool(argv, cwd=exe.parent, log_path=log, timeout_s=timeout, stdout_path=stdout_path)
-    described, preview = _collect(out_dir)
+    notes = []
+    scratch_left = _remove_scratch(scratch)
+    if scratch_left:
+        notes.append(f"scratch folder {_rel(case_dir, scratch)} could not be removed ({scratch_left})")
+    described, preview, links = _collect(out_dir)
+    if links:
+        notes.append(f"{links} link(s) in the output folder were not followed")
     produced = [o for o in described if o.file != _LOG and (o.size_bytes or 0) > 0]
     if run.timed_out:
         status, what = ("partial" if produced else "failed"), f"timed out after {timeout}s"
     elif run.error is not None:
-        status, what = "failed", f"could not run: {run.error}"
+        status, what = "failed", "could not run: " + _scrub(run.error, case_dir, settings, exe)
     elif run.returncode == 0:
         status, what = "done", "exit 0"
     else:
         status, what = ("partial" if produced else "failed"), f"exit {run.returncode}"
     in_rel = _rel(case_dir, inp)
     message = f"{entry.name} on {in_rel}: {what}, {len(produced)} output file(s)"
+    if notes:
+        message += "; " + "; ".join(notes)
     if activity is not None:
         try:
             activity.event("analysis", "tool", agent, "tool_run", status=status, tool=entry.name,
@@ -408,7 +501,7 @@ def _run(case_dir: Path, settings, tool, input_path, options, *, agent, activity
                            error=None if status == "done" else what)
         except Exception:  # noqa: BLE001 - the activity log reports its own failures
             pass
-    lines = [f"tool_run: {entry.name} {st.version or '(version unknown)'}",
+    lines = [("error: " if status == "failed" else "") + f"tool_run: {entry.name} {st.version or '(version unknown)'}",
              f"status: {status} ({what}) in {run.duration_s:g}s",
              f"input: {in_rel}",
              f"output folder: {_rel(case_dir, out_dir)}",
@@ -419,10 +512,33 @@ def _run(case_dir: Path, settings, tool, input_path, options, *, agent, activity
                      f"sha256={o.sha256} md5={o.md5}")
     if len(described) > _MAX_LISTED:
         lines.append(f"... {len(described) - _MAX_LISTED} more file(s)")
+    lines += [f"note: {n}" for n in notes]
     for p, pv in preview.items():
         lines += ["", f"preview of {p.name}:", pv]
     if status != "done":
-        tail = _log_tail(log)
+        tail = _scrub(_log_tail(log), case_dir, settings, exe)
         if tail:
             lines += ["", "tool log (tail):", tail]
     return status != "failed", "\n".join(lines)
+
+
+def _force_remove(func, path, _exc) -> None:
+    os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    func(path)
+
+
+def _remove_scratch(scratch: Path) -> str:
+    """Remove the scratch folder (best effort); '' when it is gone, else the reason."""
+    if not os.path.lexists(scratch):
+        return ""
+    p = Path(scratch)
+    try:
+        if p.is_symlink():
+            os.unlink(p)
+        elif p.is_junction():
+            os.rmdir(p)  # the link only, never what it points at
+        else:
+            shutil.rmtree(p, onexc=_force_remove)  # does not descend into links
+    except OSError as e:
+        return type(e).__name__
+    return "" if not os.path.lexists(scratch) else "still present"

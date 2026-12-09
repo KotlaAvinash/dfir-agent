@@ -52,6 +52,19 @@ def opt(flag):
 if mode == "sleep":
     print("working", flush=True)
     time.sleep(600)
+tmp = opt("--temp")
+if tmp:  # what SQLECmd and friends do: a copy of each database they open, in --temp
+    Path(tmp, "copy of evidence.db").write_bytes(b"synthetic copy")
+csv_dir = opt("--csv")
+if csv_dir:
+    Path(csv_dir).mkdir(parents=True, exist_ok=True)
+    Path(csv_dir, "result.csv").write_text("A,B\n1,2\n", encoding="utf-8")
+if mode == "link":
+    import subprocess
+    here = Path(csv_dir) if csv_dir else Path(opt("-o")).parent
+    here.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(here / "jn"), os.environ["FAKE_TR_LINK_TARGET"]],
+                   capture_output=True)
 if mode == "capa":
     print(json.dumps({"meta": {"sample": {"path": argv[-1]}}, "rules": {"create process": {}}}))
     sys.exit(0)
@@ -96,7 +109,9 @@ def world(tmp_path, monkeypatch):
                                     encoding="utf-8")
     locks = {}
     generic = {"bstrings": "eztools/bstrings", "capa": "capa", "floss": "floss", "mytool": "mytool",
-               "offtool": "offtool", "hasher": "eztools/hasher", "TimelineExplorer": "eztools/TimelineExplorer"}
+               "offtool": "offtool", "hasher": "eztools/hasher", "TimelineExplorer": "eztools/TimelineExplorer",
+               "SQLECmd": "eztools/SQLECmd", "LECmd": "eztools/LECmd"}
+    (root / "eztools" / "SQLECmd" / "Maps").mkdir(parents=True)
     for name, rel in generic.items():
         cmd = write_cmd_tool(root / rel, name, FAKE)
         locks[name] = {"exe": cmd.name, "signature": "Valid", "version": "9.9.9",
@@ -121,6 +136,7 @@ def world(tmp_path, monkeypatch):
     (ev / "evil file.exe").write_bytes(b"MZ synthetic sample")
     (ev / "NTUSER.DAT").write_bytes(b"regf synthetic")
     (case.extracted_dir / "a.txt").write_text("x", encoding="utf-8")
+    (case.extracted_dir / "E001 label" / "top.dat").write_bytes(b"regf synthetic")
     (case.system_dir / "case.duckdb").write_bytes(b"db")
     (case.logs_dir / "activity.jsonl").write_text("{}\n", encoding="utf-8")
     (case.agents_dir / "x").write_text("x", encoding="utf-8")
@@ -404,7 +420,7 @@ def test_tool_run_timeout(world, monkeypatch):
     t0 = time.monotonic()
     res = _run(world, "bstrings")
     assert time.monotonic() - t0 < 60
-    assert "timed out" in res and not res.startswith("error:")
+    assert "timed out" in res and "status: failed" in res  # no output: a failed run (error: prefix)
     assert (_out_root(world) / "0001_bstrings" / "tool_run.log").is_file()
 
 
@@ -413,11 +429,116 @@ def test_tool_run_never_raises(world, monkeypatch):
     from dfir.agents import tool_run as mod
 
     def boom(*a, **k):
-        raise RuntimeError("synthetic")
+        raise RuntimeError(f"synthetic in {world.root / 'eztools' / 'bstrings'}")
 
     monkeypatch.setattr(mod, "run_tool", boom)
     res = _run(world, "bstrings")
     assert res.startswith("error:") and "synthetic" in res
+    _no_host_paths(world, res)
+
+
+_DRIVE_PATH = __import__("re").compile(r"\b[A-Za-z]:[\\/]")
+
+
+def _no_host_paths(w, text: str) -> None:
+    low = text.lower()
+    for p in (w.root, w.base, w.case.dir, Path(sys.executable).parent):
+        for form in {str(p), str(Path(p).resolve()), str(p).replace("\\", "/")}:
+            assert form.lower() not in low, (form, text)
+    assert not _DRIVE_PATH.search(text), text
+
+
+@windows_only
+def test_tool_run_error_texts_name_no_host_paths(world, monkeypatch):
+    from dfir.agents import tool_run as mod
+    from dfir.toolreg.proc import ToolRun
+
+    (world.root / "floss" / "floss.cmd").unlink()
+    tstatus.clear_caches()
+    res = _run(world, "floss")
+    assert res.startswith("error:") and "missing" in res
+    _no_host_paths(world, res)
+    for bad in ("..\\..\\x", "C:\\Windows\\x", "02_extracted\\missing.txt", str(world.case.dir / "_system")):
+        res = _run(world, "bstrings", bad)
+        assert res.startswith("error:"), res
+        _no_host_paths(world, res)
+    # a tool that cannot start: the OS error names the exe
+    exe = world.root / "eztools" / "bstrings" / "bstrings.cmd"
+    monkeypatch.setattr(mod, "run_tool", lambda argv, **kw: ToolRun(
+        None, False, 0.01, f"FileNotFoundError: [WinError 2] cannot find {exe} (cwd {exe.parent})"))
+    res = _run(world, "bstrings")
+    assert res.startswith("error:") and "could not run" in res and "<tools>" in res
+    _no_host_paths(world, res)
+    # a failed run's log tail is scrubbed too
+    monkeypatch.setattr(mod, "run_tool", _failing_run(exe, world.case.dir))
+    res = _run(world, "bstrings")
+    assert res.startswith("error:") and "tool log" in res
+    _no_host_paths(world, res)
+
+
+def _failing_run(exe, case_dir):
+    from dfir.toolreg.proc import ToolRun
+
+    def run(argv, *, cwd, log_path, timeout_s, stdout_path=None):
+        Path(log_path).write_text(f"Unhandled exception at {exe}\nwhile reading {case_dir}\\02_extracted\\x\n",
+                                  encoding="utf-8")
+        return ToolRun(3, False, 0.01, None)
+    return run
+
+
+@windows_only
+def test_tool_run_temp_copy_tools_scratch_inside_case_and_removed(world):
+    from dfir.toolreg.argv import TEMP_COPY_TOOLS
+
+    reg = load_registry(world.settings)
+    assert TEMP_COPY_TOOLS == {"SrumECmd", "SQLECmd", "WxTCmd"}
+    assert all(reg.get(t) is not None and reg.get(t).agent for t in TEMP_COPY_TOOLS)
+    res = _run(world, "SQLECmd", "02_extracted/E001 label/Users")
+    assert "exit 0" in res, res
+    (argv,) = _argvs(world)
+    tmp = Path(argv[argv.index("--temp") + 1])
+    out = (_out_root(world) / "0001_sqlecmd").resolve()
+    assert tmp.is_absolute()
+    tmp_r = tmp.resolve()
+    assert tmp_r.is_relative_to(world.case.dir.resolve()) and not tmp_r.is_relative_to(out)
+    assert tmp_r == out.with_name("0001_sqlecmd.tmp")
+    assert not tmp.exists()  # removed after the run
+    assert "copy of evidence.db" not in res and "result.csv" in res
+    assert not list(world.root.rglob("copy of evidence.db"))  # nothing next to the exe either
+    # a tool that does not copy gets no --temp
+    _run(world, "bstrings")
+    assert "--temp" not in _argvs(world)[1]
+
+
+@windows_only
+def test_tool_run_skips_links_in_output_folder(world, monkeypatch):
+    target = world.base / "outside dir"
+    target.mkdir()
+    (target / "outside file.txt").write_text("not an output", encoding="utf-8")
+    monkeypatch.setenv("FAKE_TR_MODE", "link")
+    monkeypatch.setenv("FAKE_TR_LINK_TARGET", str(target))
+    act = ActivityLog(world.case.dir, "RUN1")
+    res = _run(world, "bstrings", activity=act)
+    if not (_out_root(world) / "0001_bstrings" / "jn").exists():
+        pytest.skip("cannot create a junction here")
+    assert "outside file.txt" not in res and "not an output" not in res
+    assert "1 link(s) in the output folder were not followed" in res
+    rec = [json.loads(x) for x in act.master_path.read_text(encoding="utf-8").splitlines()]
+    (ev,) = [r for r in rec if r.get("action") == "tool_run"]
+    assert {o["file"] for o in ev["outputs"]} == {"bstrings.txt", "tool_run.log"}
+    assert (target / "outside file.txt").is_file()  # never touched
+
+
+@windows_only
+def test_tool_run_dir_fallback_refuses_a_whole_root(world, monkeypatch):
+    monkeypatch.setenv("FAKE_EZ_TOOL", "SBECmd")
+    for bad in ("02_extracted/E001 label/top.dat", "02_extracted/a.txt"):
+        res = _run(world, "SBECmd", bad)
+        assert res.startswith("error:") and "too broad" in res and "narrower folder" in res, res
+    assert _argvs(world) == [] and not _out_root(world).exists()
+    # an EZ tool that takes -f is not affected, and a deeper folder is fine
+    assert "exit 0" in _run(world, "LECmd", "02_extracted/E001 label/top.dat")
+    assert "exit 0" in _run(world, "SBECmd", "02_extracted/E001 label/Users/bob smith/NTUSER.DAT")
 
 
 # --- ToolBox ---------------------------------------------------------------------------------------
@@ -437,7 +558,7 @@ def test_toolbox_wraps_tool_run_untrusted(world, con, monkeypatch):
     box = ToolBox(con, world.settings, "lead", case=world.case)
     spec = next(s for s in box.specs() if s.name == "tool_run")
     for word in ("bstrings", "capa", "floss", "mytool", "SELECT path, extracted_path FROM artifacts",
-                 "min_length", "sha256"):
+                 "min_length", "sha256", "scanned recursively"):
         assert word in spec.description, word
     assert "offtool" not in spec.description and "hasher" not in spec.description
     r = box.call(ToolCall("c1", "tool_run", {"tool": "bstrings", "input_path": SAMPLE}))

@@ -20,7 +20,7 @@ from dfir.parsers import dissect_windows as dw
 from dfir.parsers.ez_step import EzStep, Invocation, _rel, _truncate
 from dfir.parsers.ez_tools_a import _snake, image_user
 from dfir.pipeline.base import StepContext, register
-from dfir.toolreg.argv import fill_args, insert_after, set_flag
+from dfir.toolreg.argv import fill_args, insert_after, set_flag, with_temp
 from dfir.toolreg.csvrows import image_path, parse_ts
 from dfir.toolreg.proc import ToolRun, run_tool
 
@@ -78,13 +78,12 @@ def _run_esentutl(folder: Path, log: Path, timeout_s: float) -> ToolRun:
 ESENTUTL = _run_esentutl
 
 
-def _with_temp(argv: list[str], ctx: StepContext) -> list[str]:
-    """``--temp <work>/tmp``: SrumECmd, SQLECmd and WxTCmd open a copy of each database they read
-    (with its logs / -wal) in a ``Temp`` folder next to their exe unless told otherwise; the copy of
-    evidence stays in the step's work dir (and parallel steps never share a folder)."""
-    tmp = Path(ctx.work_dir) / "tmp"
-    tmp.mkdir(parents=True, exist_ok=True)
-    return set_flag(argv, "--temp", str(tmp))
+def _with_temp(argv: list[str], ctx: StepContext, tool: str) -> list[str]:
+    """``--temp <work>/tmp`` for a ``TEMP_COPY_TOOLS`` tool (SrumECmd, SQLECmd, WxTCmd): they open a
+    copy of each database they read (with its logs / -wal) in a ``Temp`` folder next to their exe
+    unless told otherwise; the copy of evidence stays in the step's work dir (and parallel steps never
+    share a folder)."""
+    return with_temp(argv, tool, Path(ctx.work_dir) / "tmp")
 
 
 def _force_remove(func, path, _exc) -> None:
@@ -210,7 +209,7 @@ class EzSrumECmd(EzStep):
     tool = "SrumECmd"
 
     def extra_args(self, argv: list[str], *, ctx: StepContext, exe: Path) -> list[str]:
-        argv = _with_temp(argv, ctx)
+        argv = _with_temp(argv, ctx, self.tool)
         try:
             srudb = Path(argv[argv.index("-f") + 1])
             drive = srudb.relative_to(Path(os.path.abspath(ctx.extract_dir))).parts[0]
@@ -282,7 +281,7 @@ class EzSQLECmd(EzStep):
 
     def extra_args(self, argv: list[str], *, ctx: StepContext, exe: Path) -> list[str]:
         argv = argv if "--hunt" in argv else insert_after(argv, "-d", ["--hunt"])
-        return _with_temp(argv, ctx)
+        return _with_temp(argv, ctx, self.tool)
 
     def run(self, item, ctx: StepContext):
         self.__dict__["_settings"] = ctx.settings  # map_csv: is the Windows Timeline WxTCmd's?
@@ -343,7 +342,7 @@ class EzWxTCmd(EzStep):
     tool = "WxTCmd"
 
     def extra_args(self, argv: list[str], *, ctx: StepContext, exe: Path) -> list[str]:
-        return _with_temp(argv, ctx)
+        return _with_temp(argv, ctx, self.tool)
 
     def invocations(self, exe: Path, inputs: list[Path], out_dir: Path, ctx: StepContext) -> list[Invocation]:
         entry = self._entry(ctx.settings)

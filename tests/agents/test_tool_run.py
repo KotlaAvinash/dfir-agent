@@ -403,6 +403,52 @@ def test_tool_run_recmd_batch_default_and_override(world, monkeypatch):
 
 
 @windows_only
+def test_tool_run_recmd_key_value_replace_the_batch(world, monkeypatch):
+    monkeypatch.setenv("FAKE_EZ_TOOL", "RECmd")
+    hive = "02_extracted/E001 label/Users/bob smith/NTUSER.DAT"
+    batches = world.root / "eztools" / "RECmd" / "BatchExamples"
+    world.settings.ez_recmd_batch = "Other Batch.reb"
+    key = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    assert "exit 0" in _run(world, "RECmd", hive, {"key": key})                          # key only
+    assert "exit 0" in _run(world, "RECmd", hive, {"key": key, "value": "Updater"})      # key + value
+    assert "exit 0" in _run(world, "RECmd", hive, {"batch": "DFIRBatch.reb"})            # batch only
+    assert "exit 0" in _run(world, "RECmd", hive)                                        # neither
+    a_key, a_kv, a_batch, a_default = _argvs(world)
+    hive_abs = str((world.case.dir / hive).resolve())
+    for a in (a_key, a_kv):
+        assert "--bn" not in a and a[:2] == ["-f", hive_abs] and a[a.index("--kn") + 1] == key
+    assert a_kv[a_kv.index("--vn") + 1] == "Updater"
+    assert a_batch[a_batch.index("--bn") + 1] == os.path.abspath(batches / "DFIRBatch.reb")
+    assert a_default[a_default.index("--bn") + 1] == os.path.abspath(batches / "Other Batch.reb")
+    assert "--kn" not in a_batch and "--kn" not in a_default
+    # both, or a value without its key: refused, nothing launched
+    for opts in ({"batch": "DFIRBatch.reb", "key": key}, {"batch": "DFIRBatch.reb", "value": "x"},
+                 {"value": "Updater"}):
+        res = _run(world, "RECmd", hive, opts)
+        assert res.startswith("error:"), (opts, res)
+    assert "either batch or key/value" in _run(world, "RECmd", hive, {"batch": "DFIRBatch.reb", "key": key})
+    assert len(_argvs(world)) == 4 and len(list(_out_root(world).iterdir())) == 4
+
+
+def test_build_argv_recmd_key_without_batch(tmp_path):
+    reg = load_registry(Settings(workers=1, tools={}))
+    rec = reg.get("RECmd")
+    base = spaced(tmp_path)
+    (base / "BatchExamples").mkdir()
+    (base / "BatchExamples" / "DFIRBatch.reb").write_text("x", encoding="utf-8")
+    hive = base / "NTUSER.DAT"
+    hive.write_bytes(b"x")
+    argv = build_argv(rec, base / "RECmd.exe", hive, base / "o", {"key": "Software"},
+                      batch_dir=base / "BatchExamples")
+    assert "--bn" not in argv and argv[1:3] == ["-f", str(hive)] and argv[-2:] == ["--kn", "Software"]
+    with pytest.raises(ValueError, match="either batch or key/value"):
+        build_argv(rec, base / "RECmd.exe", hive, base / "o", {"key": "Software", "batch": "DFIRBatch.reb"},
+                   batch_dir=base / "BatchExamples")
+    with pytest.raises(ValueError, match="value needs key"):
+        build_argv(rec, base / "RECmd.exe", hive, base / "o", {"value": "Run"}, batch_dir=base / "BatchExamples")
+
+
+@windows_only
 def test_tool_run_dir_only_tool_gets_parent_folder(world, monkeypatch):
     monkeypatch.setenv("FAKE_EZ_TOOL", "SBECmd")
     hive = "02_extracted/E001 label/Users/bob smith/NTUSER.DAT"

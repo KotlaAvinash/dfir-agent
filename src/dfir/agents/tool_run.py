@@ -24,7 +24,7 @@ import stat
 from pathlib import Path
 
 from dfir.activity import describe_file
-from dfir.toolreg.argv import fill_args, set_flag, with_temp
+from dfir.toolreg.argv import fill_args, remove_flag, set_flag, with_temp
 from dfir.toolreg.csvrows import CsvReader
 from dfir.toolreg.proc import run_tool
 from dfir.toolreg.registry import _DEVICES, _FORBIDDEN, ToolEntry, load_registry, tools_root
@@ -42,6 +42,8 @@ _TEXT_MAX = 256
 # Built-in EZ tools whose template reads a folder (-d {input_dir}) but that also take one file with
 # -f. SBECmd is the exception: it only reads folders, so a single hive becomes its parent folder.
 _DIR_ONLY = frozenset({"SBECmd"})
+# RECmd options that dump one key (--kn) and value (--vn) instead of running a batch (--bn)
+_RECMD_DIRECT = ("key", "value")
 _PREVIEW_ROWS = 20
 _PREVIEW_VALUE = 200
 _PREVIEW_CHARS = 4000
@@ -190,6 +192,9 @@ def build_argv(entry: ToolEntry, exe: Path, input_path: Path, out_dir: Path, opt
     out_file = Path(out_dir) / f"{entry.name.lower()}.{_out_ext(entry)}"
     argv = fill_args(tuple(template), exe=Path(exe), out_dir=Path(out_dir), name=entry.name.lower(),
                      out_file=out_file, **kw)
+    batch_flag, direct = _recmd_mode(entry, options)
+    if direct and batch_flag:  # RECmd --kn/--vn: the template's batch would take precedence
+        argv = remove_flag(argv, batch_flag)
     for opt, value in (options or {}).items():
         spec = entry.agent_options.get(opt) if isinstance(opt, str) else None
         if spec is None:
@@ -204,6 +209,23 @@ def build_argv(entry: ToolEntry, exe: Path, input_path: Path, out_dir: Path, opt
         else:
             argv = set_flag(argv, spec["flag"], val)
     return argv
+
+
+def _recmd_mode(entry: ToolEntry, options) -> tuple[str | None, bool]:
+    """(the batch option's flag, True when RECmd is asked for one key/value instead of a batch).
+    RECmd runs a batch (--bn) or dumps one key (--kn, optionally one value --vn): with both, the
+    batch wins and the key is ignored, so both are refused; --vn alone is refused by RECmd itself."""
+    if entry.name != "RECmd" or not isinstance(options, dict):
+        return None, False
+    batch_flag = next((s["flag"] for s in entry.agent_options.values() if s["kind"] == "batch"), None)
+    direct = [o for o in _RECMD_DIRECT if o in options]
+    batch_given = any(isinstance(o, str) and (entry.agent_options.get(o) or {}).get("kind") == "batch"
+                      for o in options)
+    if direct and batch_given:
+        raise ValueError("RECmd: use either batch or key/value, not both")
+    if "value" in options and "key" not in options:
+        raise ValueError("RECmd: value needs key (the key that holds the value)")
+    return batch_flag, bool(direct)
 
 
 def _file_flag_at(entry: ToolEntry) -> int | None:
@@ -456,8 +478,9 @@ def _run(case_dir: Path, settings, tool, input_path, options, *, agent, activity
         opts = dict(options) if isinstance(options, dict) else options
         batch_opt = next((k for k, s in entry.agent_options.items() if s["kind"] == "batch"), None)
         if entry.name == "RECmd" and batch_opt and (opts is None or isinstance(opts, dict)) \
-                and batch_opt not in (opts or {}):
-            # RECmd runs the pipeline step's batch (settings.ez_recmd_batch) unless the agent chose one
+                and batch_opt not in (opts or {}) and not any(k in (opts or {}) for k in _RECMD_DIRECT):
+            # RECmd runs the pipeline step's batch (settings.ez_recmd_batch) unless the agent chose a
+            # batch, or one key/value instead (build_argv then drops the template's --bn)
             opts = {**(opts or {}), batch_opt: str(getattr(settings, "ez_recmd_batch", "") or "DFIRBatch.reb")}
         out_root = Path(case_dir).joinpath(*OUT_ROOT)
         # validate everything (argv included) before a folder is claimed or anything launched

@@ -5,7 +5,17 @@ from pathlib import Path
 
 import pytest
 
-from dfir.toolreg.argv import fill_args, insert_after, set_flag
+from dfir.toolreg.argv import fill_args, insert_after, remove_flag, set_flag
+
+
+def test_remove_flag_drops_flag_and_value():
+    argv = ["x.exe", "-d", "in dir", "--bn", "a b.reb", "--csv", "o"]
+    assert remove_flag(argv, "--bn") == ["x.exe", "-d", "in dir", "--csv", "o"]
+    assert argv == ["x.exe", "-d", "in dir", "--bn", "a b.reb", "--csv", "o"]  # a copy
+    assert remove_flag(argv, "--nope") == argv
+    assert remove_flag(["x.exe", "--bn", "a", "--bn", "b"], "--bn") == ["x.exe"]  # every occurrence
+    assert remove_flag(["x.exe", "-q", "--bn"], "--bn") == ["x.exe", "-q"]  # a trailing flag alone
+    assert remove_flag(["x.exe", "--BN", "a"], "--bn") == ["x.exe", "--BN", "a"]  # exact match only
 
 
 def test_fill_args_dir_template_with_spaces(tmp_path):

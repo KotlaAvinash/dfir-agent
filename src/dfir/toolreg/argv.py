@@ -68,6 +68,21 @@ def set_flag(argv: list[str], flag: str, value: str) -> list[str]:
     return out + [flag, value]
 
 
+def remove_flag(argv: list[str], flag: str) -> list[str]:
+    """A copy of ``argv`` without ``flag`` and the value after it (every occurrence, exact match; a
+    trailing flag with no value is dropped alone)."""
+    out: list[str] = []
+    skip = False
+    for a in argv:
+        if skip:
+            skip = False
+        elif a == flag:
+            skip = True
+        else:
+            out.append(a)
+    return out
+
+
 def insert_after(argv: list[str], flag: str, items: list[str]) -> list[str]:
     """A copy of ``argv`` with ``items`` inserted right after ``flag`` and its value (first
     occurrence; after the flag alone when it is last), or appended when the flag is absent. For a

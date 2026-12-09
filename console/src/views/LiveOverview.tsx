@@ -4,6 +4,7 @@ import { type RunningTool } from "../live/records";
 import { useLiveActivity } from "../live/useLiveActivity";
 import { useCase } from "../shell/CaseContext";
 import { PHASE_LABELS } from "../shell/model";
+import { AnalysisBanner } from "./AnalysisBanner";
 import { LiveFeed, type OpenDrawer } from "./Feed";
 import { FindingBody } from "./shared/FindingBody";
 
@@ -67,6 +68,7 @@ export function LiveOverview() {
   return (
     <div className="panel-body">
       <h2>Live overview</h2>
+      <AnalysisBanner />
       {detail.brief ? <p className="sub">{detail.brief}</p> : <p className="sub">No brief recorded for this case.</p>}
       {!detail.has_activity_log ? (
         <p className="sub">This case has no activity log, so there is no progress or live data to show.</p>

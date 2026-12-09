@@ -5,6 +5,7 @@ write lock. Every query is parameterised.
 """
 from __future__ import annotations
 
+import re
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -252,6 +253,15 @@ def facets(case_dir) -> dict:
     return out
 
 
+_REF_SHA256 = re.compile(r"#sha256=([0-9a-fA-F]{64})$")
+
+
+def _ref_sha256(raw_ref) -> str | None:
+    """The file hash a yara_scan raw_ref ends in (``...#sha256=<hex>``); None otherwise."""
+    m = _REF_SHA256.search(raw_ref) if isinstance(raw_ref, str) else None
+    return m.group(1).lower() if m else None
+
+
 def detections(case_dir, *, parser=None, page: int = 1, page_size: int = 100) -> dict:
     """Detections (filter ``parser``, e.g. yara_scan), each with its first cited event's id, time,
     object path and message."""
@@ -267,10 +277,11 @@ def detections(case_dir, *, parser=None, page: int = 1, page_size: int = 100) ->
         ts = _TS_SQL.replace("ts_utc", "e.ts_utc")
         rows = con.execute(
             f"SELECT d.id, d.rule_id, d.rule_name, d.severity, d.mitre, d.parser, d.evidence_id, "
-            f"d.event_ids[1] AS eid, CASE WHEN e.id IS NULL THEN NULL ELSE {ts} END, e.object_path, e.message "
-            f"FROM detections d LEFT JOIN events e ON e.id = d.event_ids[1] {where} "
+            f"d.event_ids[1] AS eid, CASE WHEN e.id IS NULL THEN NULL ELSE {ts} END, e.object_path, e.message, "
+            f"e.raw_ref FROM detections d LEFT JOIN events e ON e.id = d.event_ids[1] {where} "
             f"ORDER BY d.id LIMIT ? OFFSET ?", params + [page_size, (page - 1) * page_size]).fetchall()
     out = [{"id": int(r[0]), "rule_id": r[1], "rule_name": r[2], "severity": r[3], "mitre": list(r[4] or []),
             "parser": r[5], "evidence_id": r[6], "event_id": int(r[7]) if r[7] is not None else None,
-            "ts": r[8] or None, "object_path": r[9], "message": r[10]} for r in rows]
+            "ts": r[8] or None, "object_path": r[9], "message": r[10], "raw_ref": r[11],
+            "file_sha256": _ref_sha256(r[11])} for r in rows]
     return {"rows": out, "page": page, "page_size": page_size, "total": int(total)}

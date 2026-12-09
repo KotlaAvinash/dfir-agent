@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { getTimeline } from "../api/client";
+import { getTimeline, getTimelineFacets } from "../api/client";
 import type { TimelinePage, TimelineParams, TimelineRow } from "../api/types";
 import { useCase } from "../shell/CaseContext";
 import { Empty, Section, useResource } from "./phases/common";
@@ -10,8 +10,12 @@ const MAX_ROWS = 500;
 const PAGE_SIZES = [50, 100, 250, 500] as const;
 const DEFAULT_PAGE_SIZE = 100;
 
-type Filters = Pick<TimelineParams, "from" | "to" | "host" | "user" | "artifact" | "q">;
+type Filters = Pick<TimelineParams, "from" | "to" | "host" | "user" | "artifact" | "q" | "family" | "parser">;
 const EMPTY: Filters = {};
+const SELECTS: { key: "family" | "parser"; label: string; all: string; facet: "families" | "parsers" }[] = [
+  { key: "family", label: "Family", all: "All families", facet: "families" },
+  { key: "parser", label: "Source tool", all: "All tools", facet: "parsers" },
+];
 
 const FIELDS: { key: keyof Filters; label: string; placeholder?: string }[] = [
   { key: "from", label: "From (UTC)", placeholder: "2026-12-02T10:00:00Z" },
@@ -57,9 +61,12 @@ export function Timeline() {
   const [applied, setApplied] = useState<Filters>(EMPTY);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
+  // A6: events without a timestamp are hidden by default (the server's has_ts=true)
+  const [hideNoTs, setHideNoTs] = useState(true);
 
-  const params: TimelineParams = { ...applied, page, page_size: Math.min(pageSize, MAX_ROWS) };
+  const params: TimelineParams = { ...applied, has_ts: hideNoTs, page, page_size: Math.min(pageSize, MAX_ROWS) };
   const res = useResource(() => getTimeline(caseId, params), caseId, JSON.stringify(params));
+  const facets = useResource(() => getTimelineFacets(caseId), caseId);
 
   const apply = (e: FormEvent) => {
     e.preventDefault();
@@ -67,6 +74,10 @@ export function Timeline() {
     for (const f of FIELDS) {
       const v = draft[f.key]?.trim();
       if (v) clean[f.key] = v;
+    }
+    for (const s of SELECTS) {
+      const v = draft[s.key];
+      if (v) clean[s.key] = v;
     }
     setApplied(clean);
     setPage(1);
@@ -96,6 +107,35 @@ export function Timeline() {
             />
           </label>
         ))}
+        {SELECTS.map((s) => {
+          const opts = facets.data?.[s.facet] ?? [];
+          const cur = draft[s.key] ?? "";
+          const all = cur && !opts.includes(cur) ? [...opts, cur] : opts;
+          return (
+            <span key={s.key} className="field">
+              <label htmlFor={`tl-${s.key}`}>{s.label}</label>{" "}
+              <select id={`tl-${s.key}`} value={cur} onChange={(e) => setDraft((d) => ({ ...d, [s.key]: e.target.value }))}>
+                <option value="">{s.all}</option>
+                {all.map((o) => (
+                  <option key={o} value={o}>
+                    {o}
+                  </option>
+                ))}
+              </select>
+            </span>
+          );
+        })}
+        <label>
+          <input
+            type="checkbox"
+            checked={hideNoTs}
+            onChange={(e) => {
+              setHideNoTs(e.target.checked);
+              setPage(1);
+            }}
+          />{" "}
+          Hide events without a timestamp
+        </label>
         <label>
           Page size{" "}
           <select
@@ -150,7 +190,7 @@ export function Timeline() {
                     className="click"
                     onClick={() => openDrawer({ kind: "Event", title: `Event ${r.event_id}`, body: <TimelineRowBody row={r} /> })}
                   >
-                    <td className="mono">{r.ts_utc}</td>
+                    <td className="mono">{r.ts_utc || <span className="hint">no timestamp</span>}</td>
                     <td>{r.host ?? "–"}</td>
                     <td>{r.user ?? "–"}</td>
                     <td>{r.artifact}</td>

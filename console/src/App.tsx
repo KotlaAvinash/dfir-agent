@@ -3,6 +3,7 @@ import { listCases } from "./api/client";
 import type { CaseSummary } from "./api/types";
 import { CaseProvider } from "./shell/CaseContext";
 import { Shell } from "./shell/Shell";
+import { NewCase } from "./views/NewCase";
 
 const CASE_KEY = "dfir.case";
 
@@ -51,6 +52,15 @@ export function App() {
     }
   }, []);
 
+  // a new case (or a resumed one): reload the list and open it
+  const caseCreated = useCallback(
+    (id: string) => {
+      switchCase(id);
+      setAttempt((a) => a + 1);
+    },
+    [switchCase],
+  );
+
   if (error) {
     return (
       <main className="pad">
@@ -69,12 +79,13 @@ export function App() {
       <main className="pad">
         <h2>DFIR console</h2>
         <p className="sub">No cases yet. Create one to start an investigation.</p>
+        <NewCase onCreated={caseCreated} />
       </main>
     );
   }
   return (
     <CaseProvider key={caseId} caseId={caseId}>
-      <Shell cases={cases} onSwitchCase={switchCase} />
+      <Shell cases={cases} onSwitchCase={switchCase} onCaseCreated={caseCreated} />
     </CaseProvider>
   );
 }

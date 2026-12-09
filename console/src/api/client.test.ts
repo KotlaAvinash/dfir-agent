@@ -1,8 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  answerQuestion,
   ApiError,
   createCase,
+  deleteKey,
   fileUrl,
+  getCoverage,
+  getDetections,
+  getKeyStatus,
+  getTimelineFacets,
+  openIn,
+  saveKey,
   getActivity,
   getAgents,
   getCase,
@@ -184,5 +192,77 @@ describe("api client", () => {
     fetchMock.mockResolvedValue(new Response("not json", { status: 200 }));
     const err = (await listCases().catch((e: unknown) => e)) as ApiError;
     expect(err).toBeInstanceOf(ApiError);
+  });
+
+  // ---- Task 11 endpoints ------------------------------------------------------------------------
+
+  const jsonBody = () => JSON.parse(String(lastCall().init.body)) as unknown;
+  const contentType = () => new Headers(lastCall().init.headers).get("content-type");
+
+  it("getCoverage, getTimelineFacets and getDetections request their routes", async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse({})));
+    await getCoverage("c 1");
+    expect(lastCall().url).toBe("/api/cases/c%201/coverage");
+    await getTimelineFacets("c1");
+    expect(lastCall().url).toBe("/api/cases/c1/timeline/facets");
+    await getDetections("c1", { parser: "yara_scan", page: 2, page_size: 50 });
+    expect(lastCall().url).toBe("/api/cases/c1/detections?parser=yara_scan&page=2&page_size=50");
+  });
+
+  it("getTimeline passes family, parser and has_ts (false included)", async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse({ rows: [], page: 1, page_size: 100, total: 0 })));
+    await getTimeline("c1", { family: "malware", parser: "yara_scan", has_ts: false });
+    expect(lastCall().url).toBe("/api/cases/c1/timeline?family=malware&parser=yara_scan&has_ts=false");
+    await getTimeline("c1", { has_ts: true });
+    expect(lastCall().url).toBe("/api/cases/c1/timeline?has_ts=true");
+  });
+
+  it("openIn POSTs the tool and the case-relative path as JSON", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ ok: true }));
+    await openIn("c1", "TimelineExplorer", "03_parsed/HOST1/ez/PECmd/pecmd.csv");
+    expect(lastCall().url).toBe("/api/cases/c1/open");
+    expect(lastCall().init.method).toBe("POST");
+    expect(contentType()).toBe("application/json");
+    expect(jsonBody()).toEqual({ tool: "TimelineExplorer", path: "03_parsed/HOST1/ez/PECmd/pecmd.csv" });
+  });
+
+  it("openIn surfaces the server's 409 detail", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ detail: "TimelineExplorer is unavailable: not installed" }, 409));
+    const err = (await openIn("c1", "TimelineExplorer", "a.csv").catch((e: unknown) => e)) as ApiError;
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(409);
+    expect(err.message).toBe("TimelineExplorer is unavailable: not installed");
+  });
+
+  it("answerQuestion POSTs the value to the question's answer route", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ ok: true, id: "Q2", kind: "timezone", answer: "UTC", status: "answered" }));
+    await answerQuestion("c1", "Q2", "UTC");
+    expect(lastCall().url).toBe("/api/cases/c1/questions/Q2/answer");
+    expect(lastCall().init.method).toBe("POST");
+    expect(contentType()).toBe("application/json");
+    expect(jsonBody()).toEqual({ value: "UTC" });
+  });
+
+  it("createCase with resume adds resume: true", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ id: "c1", run_id: "r2" }, 201));
+    await createCase({ case: "c1", evidence_paths: ["D:/e/a.E01"], brief: "b" }, { resume: true });
+    expect(jsonBody()).toEqual({ case: "c1", evidence_paths: ["D:/e/a.E01"], brief: "b", resume: true });
+  });
+
+  it("key endpoints: status, save (value only in the body), remove", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ providers: [] }));
+    await getKeyStatus();
+    expect(lastCall().url).toBe("/api/keys/status");
+    const fake = ["fake", "value", String(Date.now())].join("-"); // built at runtime, never a literal
+    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse({ ok: true })));
+    await saveKey("anthropic", fake);
+    expect(lastCall().url).toBe("/api/keys/anthropic");
+    expect(lastCall().url).not.toContain(fake);
+    expect(lastCall().init.method).toBe("POST");
+    expect(contentType()).toBe("application/json");
+    expect(jsonBody()).toEqual({ value: fake });
+    await deleteKey("anthropic");
+    expect(lastCall().url).toBe("/api/keys/anthropic");
+    expect(lastCall().init.method).toBe("DELETE");
   });
 });

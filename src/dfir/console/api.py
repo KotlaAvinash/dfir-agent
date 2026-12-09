@@ -181,6 +181,7 @@ class Api:
             "case_dir": str(Path(case_dir).resolve()),
             "analysis": derive.analysis_status(run_recs),
             "settings_problem": self._settings_problem(),
+            "evidence_paths": derive.evidence_paths(run_recs),
         }
 
     def _settings_problem(self) -> str | None:

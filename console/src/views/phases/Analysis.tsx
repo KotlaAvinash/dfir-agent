@@ -5,6 +5,8 @@ import { agentKey, agentTitle, highestSeq, mergeRecords, recordText } from "../.
 import { useCase } from "../../shell/CaseContext";
 import { LiveFeed } from "../Feed";
 import { PhaseLog } from "./PhaseLog";
+import { AnalysisBanner } from "../AnalysisBanner";
+import { YaraHits } from "../YaraHits";
 import { NoLog, PhaseHeader, Section, StatusPill, useResource } from "./common";
 
 /** Most agent records kept in the feed list (newest first, the list scrolls). */
@@ -186,6 +188,7 @@ export function Analysis() {
   return (
     <div className="panel-body">
       <PhaseHeader phase="analysis" />
+      <AnalysisBanner />
       {!hasLog ? (
         <NoLog />
       ) : (
@@ -231,6 +234,8 @@ export function Analysis() {
               </ul>
             )}
           </Section>
+
+          <YaraHits refreshKey={analysis?.status ?? ""} />
 
           {hypotheses.length > 0 && (
             <div className="card" style={{ marginTop: 12 }}>

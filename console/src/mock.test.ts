@@ -274,6 +274,52 @@ describe("create and stop", () => {
     expect(handleApi(cases, "POST", `${base}/stop`)!.status).toBe(200);
     expect(handleApi(cases, "POST", "/api/cases/nope/stop")!.status).toBe(404);
   });
+
+  it("answers 409 for an existing case unless resume is set", () => {
+    const body = { case: "legacy-case", evidence_paths: ["D:/evidence/a.E01"], brief: "" };
+    expect(handleApi(cases, "POST", "/api/cases", body)!.status).toBe(409);
+    expect(handleApi(cases, "POST", "/api/cases", { ...body, resume: true })!.status).toBe(201);
+    expect(handleApi(cases, "POST", "/api/cases", { ...body, case: FIXTURE_CASE_ID, resume: true })!.status).toBe(409);
+  });
+});
+
+describe("Task 11 routes", () => {
+  it("serves coverage, facets, yara detections and the timeline filters", () => {
+    const cov = get<{ items: { evidence_id: string; artifacts: { state: string }[] }[] }>(`${base}/coverage`).body;
+    expect(cov.items[0].artifacts.map((a) => a.state)).toEqual(expect.arrayContaining(["missing", "failed", "parsed"]));
+    const f = get<{ families: string[]; parsers: string[] }>(`${base}/timeline/facets`).body;
+    expect(f.families).toContain("malware");
+    expect(f.parsers).toContain("yara_scan");
+    const d = get<{ rows: { rule_name: string; file_sha256: string | null }[]; total: number }>(`${base}/detections?parser=yara_scan`).body;
+    expect(d.total).toBe(1);
+    expect(d.rows[0].file_sha256).toMatch(/^[0-9a-f]{64}$/);
+    const t = get<TimelinePage>(`${base}/timeline?family=malware`).body;
+    expect(t.rows.map((r) => r.artifact)).toEqual(["yara"]);
+    const steps = get<Step[]>(`${base}/steps`).body;
+    expect(steps.find((s) => s.action === "yara_scan")?.family).toBe("malware");
+  });
+
+  it("open-in answers like a machine without the tool; bad paths are refused", () => {
+    const ok = handleApi(cases, "POST", `${base}/open`, { tool: "TimelineExplorer", path: "03_parsed/E001/hayabusa.csv" })!;
+    expect(ok.status).toBe(409);
+    expect(handleApi(cases, "POST", `${base}/open`, { tool: "TimelineExplorer", path: "../x.csv" })!.status).toBe(400);
+    expect(handleApi(cases, "POST", `${base}/open`, { tool: "cmd", path: "a.csv" })!.status).toBe(403);
+  });
+
+  it("records an answer and never echoes a key", () => {
+    const local = buildFixtureCases();
+    const r = handleApi(local, "POST", `${base}/questions/Q2/answer`, { value: "UTC" })!;
+    expect(r.status).toBe(200);
+    expect(local[FIXTURE_CASE_ID].detail.open_questions).toBe(1);
+    const fake = ["fake", "value", String(Date.now())].join("-");
+    const saved = handleApi(local, "POST", "/api/keys/anthropic", { value: fake })!;
+    expect(saved.status).toBe(200);
+    const st = handleApi(local, "GET", "/api/keys/status")!;
+    expect(JSON.stringify(st.body)).not.toContain(fake);
+    expect(JSON.stringify(st.body)).toContain('"present":true');
+    expect(handleApi(local, "DELETE", "/api/keys/anthropic")!.status).toBe(200);
+    expect(handleApi(local, "POST", "/api/keys/nope", { value: "x" })!.status).toBe(404);
+  });
 });
 
 describe("stream replay", () => {

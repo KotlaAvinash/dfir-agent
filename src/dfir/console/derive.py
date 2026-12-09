@@ -89,6 +89,18 @@ def run_records(records: list[dict], run_id: str | None) -> list[dict]:
     return [r for r in records if r.get("run_id") == run_id]
 
 
+def evidence_paths(run_recs: list[dict]) -> list[str]:
+    """The evidence paths the run was started with (its ``run_started`` record's
+    ``details.evidence``): what Resume posts again. Non-text, empty and NUL entries are dropped."""
+    for r in reversed(run_recs):
+        if r.get("kind") == "run_started":
+            ev = _details(r).get("evidence")
+            if not isinstance(ev, list):
+                return []
+            return [p for p in ev if isinstance(p, str) and p.strip() and "\x00" not in p]
+    return []
+
+
 def run_status(run_recs: list[dict], live: bool, lock_supported: bool) -> str:
     if not run_recs:
         return "idle"

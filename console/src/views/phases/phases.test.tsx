@@ -23,6 +23,8 @@ vi.mock("../../api/client", async (importOriginal) => {
     getTrail: vi.fn(),
     getFileText: vi.fn(),
     getPhaseLog: vi.fn(),
+    getCoverage: vi.fn(async (id: string) => structuredClone(cases[id].coverage)),
+    getDetections: vi.fn(async (id: string) => ({ rows: structuredClone(cases[id].detections), page: 1, page_size: 200, total: cases[id].detections.length })),
   };
 });
 vi.mock("../../api/sse", () => ({ subscribeActivity: vi.fn() }));
@@ -255,27 +257,28 @@ describe("Preservation", () => {
 });
 
 describe("Examination", () => {
-  it("shows step counters, worker slots and the tool-run table", async () => {
+  it("shows step counters, worker slots and the tool-run cards", async () => {
     await openPhase(/examination/i);
-    const table = await screen.findByRole("table", { name: /tool runs/i });
-    expect(within(table).getAllByRole("row")).toHaveLength(1 + fx.steps.length);
-    const done = fx.steps.filter((s) => s.status === "done").length;
+    const table = await screen.findByLabelText("Tool runs");
+    expect(within(table).getAllByRole("listitem")).toHaveLength(fx.steps.length);
     const failed = fx.steps.filter((s) => s.status === "failed").length;
-    const running = fx.steps.filter((s) => s.status === "running").length;
+    // A7: the server's counts, the same numbers as the phase card
+    const counts = fx.detail.phases.find((p) => p.phase === "examination")!.counts!;
     const summaryBox = screen.getByLabelText("Step summary");
-    expect(summaryBox).toHaveTextContent(`${done}/${fx.steps.length}`);
+    expect(within(summaryBox).getByLabelText("Steps finished")).toHaveTextContent(`${counts.finished}/${counts.total}`);
+    expect(within(summaryBox).getByLabelText("Steps done")).toHaveTextContent(String(counts.done));
     expect(within(summaryBox).getByLabelText("Failed steps")).toHaveTextContent(String(failed));
-    expect(within(summaryBox).getByLabelText("Running steps")).toHaveTextContent(String(running));
+    expect(within(summaryBox).getByLabelText("Running steps")).toHaveTextContent(String(counts.running));
     const rows = fx.steps.reduce((n, s) => n + (s.status === "done" ? (s.rows ?? 0) : 0), 0);
     expect(within(summaryBox).getByLabelText("Rows loaded")).toHaveTextContent(rows.toLocaleString());
     expect(within(panel()).getByLabelText("Worker slots")).toBeInTheDocument();
   });
 
-  it("shows the error on a failed step row", async () => {
+  it("shows the error on a failed step card", async () => {
     await openPhase(/examination/i);
-    const table = await screen.findByRole("table", { name: /tool runs/i });
+    const table = await screen.findByLabelText("Tool runs");
     const bad = fx.steps.find((s) => s.status === "failed")!;
-    const row = within(table).getAllByRole("row").find((r) => r.textContent?.includes(bad.error!))!;
+    const row = within(table).getAllByRole("listitem").find((r) => r.textContent?.includes(bad.error!))!;
     expect(row).toBeDefined();
     expect(row).toHaveTextContent(/failed/i);
   });
@@ -283,9 +286,9 @@ describe("Examination", () => {
   it("opens a tool run in the drawer with command, version, log tail and output files", async () => {
     const user = userEvent.setup();
     await openPhase(/examination/i);
-    const table = await screen.findByRole("table", { name: /tool runs/i });
+    const table = await screen.findByLabelText("Tool runs");
     const step = fx.steps.find((s) => s.status === "done" && s.outputs.length > 0)!;
-    const row = within(table).getAllByRole("row").find((r) => r.textContent?.includes(step.step_id) || r.textContent?.includes(step.action))!;
+    const row = within(table).getAllByRole("listitem").find((r) => r.textContent?.includes(step.step_id) || r.textContent?.includes(step.action))!;
     await userEvent.click(row);
     const drawer = await screen.findByRole("complementary", { name: /details/i });
     expect(drawer).toHaveTextContent(step.tool_version!);
@@ -304,9 +307,9 @@ describe("Examination", () => {
 
   it("shows the error and log tail of a failed tool run in the drawer", async () => {
     await openPhase(/examination/i);
-    const table = await screen.findByRole("table", { name: /tool runs/i });
+    const table = await screen.findByLabelText("Tool runs");
     const bad = fx.steps.find((s) => s.status === "failed")!;
-    await userEvent.click(within(table).getAllByRole("row").find((r) => r.textContent?.includes(bad.error!))!);
+    await userEvent.click(within(table).getAllByRole("listitem").find((r) => r.textContent?.includes(bad.error!))!);
     const drawer = await screen.findByRole("complementary", { name: /details/i });
     expect(drawer).toHaveTextContent(bad.error!);
     expect(drawer).toHaveTextContent(/log tail/i);
@@ -334,8 +337,8 @@ describe("Examination", () => {
 
   it("keeps an open tool-run drawer when new step records stream in", async () => {
     await openPhase(/examination/i);
-    const table = await screen.findByRole("table", { name: /tool runs/i });
-    await userEvent.click(within(table).getAllByRole("row")[1]);
+    const table = await screen.findByLabelText("Tool runs");
+    await userEvent.click(within(table).getAllByRole("listitem")[0]);
     await screen.findByRole("complementary", { name: /details/i });
     act(() => push(record(fx.detail.last_seq + 1, { phase: "examination", kind: "step_started", actor: "tool:x", action: "x", status: "started" })));
     await waitFor(() => expect(getSteps).toHaveBeenCalledTimes(2));
@@ -592,8 +595,8 @@ describe("shell-safe copied commands (PowerShell)", () => {
       { ...structuredClone(fx.steps[0]), command: ["tool", "C:/cases/hackathon-01/E001/$MFT"], status: "done" },
     ]);
     await openPhase(/examination/i);
-    const table = await screen.findByRole("table", { name: /tool runs/i });
-    await userEvent.click(within(table).getAllByRole("row")[1]);
+    const table = await screen.findByLabelText("Tool runs");
+    await userEvent.click(within(table).getAllByRole("listitem")[0]);
     const drawer = await screen.findByRole("complementary", { name: /details/i });
     expect(within(drawer).getByText("& tool 'C:/cases/hackathon-01/E001/$MFT'")).toBeInTheDocument();
   });
@@ -628,8 +631,8 @@ describe("case-relative file paths", () => {
       },
     ]);
     await openPhase(/examination/i);
-    const table = await screen.findByRole("table", { name: /tool runs/i });
-    await userEvent.click(within(table).getAllByRole("row")[1]);
+    const table = await screen.findByLabelText("Tool runs");
+    await userEvent.click(within(table).getAllByRole("listitem")[0]);
     const drawer = await screen.findByRole("complementary", { name: /details/i });
     const row = within(drawer).getByText("D:/elsewhere/out.csv").closest("tr")!;
     expect(row).toHaveTextContent(/outside case folder/i);
@@ -670,7 +673,7 @@ describe("refreshes keep working once the live store is at its cap", () => {
 
   it("Examination reloads the steps on a new step event", async () => {
     await openPhase(/examination/i);
-    await screen.findByRole("table", { name: /tool runs/i });
+    await screen.findByLabelText("Tool runs");
     const top = await fillCap("step_finished");
     await waitFor(() => expect(getSteps).toHaveBeenCalled());
     const before = vi.mocked(getSteps).mock.calls.length;
@@ -774,9 +777,11 @@ describe("log links and evidence status values", () => {
 
   it("tool log link in step drawer", async () => {
     await openPhase(/examination/i);
-    const table = await screen.findByRole("table", { name: /tool runs/i });
+    const table = await screen.findByLabelText("Tool runs");
     const step = fx.steps.find((s) => s.log_path)!;
-    const row = within(table).getAllByRole("row").find((r) => r.textContent?.includes(step.error ?? step.action))!;
+    const row = within(table).getAllByRole("listitem").find((r) => r.textContent?.includes(step.error ?? step.action))!;
+    // the card has its own tool-log link (same helper); the drawer has one too
+    expect(within(row).getByRole("link", { name: /tool log/i })).toHaveAttribute("href", fileUrl(FIXTURE_CASE_ID, step.log_path!));
     await userEvent.click(row);
     const drawer = await screen.findByRole("complementary", { name: /details/i });
     const a = within(drawer).getByRole("link", { name: /tool log/i });

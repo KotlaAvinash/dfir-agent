@@ -303,6 +303,49 @@ def test_detections_filter_yara(case_root, tmp_path):
     assert len(d["rows"]) == 1 and d["page"] == 2
 
 
+def test_detections_carry_the_file_sha256_of_the_cited_event(case_root, tmp_path):
+    """Task 11: the YARA hits list shows the matched file's sha256 (yara_scan's raw_ref ends in
+    #sha256=<hex>); any other raw_ref gives null."""
+    case_dir = _tool_case(case_root)
+    _timeline_db(case_dir)
+    sha = "ab" * 32
+    con = open_store(case_dir / "_system" / "case.duckdb")
+    try:
+        con.execute("UPDATE events SET raw_ref = ? WHERE id = 4", [f"E001:yara:core:Synthetic_Rule:x/a b.exe#sha256={sha}"])
+        con.execute("UPDATE events SET raw_ref = ? WHERE id = 2", ["E001:evtx:Security.evtx#12"])
+    finally:
+        con.close()
+    api = _api(case_root, tmp_path)
+    rows = {r["id"]: r for r in call(api, "GET", "/api/cases/case%20t/detections").body["rows"]}
+    assert rows[1]["file_sha256"] == sha and rows[1]["raw_ref"].endswith(f"#sha256={sha}")
+    assert rows[2]["file_sha256"] is None
+    con = open_store(case_dir / "_system" / "case.duckdb")
+    try:
+        con.execute("UPDATE events SET raw_ref = ? WHERE id = 4", ["E001:yara:core:R:x#sha256=unhashed"])
+    finally:
+        con.close()
+    rows = {r["id"]: r for r in call(api, "GET", "/api/cases/case%20t/detections").body["rows"]}
+    assert rows[1]["file_sha256"] is None
+
+
+def test_detail_has_the_evidence_paths_of_the_latest_run(case_root, tmp_path):
+    """Task 11: Resume re-posts the case with the evidence paths its latest run was started with."""
+    case_dir = _tool_case(case_root)
+    log = ActivityLog(case_dir, "20261208T100000Z")
+    log.event("system", "run_started", "system:cli", "run",
+              details={"case": "case t", "evidence": ["D:/ev dir/a.E01", "D:/ev dir/b.csv"]})
+    api = _api(case_root, tmp_path)
+    d = call(api, "GET", "/api/cases/case%20t").body
+    assert d["evidence_paths"] == ["D:/ev dir/a.E01", "D:/ev dir/b.csv"]
+    # a run without the evidence in its start record (the fixture run above): an empty list
+    other = case_root / "case u"
+    other.mkdir()
+    (other / "case.json").write_text(json.dumps({"layout": 2, "case": "case u"}), encoding="utf-8")
+    ActivityLog(other.resolve(), RUN).event("system", "run_started", "system:cli", "run",
+                                            details={"evidence": ["ok", 3, None, ""]})
+    assert call(api, "GET", "/api/cases/case%20u").body["evidence_paths"] == ["ok"]
+
+
 # -- open-in ----------------------------------------------------------------------------------
 
 class _Launch:

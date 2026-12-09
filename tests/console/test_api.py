@@ -61,7 +61,8 @@ def check_keys(obj, required, optional=()):
 
 SUMMARY = {"id", "status", "phase", "started", "evidence_count", "finding_count", "event_count", "analysis"}
 DETAIL = SUMMARY | {"run_id", "runs", "has_activity_log", "elapsed_s", "brief", "phases", "agents_active",
-                    "tools_running", "last_seq", "open_questions", "case_dir", "settings_problem"}
+                    "tools_running", "last_seq", "open_questions", "case_dir", "settings_problem",
+                    "evidence_paths"}
 STEP = {"step_id", "action_id", "tool", "tool_version", "action", "evidence_id", "status", "rows",
         "elapsed_s", "timeout_s", "command", "outputs", "log_path", "log_tail", "error", "worker_slot",
         "family", "tool_name", "raw_files", "log", "notes"}
@@ -127,6 +128,7 @@ def test_detail_values(api, case_root):
     assert d["case_dir"] == str(case_dir.resolve())
     assert d["has_activity_log"] is True
     assert d["brief"] == "Synthetic brief."
+    assert d["evidence_paths"] == ["E001.E01", "E002.csv"]
     steps = get(api, "/api/cases/case-a/steps").body
     hay = next(s for s in steps if s["tool"] == "hayabusa")
     out = hay["outputs"][0]

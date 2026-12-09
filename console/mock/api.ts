@@ -71,6 +71,36 @@ function activityPage(c: FixtureCase, q: URLSearchParams): ActivityPage {
   };
 }
 
+/** The family and parser (source tool) the server stores per event, for the fixture's artifacts. */
+const ARTIFACT_META: Record<string, [string, string]> = {
+  EVTX: ["eventlogs", "ez_evtxecmd"],
+  Hayabusa: ["eventlogs", "hayabusa"],
+  Prefetch: ["execution", "dissect_prefetch"],
+  Registry: ["persistence", "ez_recmd"],
+  MFT: ["filesystem", "ez_mftecmd"],
+  yara: ["malware", "yara_scan"],
+};
+const familyOf = (artifact: string) => ARTIFACT_META[artifact]?.[0] ?? null;
+const parserOf = (artifact: string) => ARTIFACT_META[artifact]?.[1] ?? null;
+
+function facets(c: FixtureCase) {
+  const uniq = (xs: (string | null)[]) => [...new Set(xs.filter((x): x is string => !!x))].sort();
+  return {
+    families: uniq(c.timeline.map((r) => familyOf(r.artifact))),
+    parsers: uniq(c.timeline.map((r) => parserOf(r.artifact))),
+    artifacts: uniq(c.timeline.map((r) => r.artifact)),
+  };
+}
+
+function detectionPage(c: FixtureCase, q: URLSearchParams) {
+  const page = intParam(q.get("page"), 1, 1, Number.MAX_SAFE_INTEGER);
+  const pageSize = intParam(q.get("page_size"), DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE);
+  const parser = q.get("parser");
+  const matching = c.detections.filter((d) => !parser || d.parser === parser);
+  const start = (page - 1) * pageSize;
+  return { rows: matching.slice(start, start + pageSize), page, page_size: pageSize, total: matching.length };
+}
+
 function timelinePage(c: FixtureCase, q: URLSearchParams): TimelinePage {
   const page = intParam(q.get("page"), 1, 1, Number.MAX_SAFE_INTEGER);
   const pageSize = intParam(q.get("page_size"), DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE);
@@ -80,7 +110,13 @@ function timelinePage(c: FixtureCase, q: URLSearchParams): TimelinePage {
   const user = q.get("user");
   const artifact = q.get("artifact");
   const text = (q.get("q") ?? "").toLowerCase();
+  const family = q.get("family");
+  const parser = q.get("parser");
+  const hasTs = !["false", "0", "no", "off"].includes((q.get("has_ts") ?? "").trim().toLowerCase());
   const matching = c.timeline.filter((r) => {
+    if (hasTs && !r.ts_utc) return false;
+    if (family && familyOf(r.artifact) !== family) return false;
+    if (parser && parserOf(r.artifact) !== parser) return false;
     const t = Date.parse(r.ts_utc);
     if (!Number.isNaN(from) && t < from) return false;
     if (!Number.isNaN(to) && t > to) return false;
@@ -164,6 +200,7 @@ export function handleApi(
 ): ApiResult | null {
   const u = new URL(url, "http://mock.local");
   const parts = u.pathname.split("/").filter(Boolean);
+  if (parts[0] === "api" && parts[1] === "keys") return keysApi(method, parts.slice(2), body);
   if (parts[0] !== "api" || parts[1] !== "cases") return null;
   const q = u.searchParams;
 
@@ -189,6 +226,25 @@ export function handleApi(
       if (c.detail.status !== "running") return json(409, { detail: "no run in progress" });
       return json(200, { ok: true });
     }
+    if (rest.length === 1 && rest[0] === "open") {
+      const b = (body ?? {}) as { tool?: unknown; path?: unknown };
+      if (typeof b.tool !== "string" || typeof b.path !== "string") return badRequest("tool and path must be text");
+      if (b.tool !== "TimelineExplorer") return json(403, { detail: `'${b.tool}' is not an allowed GUI tool` });
+      if (!validRelativePath(b.path)) return badRequest("invalid path");
+      // the mock never launches anything: it answers like a machine without the tool
+      return json(409, { detail: "TimelineExplorer is unavailable: not installed (mock server)" });
+    }
+    if (rest.length === 3 && rest[0] === "questions" && rest[2] === "answer") {
+      const qn = c.questions.find((x) => x.id === rest[1]);
+      if (!qn) return notFound("question");
+      const v = (body ?? {}) as { value?: unknown };
+      if (typeof v.value !== "string" || !v.value.trim()) return badRequest("value must be text");
+      const shown = qn.kind === "archive" ? "(password given)" : v.value.trim();
+      qn.status = "answered";
+      qn.answer = shown;
+      c.detail.open_questions = c.questions.filter((x) => x.status === "open").length;
+      return json(200, { ok: true, id: qn.id, kind: qn.kind, answer: shown, status: qn.status });
+    }
     return json(405, { detail: "method not allowed" });
   }
   if (method !== "GET") return json(405, { detail: "method not allowed" });
@@ -213,7 +269,11 @@ export function handleApi(
       return f ? json(200, f) : notFound("finding");
     }
     case "phase-logs": return rest.length === 2 ? phaseLog(c, rest[1], q) : null;
-    case "timeline": return json(200, timelinePage(c, q));
+    case "timeline":
+      if (rest.length === 2 && rest[1] === "facets") return json(200, facets(c));
+      return rest.length === 1 ? json(200, timelinePage(c, q)) : null;
+    case "coverage": return json(200, c.coverage);
+    case "detections": return json(200, detectionPage(c, q));
     case "custody": return json(200, c.custody);
     case "questions": return json(200, c.questions);
     case "files": {
@@ -234,8 +294,32 @@ export function handleApi(
   }
 }
 
+/** Providers the mock pretends models.yaml names; only presence and source are kept, never a value. */
+const mockKeys: Record<string, { present: boolean; source: string | null }> = {
+  anthropic: { present: false, source: null },
+};
+
+function keysApi(method: string, rest: string[], body: unknown): ApiResult {
+  if (rest.length !== 1) return notFound("endpoint");
+  const name = rest[0];
+  if (name === "status") {
+    if (method !== "GET") return json(405, { detail: "method not allowed" });
+    return json(200, { providers: Object.entries(mockKeys).map(([n, s]) => ({ name: n, ...s })) });
+  }
+  if (!Object.prototype.hasOwnProperty.call(mockKeys, name)) return json(404, { detail: "unknown provider (not in models.yaml)" });
+  if (method === "DELETE") {
+    mockKeys[name] = { present: false, source: null };
+    return json(200, { ok: true });
+  }
+  if (method !== "POST") return json(405, { detail: "method not allowed" });
+  const v = (body ?? {}) as { value?: unknown };
+  if (typeof v.value !== "string" || !v.value.trim()) return badRequest('body must be {"value": "<key>"}');
+  mockKeys[name] = { present: true, source: "credential store (mock)" }; // the value itself is dropped
+  return json(200, { ok: true });
+}
+
 function createCase(cases: Record<string, FixtureCase>, body: unknown): ApiResult {
-  const b = (body ?? {}) as { case?: unknown; evidence_paths?: unknown; brief?: unknown };
+  const b = (body ?? {}) as { case?: unknown; evidence_paths?: unknown; brief?: unknown; resume?: unknown };
   if (typeof b.case !== "string" || !CASE_ID_RE.test(b.case) || b.case.includes("..")) {
     return badRequest("invalid case id");
   }
@@ -244,7 +328,11 @@ function createCase(cases: Record<string, FixtureCase>, body: unknown): ApiResul
     return badRequest("evidence_paths must be a non-empty list of paths");
   }
   if (typeof b.brief !== "string") return badRequest("brief must be text");
-  if (Object.prototype.hasOwnProperty.call(cases, b.case)) return json(409, { detail: "case already exists" });
+  if (Object.prototype.hasOwnProperty.call(cases, b.case)) {
+    if (b.resume !== true) return json(409, { detail: "case already exists" });
+    if (cases[b.case].detail.status === "running") return json(409, { detail: "case is busy: a run is in progress" });
+    return json(201, { id: b.case, run_id: null });
+  }
   cases[b.case] = emptyCase(b.case);
   return json(201, { id: b.case, run_id: null });
 }

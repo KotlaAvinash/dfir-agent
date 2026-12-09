@@ -15,6 +15,10 @@ vi.mock("../api/client", () => ({
   getFindings: vi.fn(),
   getTimeline: vi.fn(),
   getPhaseLog: vi.fn(),
+  getCoverage: vi.fn(async () => ({ items: [] })),
+  getTimelineFacets: vi.fn(async () => ({ families: [], parsers: [], artifacts: [] })),
+  getDetections: vi.fn(async () => ({ rows: [], page: 1, page_size: 200, total: 0 })),
+  fileUrl: (id: string, path: string) => `/api/cases/${encodeURIComponent(id)}/files?path=${encodeURIComponent(path)}`,
 }));
 vi.mock("../api/sse", () => ({ subscribeActivity: vi.fn() }));
 

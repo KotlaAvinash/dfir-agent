@@ -12,9 +12,10 @@ import { WorkspaceBar } from "./WorkspaceBar";
 interface Props {
   cases: CaseSummary[];
   onSwitchCase: (id: string) => void;
+  onCaseCreated?: (id: string) => void;
 }
 
-export function Shell({ cases, onSwitchCase }: Props) {
+export function Shell({ cases, onSwitchCase, onCaseCreated }: Props) {
   const { caseId, detail, loadError, reload, activeTab, closeTab } = useCase();
 
   // Ctrl+W closes the active tab (the permanent Live overview is left alone).
@@ -32,7 +33,12 @@ export function Shell({ cases, onSwitchCase }: Props) {
 
   return (
     <div className="app">
-      <Header cases={cases} caseId={caseId} onSwitchCase={onSwitchCase} />
+      <Header cases={cases} caseId={caseId} onSwitchCase={onSwitchCase} onCaseCreated={onCaseCreated} />
+      {detail?.settings_problem && (
+        <div className="banner warn" role="status">
+          Console settings: {detail.settings_problem}
+        </div>
+      )}
       {loadError && (
         <div className="banner bad" role="alert">
           Could not load case {caseId}: {loadError}{" "}

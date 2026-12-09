@@ -29,6 +29,27 @@ export interface PhaseState {
   progress: number;
   /** One-line summary shown on the phase card, e.g. "7/12 steps · 4 tools". */
   info: string;
+  /** Examination only: the numbers behind `info` (server's step_counts, A7). */
+  counts?: StepCounts;
+}
+
+/** The one definition of step counts (server `derive.step_counts`). */
+export interface StepCounts {
+  total: number;
+  /** Any final status: done, partial, failed, skipped, interrupted. */
+  finished: number;
+  /** done or partial. */
+  done: number;
+  running: number;
+}
+
+export type AnalysisState = "ran" | "skipped" | "failed" | "not_started";
+
+/** The run's AI analysis status (A2); never carries a key, only fixed text and redacted errors. */
+export interface AnalysisStatus {
+  state: AnalysisState;
+  reason: string | null;
+  fix: string | null;
 }
 
 export type ActivityKind =
@@ -132,9 +153,15 @@ export interface CaseSummary {
   evidence_count: number;
   finding_count: number;
   event_count: number;
+  /** The latest run's AI analysis status (A2); absent on older servers. */
+  analysis?: AnalysisStatus;
 }
 
 export interface CaseDetail extends CaseSummary {
+  /** Evidence paths the latest run was started with (what Resume posts again). */
+  evidence_paths?: string[];
+  /** Set when the console's settings.yaml could not be loaded (defaults used). */
+  settings_problem?: string | null;
   run_id: string | null;
   /** Every run id of the case, newest first (Plan B). Absent on older servers. */
   runs?: string[];
@@ -223,7 +250,11 @@ export interface EvidenceItem {
   log_score?: number | null;
   members?: string[];
   acquisition_match?: string | { log?: string; verified?: boolean; detail?: string } | null;
+  /** Derived from the item's examination steps (A3); absent on older servers. */
+  processing?: ProcessingStatus;
 }
+
+export type ProcessingStatus = "parsed" | "parsed_with_limitations" | "failed" | "not_started";
 
 export type StepStatus = "queued" | "running" | "done" | "failed" | "skipped" | "interrupted";
 
@@ -246,6 +277,94 @@ export interface Step {
   log_tail: string | null;
   error: string | null;
   worker_slot: number | null;
+  /** Console grouping (eventlogs, execution, ... malware); null = other. Absent on older servers. */
+  family?: string | null;
+  /** Catalog / registry tool name (PECmd, capa, yara); null when the step is not a registry tool. */
+  tool_name?: string | null;
+  /** Case-relative raw output files under 03_parsed/. */
+  raw_files?: string[];
+  /** Case-relative tool log (same as log_path). */
+  log?: string | null;
+  notes?: string[];
+}
+
+export type CoverageState = "parsed" | "no_records" | "not_parsed" | "missing" | "failed" | "engine_dissect";
+
+export interface CoverageArtifact {
+  key: string;
+  family: string;
+  tool: string;
+  engine: string;
+  found: number;
+  parsed_rows: number;
+  step_id: string | null;
+  step_status: string | null;
+  state: CoverageState;
+}
+
+export interface CoverageItem {
+  evidence_id: string;
+  label: string;
+  artifacts: CoverageArtifact[];
+}
+
+export interface Coverage {
+  items: CoverageItem[];
+}
+
+export interface TimelineFacets {
+  families: string[];
+  parsers: string[];
+  artifacts: string[];
+}
+
+export interface Detection {
+  id: number;
+  rule_id: string | null;
+  rule_name: string | null;
+  severity: string | null;
+  mitre: string[];
+  parser: string | null;
+  evidence_id: string | null;
+  event_id: number | null;
+  ts: string | null;
+  object_path: string | null;
+  message: string | null;
+  raw_ref?: string | null;
+  /** The matched file's sha256 (from a yara_scan raw_ref), else null. */
+  file_sha256?: string | null;
+}
+
+export interface DetectionParams {
+  parser?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export interface DetectionPage {
+  rows: Detection[];
+  page: number;
+  page_size: number;
+  total: number;
+}
+
+export interface AnswerResponse {
+  ok: boolean;
+  id: string;
+  kind: string;
+  answer: string | null;
+  status: string;
+}
+
+export interface KeyProviderStatus {
+  name: string;
+  present: boolean;
+  /** Where the key comes from (credential store, environment ...); never any part of the key. */
+  source: string | null;
+}
+
+export interface KeyStatus {
+  providers: KeyProviderStatus[];
 }
 
 export type AgentStatus = "queued" | "running" | "done" | "failed" | "stopped";
@@ -345,6 +464,11 @@ export interface TimelineParams {
   user?: string;
   artifact?: string;
   q?: string;
+  family?: string;
+  /** Source tool (events.parser). */
+  parser?: string;
+  /** True (the server's default) hides events without a timestamp (A6). */
+  has_ts?: boolean;
   page?: number;
   page_size?: number;
 }

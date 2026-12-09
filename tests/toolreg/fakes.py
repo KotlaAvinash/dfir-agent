@@ -6,11 +6,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import ssl
 import sys
 import zipfile
 from email.message import Message
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import yaml
 
@@ -139,6 +140,63 @@ class FakeOpener:
 
 def not_modified(req):
     raise HTTPError(req.full_url, 304, "Not Modified", Message(), None)
+
+
+SSL_TEXT = "certificate verify failed: unable to get issuer certificate"
+
+
+def ssl_opener(wrapped: bool = True, *, ok_routes: dict | None = None):
+    """An opener whose requests fail TLS verification the way OpenSSL does when an intermediate
+    certificate is missing (a URLError wrapping SSLCertVerificationError, or the bare error).
+    URLs in `ok_routes` are served normally."""
+    calls = []
+    ok = FakeOpener(ok_routes or {})
+
+    def opener(req, timeout=None):
+        calls.append(req)
+        if req.full_url in ok.routes:
+            return ok(req, timeout)
+        err = ssl.SSLCertVerificationError(1, SSL_TEXT)
+        raise URLError(err) if wrapped else err
+    opener.calls = calls
+    return opener
+
+
+class CurlDone:
+    def __init__(self, returncode=0, stdout="200", stderr=""):
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+class FakeCurl:
+    """A stand-in for subprocess.run of Windows curl: records argv, writes the body to `-o` and
+    the header blocks to `-D`, prints the status code (--write-out)."""
+
+    def __init__(self, body: bytes | None = b"PK zip bytes", code: str = "200", headers: str | None = None,
+                 returncode: int = 0, stderr: str = ""):
+        self.body, self.code, self.returncode, self.stderr = body, code, returncode, stderr
+        self.headers = headers if headers is not None else (
+            "HTTP/1.1 302 Found\r\nLocation: https://cdn.example/x\r\nETag: \"redirect\"\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\netag: \"final-tag\"\r\n\r\n")
+        self.calls = []
+
+    def __call__(self, argv, **kw):
+        self.calls.append((list(argv), kw))
+        if self.returncode == 0:
+            if self.body is not None:
+                Path(argv[argv.index("-o") + 1]).write_bytes(self.body)
+            Path(argv[argv.index("-D") + 1]).write_text(self.headers, encoding="utf-8")
+        return CurlDone(self.returncode, self.code if self.returncode == 0 else "000", self.stderr)
+
+
+def fake_windows_curl(tmp_path: Path, monkeypatch) -> Path:
+    """A fake %SystemRoot% (with a space) holding System32\\curl.exe, with Windows behaviour on."""
+    from dfir.toolreg import fetch as fetch_mod
+    sysroot = tmp_path / "Win Root"
+    (sysroot / "System32").mkdir(parents=True, exist_ok=True)
+    (sysroot / "System32" / "curl.exe").write_bytes(b"MZ fake curl")
+    monkeypatch.setenv("SystemRoot", str(sysroot))
+    monkeypatch.setattr(fetch_mod, "_on_windows", lambda: True)
+    return sysroot / "System32" / "curl.exe"
 
 
 def valid_verifier(signer: str = "ZimTech LLC", version: str = "2026.11.0.0"):

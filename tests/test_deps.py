@@ -82,6 +82,50 @@ def _zip(names):
     return buf.getvalue()
 
 
+def test_download_release_asset_falls_back_to_windows_curl_on_tls_verify_failure(tmp_path, monkeypatch):
+    """GitHub's asset CDN fails OpenSSL verification on some Windows machines (missing
+    intermediate); the shared fetch helper retries with Windows curl (Schannel)."""
+    import ssl
+    import urllib.error
+    from types import SimpleNamespace
+
+    from dfir.toolreg import fetch as fetch_mod
+    api = "https://api.github.com/repos/o/r/releases/tags/v1"
+    asset_url = "https://github.com/o/r/releases/download/v1/tool-win-x64.zip"
+    release = {"assets": [{"name": "tool-win-x64.zip", "browser_download_url": asset_url}]}
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.close()
+
+    def opener(req, timeout=None):
+        if req.full_url == api:
+            return Resp(json.dumps(release).encode())
+        raise urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed"))
+
+    sysroot = tmp_path / "Win Root"
+    (sysroot / "System32").mkdir(parents=True)
+    (sysroot / "System32" / "curl.exe").write_bytes(b"MZ")
+    monkeypatch.setenv("SystemRoot", str(sysroot))
+    monkeypatch.setattr(fetch_mod, "_on_windows", lambda: True)
+    calls = []
+
+    def runner(argv, **kw):
+        calls.append(argv)
+        Path(argv[argv.index("-o") + 1]).write_bytes(b"PK asset")
+        Path(argv[argv.index("-D") + 1]).write_text("HTTP/1.1 200 OK\r\n\r\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="200", stderr="")
+
+    monkeypatch.setattr(fetch_mod, "_default_runner", runner)
+    out = deps.download_release_asset("o/r", r"win-x64\.zip$", tmp_path / "dl dir", opener=opener, tag="v1")
+    assert out == tmp_path / "dl dir" / "tool-win-x64.zip" and out.read_bytes() == b"PK asset"
+    assert len(calls) == 1 and calls[0][0] == str(sysroot / "System32" / "curl.exe") and calls[0][-1] == asset_url
+    assert sorted(p.name for p in (tmp_path / "dl dir").iterdir()) == ["tool-win-x64.zip"]
+
+
 def test_download_release_asset_renames_exe(tmp_path, monkeypatch):
     z = _zip(["hayabusa-4.5.1-win-x64.exe", "rules/a.yml", "config/c.txt"])
     _pin(monkeypatch, z)

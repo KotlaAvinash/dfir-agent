@@ -33,10 +33,10 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.error import HTTPError
 
 from dfir.activity import describe_file
 from dfir.toolreg import status as _status
+from dfir.toolreg.fetch import FetchError, fetch
 from dfir.toolreg.proc import ToolRun, run_tool
 from dfir.toolreg.registry import ToolEntry, _plain, load_registry, tools_root
 from dfir.toolreg.status import (LOCK_NAME, LOCK_SCHEMA, file_sha256, find_exe, load_lock, lock_entry,
@@ -45,7 +45,6 @@ from dfir.toolreg.status import (LOCK_NAME, LOCK_SCHEMA, file_sha256, find_exe, 
 __all__ = ["Signature", "InstallResult", "ToolRun", "authenticode", "install_tool", "install_all",
            "adopt_existing", "record_hayabusa", "record_pip", "sync_maps", "write_lock_section", "main"]
 
-USER_AGENT = "dfir-install"
 HTTP_TIMEOUT_S = 60          # per request (connect / read)
 MAX_DOWNLOAD_BYTES = 2 << 30
 MAX_TOTAL_BYTES = 2 << 30    # uncompressed archive content
@@ -353,8 +352,17 @@ def _present(entry: ToolEntry, dest: Path, prev: dict | None) -> bool:
 
 # --- fetch, extract, swap ---------------------------------------------------------------------
 
-def _fetch(entry: ToolEntry, root: Path, offline_dir: Path | None, opener, etag: str | None):
-    """(archive path, source, etag, downloaded); archive None means HTTP 304 (not modified)."""
+@dataclass
+class _Fetched:
+    archive: Path | None     # None: HTTP 304, not modified
+    source: str              # url | local
+    etag: str | None
+    downloaded: bool         # True when the archive is our own cached download (deleted on reject)
+    transport: str | None    # urllib | curl (None for an offline archive)
+    note: str = ""
+
+
+def _fetch(entry: ToolEntry, root: Path, offline_dir: Path | None, opener, etag: str | None) -> _Fetched:
     want = entry.source.offline_name or ""
     if offline_dir is not None:
         offline_dir = Path(offline_dir)
@@ -364,45 +372,18 @@ def _fetch(entry: ToolEntry, root: Path, offline_dir: Path | None, opener, etag:
                         if p.name.lower() == want.lower() and p.is_file()), None)
         if hit is None:
             raise _Failed(f"archive {want} not in {offline_dir}")
-        return hit, "local", None, False
+        return _Fetched(hit, "local", None, False, None)
     url = entry.archive_url()
     if not url:
         raise _Failed("no download URL in the registry entry")
-    headers = {"User-Agent": USER_AGENT}
-    if etag:
-        headers["If-None-Match"] = etag
-    cache = root / ".cache" / entry.name
-    cache.mkdir(parents=True, exist_ok=True)
-    out = cache / want
-    part = cache / f"{want}.{_token()}.part"
     try:
-        with opener(urllib.request.Request(url, headers=headers), timeout=HTTP_TIMEOUT_S) as resp:
-            if getattr(resp, "status", 200) == 304:
-                return None, "url", etag, False
-            new_etag = resp.headers.get("ETag") if getattr(resp, "headers", None) is not None else None
-            size = 0
-            with part.open("wb") as fh:
-                while True:
-                    chunk = resp.read(1 << 20)
-                    if not chunk:
-                        break
-                    size += len(chunk)
-                    if size > MAX_DOWNLOAD_BYTES:
-                        raise _Rejected(f"download of {url} is larger than {MAX_DOWNLOAD_BYTES} bytes")
-                    fh.write(chunk)
-    except HTTPError as e:
-        part.unlink(missing_ok=True)
-        if e.code == 304:
-            return None, "url", etag, False
-        raise _Failed(f"download {url}: HTTP {e.code} {e.reason}") from None
-    except BaseException:
-        part.unlink(missing_ok=True)
-        raise
-    try:
-        _replace(part, out)
-    finally:
-        part.unlink(missing_ok=True)
-    return out, "url", new_etag, True
+        got = fetch(url, root / ".cache" / entry.name / want, opener=opener, etag=etag,
+                    timeout=HTTP_TIMEOUT_S, max_bytes=MAX_DOWNLOAD_BYTES)
+    except FetchError as e:
+        raise (_Rejected(str(e)) if e.too_large else _Failed(str(e))) from None
+    if got.status == 304:
+        return _Fetched(None, "url", got.etag or etag, False, got.transport, got.note)
+    return _Fetched(got.path, "url", got.etag, True, got.transport, got.note)
 
 
 def _member_parts(name: str) -> list[str] | None:
@@ -588,9 +569,12 @@ def _install_archive(entry: ToolEntry, root: Path, staging: Path, offline_dir, o
         return InstallResult(name, True, "unchanged",
                              f"{prev.get('version') or entry.version or ''} already installed (pinned sha256)")
     etag = prev.get("etag") if (present and entry.authenticode and prev) else None
-    archive, source, new_etag, downloaded = _fetch(entry, root, offline_dir, opener, etag)
+    got = _fetch(entry, root, offline_dir, opener, etag)
+    archive, source, new_etag, downloaded = got.archive, got.source, got.etag, got.downloaded
+    via = "; via Windows curl (Python TLS verification failed)" if got.transport == "curl" else ""
     if archive is None:
-        return InstallResult(name, True, "unchanged", f"{prev.get('version') or ''} not modified (ETag)".strip())
+        return InstallResult(name, True, "unchanged",
+                             f"{prev.get('version') or ''} not modified (ETag){via}".strip())
     try:
         sha, md5 = _hashes(archive)
         if entry.source.sha256 and sha != entry.source.sha256:
@@ -637,7 +621,7 @@ def _install_archive(entry: ToolEntry, root: Path, staging: Path, offline_dir, o
     record = {
         "name": name, "kind": entry.kind, "version": version,
         "source": source, "url": entry.archive_url(), "etag": new_etag if source == "url" else None,
-        "archive": archive.name, "archive_sha256": sha, "archive_md5": md5,
+        "transport": got.transport, "archive": archive.name, "archive_sha256": sha, "archive_md5": md5,
         "path": entry.install.dir, "exe": exe_rel, "exe_sha256": exe_sha, "exe_md5": exe_md5,
         "verified_by": verified_by, "signature": sig.status if sig is not None else None,
         "runtime": runtime, "runs": runs, "runs_detail": runs_detail,
@@ -659,7 +643,7 @@ def _install_archive(entry: ToolEntry, root: Path, staging: Path, offline_dir, o
         detail += f"; {rules_count} rule file(s)"
     if runs is False:
         detail += f"; does not run: {runs_detail}"
-    return InstallResult(name, True, "updated" if prev else "installed", detail)
+    return InstallResult(name, True, "updated" if prev else "installed", detail + via)
 
 
 def install_tool(entry: ToolEntry, root: Path, *, offline_dir: Path | None = None,

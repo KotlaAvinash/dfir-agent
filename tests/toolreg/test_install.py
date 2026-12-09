@@ -16,9 +16,9 @@ from dfir.toolreg import status
 from dfir.toolreg.install import InstallResult, Signature, adopt_existing, install_all, install_tool
 from dfir.toolreg.registry import load_registry
 
-from .fakes import (EZ_SIGNERS, FakeOpener, FakeResponse, ez_entry, fake_builtin_registry, md5,
-                    not_modified, pinned_entry, read_lock, runs_prober, settings_for, sha256, spaced,
-                    valid_verifier, write_lock, write_zip)
+from .fakes import (EZ_SIGNERS, SSL_TEXT, FakeCurl, FakeOpener, FakeResponse, ez_entry, fake_builtin_registry,
+                    fake_windows_curl, make_zip, md5, not_modified, pinned_entry, read_lock, runs_prober,
+                    settings_for, sha256, spaced, ssl_opener, valid_verifier, write_lock, write_zip)
 
 PECMD_EXE = b"MZ fake PECmd bytes"
 
@@ -224,6 +224,7 @@ def test_download_url_headers_and_etag(d):
     assert opener.requests[0].get_header("If-none-match") is None
     e = read_lock(root)["tools"]["PECmd"]
     assert e["etag"] == '"abc123"' and e["source"] == "url" and e["url"] == ez_url
+    assert e["transport"] == "urllib"
     assert (root / ".cache" / "PECmd" / "PECmd.zip").read_bytes() == zip_bytes
 
     opener.routes[ez_url] = not_modified
@@ -234,6 +235,39 @@ def test_download_url_headers_and_etag(d):
     opener.routes[ez_url] = FakeResponse(b"", status=304)
     assert install_tool(pecmd, root, opener=opener, verifier=valid_verifier(),
                         prober=runs_prober()).action == "unchanged"
+
+
+def test_install_falls_back_to_curl_on_tls_verify_failure(d, tmp_path, monkeypatch):
+    from dfir.toolreg import fetch as fetch_mod
+    curl_exe = fake_windows_curl(tmp_path, monkeypatch)
+    data = make_zip({"capa.exe": b"MZ capa"})
+    entry = pinned_entry("capa", sha256(data), exe="capa.exe", version="10.0.0")
+    curl = FakeCurl(body=data)
+    monkeypatch.setattr(fetch_mod, "_default_runner", curl)
+    root = d / "root"
+    res = install_tool(entry, root, opener=ssl_opener(), verifier=valid_verifier(), prober=runs_prober())
+    assert (res.ok, res.action) == (True, "installed"), res.detail
+    assert "via Windows curl" in res.detail
+    assert curl.calls[0][0][0] == str(curl_exe) and curl.calls[0][0][-1] == entry.archive_url()
+    e = read_lock(root)["tools"]["capa"]
+    assert e["transport"] == "curl" and e["archive_sha256"] == sha256(data) and e["source"] == "url"
+    # the pinned hash still decides: curl bytes that do not match are rejected
+    bad = pinned_entry("floss", "0" * 64, exe="floss.exe")
+    monkeypatch.setattr(fetch_mod, "_default_runner", FakeCurl(body=make_zip({"floss.exe": b"MZ"})))
+    res = install_tool(bad, root, opener=ssl_opener(), verifier=valid_verifier(), prober=runs_prober())
+    assert res.action == "rejected" and "sha256 mismatch" in res.detail
+
+
+def test_install_curl_also_fails_is_a_clear_failure(d, tmp_path, monkeypatch):
+    from dfir.toolreg import fetch as fetch_mod
+    fake_windows_curl(tmp_path, monkeypatch)
+    monkeypatch.setattr(fetch_mod, "_default_runner",
+                        FakeCurl(returncode=60, stderr="curl: (60) SSL certificate problem"))
+    res = install_tool(ez_entry("PECmd"), d / "root", opener=ssl_opener(), verifier=valid_verifier(),
+                       prober=runs_prober())
+    assert (res.ok, res.action) == (False, "failed")
+    assert SSL_TEXT in res.detail and "exit 60" in res.detail and "-Offline" in res.detail
+    assert "certificate store" in res.detail
 
 
 def test_install_tool_never_raises(d):

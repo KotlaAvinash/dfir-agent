@@ -98,26 +98,28 @@ def fix_missing(settings: Settings, deps: list[Dependency] | None = None, *,
 
 # ---------------------------------------------------------------- downloads
 
-def _open(opener, url: str):
-    req = urllib.request.Request(url, headers={"User-Agent": "dfir-install"})
-    return opener(req, timeout=HTTP_TIMEOUT_S)
-
-
 def download_release_asset(repo: str, asset_pattern: str, dest: Path,
                            opener=urllib.request.urlopen, tag: str | None = None) -> Path:
-    """Download the asset matching regex `asset_pattern` of release `tag` (latest if None) into `dest`."""
+    """Download the asset matching regex `asset_pattern` of release `tag` (latest if None) into `dest`.
+    Both requests go through dfir.toolreg.fetch (urllib, then Windows curl on a TLS verification
+    failure); a failure raises FetchError, a RuntimeError."""
+    from dfir.toolreg.fetch import fetch
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     which = f"tags/{tag}" if tag else "latest"
-    with _open(opener, f"https://api.github.com/repos/{repo}/releases/{which}") as resp:
-        release = json.loads(resp.read().decode("utf-8"))
+    meta = dest / f".release-{os.getpid()}-{id(dest):x}.json"
+    try:
+        fetch(f"https://api.github.com/repos/{repo}/releases/{which}", meta, opener=opener,
+              timeout=HTTP_TIMEOUT_S)
+        release = json.loads(meta.read_text(encoding="utf-8"))
+    finally:
+        meta.unlink(missing_ok=True)
     pat = re.compile(asset_pattern)
     asset = next((a for a in release.get("assets", []) if pat.search(a["name"])), None)
     if asset is None:
         raise RuntimeError(f"no asset matching {asset_pattern!r} in release {tag or 'latest'} of {repo}")
     out = dest / Path(asset["name"]).name
-    with _open(opener, asset["browser_download_url"]) as resp:
-        out.write_bytes(resp.read())
+    fetch(asset["browser_download_url"], out, opener=opener, timeout=HTTP_TIMEOUT_S)
     return out
 
 

@@ -97,7 +97,7 @@ def test_steps_shape(case_root):
     assert reused["tool"] == "evtx" and reused["log_path"] is None and reused["log_tail"] is None
     assert [s["action_id"] for s in got] == sorted(s["action_id"] for s in got)
     assert set(hay) == {"step_id", "action_id", "tool", "tool_version", "action", "evidence_id", "status",
-                        "rows", "elapsed_s", "timeout_s", "command", "outputs", "log_path", "log_tail",
+                        "rows", "engine", "elapsed_s", "timeout_s", "command", "outputs", "log_path", "log_tail",
                         "error", "worker_slot", "family", "tool_name", "raw_files", "log", "notes"}
     assert hay["raw_files"] == ["03_parsed/E001/hayabusa.csv"] and hay["log"] == hay["log_path"]
 

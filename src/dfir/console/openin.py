@@ -16,6 +16,12 @@ from dfir.eztools.catalog import gui_tools
 from dfir.toolreg.status import tool_status
 
 
+# GUI tools that render documents never open files from these folders: they hold the attacker's
+# files (images, extracted documents), and rendering one would execute its active content on the
+# analyst's machine. Analysis outputs (03_parsed, 04_detections, 06_analysis, 07_report) are fine.
+_NOT_FROM = {"ezviewer": ("01_evidence", "02_extracted")}
+
+
 class OpenError(Exception):
     def __init__(self, status: int, detail: str):
         super().__init__(detail)
@@ -58,6 +64,13 @@ def open_in(case_dir: Path, tool, rel, settings, launcher=_popen) -> None:
         raise OpenError(403 if _excluded(reason) else 400, reason) from None
     if not target.is_file():
         raise OpenError(400, "the path is not a file")
+    try:
+        top = target.resolve().relative_to(Path(case_dir).resolve()).parts[0].casefold()
+    except (ValueError, IndexError, OSError):
+        top = ""
+    if top in {x.casefold() for x in _NOT_FROM.get(tool.casefold(), ())}:
+        raise OpenError(403, f"{tool} only opens analysis outputs, not files under {top}: "
+                             f"an attacker's document would be rendered on this machine")
     name = target.name.lower()
     if not any(fnmatch.fnmatchcase(name, pat.lower()) for pat in gui.gui_opens):
         raise OpenError(403, f"{tool} does not open {target.suffix or 'this'} files")

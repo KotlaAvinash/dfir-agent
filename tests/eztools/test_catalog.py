@@ -29,7 +29,9 @@ def test_every_cli_step_tool_has_unique_step_and_keys():
     assert TOOLS["MFTECmd"].inputs == ("$MFT", "$Extend/$J")
     assert ENGINE_KEYS["mft"] == ("MFTECmd", ("mft",), ("mft.records",))
     assert ENGINE_KEYS["registry"] == ("RECmd", ("runkeys", "services", "userassist", "bam", "mru"),
-                                       ("runkeys", "services", "userassist", "bam"))
+                                       ("runkeys", "services", "userassist", "bam", "mru.opensave",
+                                        "mru.lastvisited", "mru.recentdocs", "mru.run", "mru.acmru",
+                                        "mru.mstsc", "mru.networkdrive", "mru.msoffice"))
     assert ENGINE_KEYS["sru"][2] == ("sru.application", "sru.network_data", "sru.network_connectivity")
     assert ENGINE_KEYS["jumplist"] == ("JLECmd", ("jumplist",), ())
     assert TOOLS["EvtxECmd"].data_dirs == ("Maps",) and TOOLS["SQLECmd"].data_dirs == ("Maps",)

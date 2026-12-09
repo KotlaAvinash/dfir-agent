@@ -387,3 +387,25 @@ class FakeEvtxParse:
 
         evtx_files.Evtx = _Fake
         return evtx_files.EvtxFiles().run(item, ctx)
+
+
+from dfir.parsers.extract_triage import ExtractTriage  # noqa: E402
+
+
+@register
+class FakeExtract(ExtractTriage):
+    """The real extraction's resume_key and ``targets_setting``, a body that only counts."""
+    name = "fake_extract"
+
+    def run(self, item, ctx):
+        return StepOutput("done", None, {}, ["extracted"])
+
+
+@register
+class FollowParser:
+    """Like an EZ step: reads what the step it needs wrote."""
+    name = "follow_parser"
+    follows_inputs = True
+
+    def run(self, item, ctx):
+        return StepOutput("done", None, {}, ["followed"])

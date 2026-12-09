@@ -404,7 +404,13 @@ class EzStep:
         ez_keys = [k for k in wanted if engine_for(k, ctx.settings) == "ez"]
         if not any(ENGINE_KEYS[k][2] for k in ez_keys):
             return out
-        fb = self._fallback(item, ctx, wanted, host, f"{self.tool} failed with no rows", False, raw_dir,
+        deadline = self.__dict__.get("_deadline")
+        if (deadline is not None and any("timed out" in n for n in out.notes)
+                and deadline - time.monotonic() < _MIN_INVOCATION_S):
+            out.notes = [*out.notes, f"{self.tool} timed out and the step's tool time budget is used up: "
+                                     f"the Dissect fallback was not run"]
+            return out
+        fb =self._fallback(item, ctx, wanted, host, f"{self.tool} failed with no rows", False, raw_dir,
                             out.tool_version)
         rows = _rows_written(fb)
         keep = [o for o in out.outputs if Path(o.path).name != "rows.jsonl"]
@@ -414,6 +420,43 @@ class EzStep:
         fb.artifacts = {**fb.artifacts, "ez_command": list(out.command)}
         fb.log_file = out.log_file
         return fb
+
+    def uncovered_keys(self, invs: list[Invocation], ctx: StepContext) -> list[str]:
+        """Wanted ``ez`` keys no invocation covers although the tool ran (default: none). MFTECmd:
+        the key of a file kind the extraction lacks."""
+        return []
+
+    def _dissect_gap(self, item, ctx: StepContext, keys: list[str], host: str,
+                     out) -> tuple[int, list[str], bool, list]:
+        """The Dissect plugins of ``keys`` run in-process, their rows written to the open rows file
+        ``out``. Returns (rows, notes, nothing_parsed, declared log outputs)."""
+        plugins = [p for k in keys for p in ENGINE_KEYS[k][2]]
+        no_plugin = [k for k in keys if not ENGINE_KEYS[k][2]]
+        names = ", ".join(keys)
+        notes = [f"{self.tool} had no input for {names}"
+                 + (f"; parsed with Dissect plugins {', '.join(plugins)} instead" if plugins else "")]
+        notes += [f"Dissect has no {k} plugin: {_HUMAN.get(k, k)} not parsed" for k in no_plugin]
+        if not plugins:
+            return 0, notes, True, []
+        holder: list = []
+        total = 0
+        try:
+            target, dhost, failure = dw._open_windows(item, holder, self._dissect_command(item, plugins))
+            if failure is not None:
+                return 0, [*notes, *failure.notes, f"Dissect could not open the image for {names}"], True, []
+            plugin_log = ctx.work_dir / "dissect.log"
+            with plugin_log.open("w", encoding="utf-8", errors="replace", newline="\n") as plog:
+                total, states, pnotes = dw._run_plugins(target, plugins, item.evidence_id, host or dhost or "",
+                                                        out, plog)
+            _status, pnotes = dw.plugins_status(total, states, plugins, pnotes)
+            out.flush()
+            if not total:
+                pnotes = [*pnotes, f"Dissect found no {names} records either: not parsed"]
+            return total, [*notes, *pnotes], not total, [declare_file(plugin_log, "text")]
+        except Exception as e:  # noqa: BLE001 - a limitation, never an abort
+            return total, [*notes, f"Dissect fallback for {names} failed: {type(e).__name__}: {e}"], not total, []
+        finally:
+            dw._close_all(holder)
 
     def _map_into(self, path: Path, rel: str, item, host: str, out, notes: list[str],
                   clock: list[float]) -> tuple[int, int]:
@@ -444,6 +487,7 @@ class EzStep:
         total = ctx.timeout_s or ctx.settings.step_timeout_s or 7200
         budget = max(_MIN_TIMEOUT_S, total - _MARGIN_S)  # the tools' share of the step timeout
         deadline = time.monotonic() + budget
+        self.__dict__["_deadline"] = deadline
         rows_file = ctx.work_dir / "rows.jsonl"
         notes: list[str] = []
         outputs = []
@@ -534,6 +578,19 @@ class EzStep:
                                  f"log tail: {_tail(log, offset)}")
                 if hook_failed and failed == failed_before:
                     failed += 1  # the hook's note says why (a limitation)
+            # wanted ez keys that got no invocation (MFTECmd: $MFT without $J, or the reverse): the
+            # Dissect plugins of those keys run here, into the same rows file
+            gap_missing = False
+            try:
+                gap = self.uncovered_keys(invs, ctx)
+            except Exception:  # noqa: BLE001 - a hook must never fail the step
+                gap = []
+            if gap:
+                g_rows, g_notes, g_empty, g_logs = self._dissect_gap(item, ctx, gap, host, out)
+                n_rows += g_rows
+                notes.extend(g_notes)
+                gap_missing = g_empty
+                outputs.extend(g_logs)
         # an invocation that exited 0 without a CSV found nothing to parse (not a failure)
         if failed:
             status = "partial" if n_rows else "failed"
@@ -543,6 +600,8 @@ class EzStep:
                 note = self.no_data_note(outputs)
                 if note:
                     notes.append(note)
+            if gap_missing:
+                status = "partial"  # an artifact nobody parsed (see the note)
         if len(invs) > 1:
             notes.append(f"{len(invs)} {self.tool} invocations; the command shown is the first")
         return StepOutput(status, rows_file, {"host": host, "raw_dir": str(raw_dir), "engine": self.engine}, notes,

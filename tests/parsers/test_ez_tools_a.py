@@ -4,6 +4,7 @@ Every path lives under ``tmp_path / "case dir"`` (spaces)."""
 from __future__ import annotations
 
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/: eztools.*, toolreg.fakes
 
 from eztools.steps_env import FIXTURES, env  # noqa: E402,F401  (env: the pytest fixture)
-from eztools.steps_env import FakeTarget as _FakeTarget  # noqa: E402
+from eztools.steps_env import FakeTarget as _FakeTarget
+from eztools.steps_env import _Rec  # noqa: E402
 from eztools.steps_env import argvs as _argvs  # noqa: E402
 from eztools.steps_env import header as _header  # noqa: E402
 from eztools.steps_env import invocations as _invocations  # noqa: E402
@@ -206,6 +208,36 @@ def test_mftecmd_no_wanted_key_skips(env):
     assert out.status == "done" and out.rows_file is None and _argvs(env) == []
 
 
+@pytest.mark.parametrize("files,ran,gap", [({"C/$MFT": b"FILE0 synthetic"}, "mft.csv", "usnjrnl"),
+                                           ({"C/$Extend/$J": b"\0" * 16}, "usnjrnl.csv", "mft")])
+def test_mftecmd_one_file_kind_runs_dissect_for_the_other_key(env, monkeypatch, files, ran, gap):
+    class _Kw(_FakeTarget):
+        def get_function(self, name):
+            return object(), lambda **kw: iter([_Rec({"ts": datetime(2024, 1, 1), "name": name})])
+
+    monkeypatch.setattr(dw, "Target", _Kw)
+    item, ctx, _cmd = env("MFTECmd", files)
+    out = EzMFTECmd().run(item, ctx)
+    assert out.status == "done", out.notes
+    assert [a[a.index("--csvf") + 1] for a in _argvs(env)] == [ran]
+    assert any(n.startswith(f"MFTECmd had no input for {gap}; parsed with Dissect plugins") for n in out.notes)
+    assert len(_FakeTarget.opened) == 1
+    assert _rows(out)[-1]["ts_utc"].startswith("2024-01-01")  # the fallback's row follows the tool's
+
+
+def test_mftecmd_one_file_kind_and_empty_fallback_is_partial(env, monkeypatch):
+    class _Empty(_FakeTarget):
+        def get_function(self, name):
+            return object(), lambda: iter([])
+
+    monkeypatch.setattr(dw, "Target", _Empty)
+    item, ctx, _cmd = env("MFTECmd", {"C/$MFT": b"FILE0 synthetic"})
+    out = EzMFTECmd().run(item, ctx)
+    assert out.status == "partial", out.notes
+    assert any("found no usnjrnl records either" in n for n in out.notes)
+    assert {r["artifact"] for r in _rows(out)} == {"mft"}
+
+
 # ---- AmcacheParser ----------------------------------------------------------------------------
 
 _AMCACHE = {"C/Windows/AppCompat/Programs/Amcache.hve": b"regf synthetic"}
@@ -388,9 +420,12 @@ def test_recmd_missing_batch_falls_back_to_dissect(env):
     out = EzRECmd().run(item, ctx)
     assert out.status == "partial", out.notes
     assert out.notes[0].startswith("RECmd batch Missing.reb not found in BatchExamples")
-    assert out.notes[0].endswith("; parsed with Dissect plugins runkeys, services, userassist, bam instead")
+    assert out.notes[0].endswith("; parsed with Dissect plugins runkeys, services, userassist, bam, "
+                                       "mru.opensave, mru.lastvisited, mru.recentdocs, mru.run, mru.acmru, mru.mstsc, "
+                                       "mru.networkdrive, mru.msoffice instead")
     assert _argvs(env) == [] and len(_FakeTarget.opened) == 1  # RECmd never ran; Dissect did
-    assert [r["artifact"] for r in _rows(out)] == ["runkeys", "services", "userassist", "bam"]
+    assert [r["artifact"] for r in _rows(out)] == ["runkeys", "services", "userassist", "bam", "mru.opensave", "mru.lastvisited",
+                                                "mru.recentdocs", "mru.run", "mru.acmru", "mru.mstsc", "mru.networkdrive", "mru.msoffice"]
     assert out.artifacts["engine"] == "dissect-fallback" and out.artifacts["missing_batch"] == "Missing.reb"
     assert not stale.exists() and not (raw / "recmd.csv").exists()  # the stale CSVs are gone
 
@@ -416,6 +451,17 @@ def test_recmd_missing_batch_only_matters_when_recmd_runs(env):
     ctx.settings.tools_dir = ctx.settings.tools_dir.parent / "nowhere"
     out = EzRECmd().run(item, ctx)
     assert out.artifacts["engine"] == "dissect-fallback"
+
+
+def test_recmd_unavailable_falls_back_to_the_mru_plugins_too(env):
+    item, ctx, _cmd = env("RECmd", _HIVES, installed=False)
+    tstatus.clear_caches()
+    ctx.settings.tools_dir = ctx.settings.tools_dir.parent / "nowhere"
+    out = EzRECmd().run(item, ctx)
+    assert out.artifacts["engine"] == "dissect-fallback"
+    got = {r["artifact"] for r in _rows(out)}
+    assert {"mru.opensave", "mru.lastvisited", "mru.recentdocs", "mru.run", "mru.acmru", "mru.mstsc",
+            "mru.networkdrive", "mru.msoffice"} <= got
 
 
 # ---- playbook and engine hand-over ------------------------------------------------------------

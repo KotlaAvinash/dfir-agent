@@ -256,6 +256,23 @@ def test_deadline_skips_remaining_invocations_and_keeps_rows(env, monkeypatch):
             "was used up") in out.notes
 
 
+def test_timeout_with_no_time_left_skips_the_dissect_fallback(env, monkeypatch):
+    from dfir.toolreg.proc import ToolRun
+    monkeypatch.setattr(ez_step, "run_tool", lambda *a, **k: ToolRun(None, True, 0.1, "timed out after 60s"))
+    item, ctx, _cmd, _pre = env("ok")
+    with monkeypatch.context() as m:  # what is left of the tools' budget is below the minimum
+        m.setattr(ez_step, "_MIN_INVOCATION_S", 10**6)
+        out = EzPECmd().run(item, ctx)
+    assert out.status == "failed" and _FakeTarget.opened == []
+    assert any(n.startswith("PECmd timed out after") for n in out.notes)
+    assert out.notes[-1] == ("PECmd timed out and the step's tool time budget is used up: "
+                             "the Dissect fallback was not run")
+    # time left: the fallback runs as before
+    out = EzPECmd().run(item, ctx)
+    assert out.artifacts["engine"] == "dissect-fallback" and out.status == "partial"
+    assert len(_FakeTarget.opened) == 1
+
+
 def test_pecmd_object_path_is_the_path_in_the_image(env, tmp_path):
     # Ruling A: SourceFilename is the host path of the copy; object_path is the in-image path
     item, ctx, _cmd, pre = env("ok")

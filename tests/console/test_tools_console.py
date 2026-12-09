@@ -196,6 +196,20 @@ def test_coverage_skipped_step_with_input_is_not_parsed(case_root, tmp_path):
     assert arts["evtx"]["state"] == "not_parsed"
 
 
+def test_coverage_state_missing_input_and_fallback_engine():
+    # a step's rows belong to its other key when this key has no input in the extraction
+    done = {"status": "done", "rows": 5, "engine": "ez"}
+    assert coverage_mod._state("ez", 0, done) == "missing"
+    assert coverage_mod._state("ez", 2, done) == "parsed"
+    # the whole step ran as the Dissect fallback: its rows count, and the row shows that engine
+    fb = {"status": "partial", "rows": 3, "engine": "dissect-fallback"}
+    assert coverage_mod._state("ez", 0, fb) == "parsed"
+    row = coverage_mod._row("prefetch", "execution", "PECmd", "ez", 1, "ez_pecmd", fb)
+    assert row["engine"] == "dissect-fallback" and row["state"] == "parsed"
+    assert coverage_mod._row("prefetch", "execution", "PECmd", "ez", 1, "ez_pecmd", done)["engine"] == "ez"
+    assert coverage_mod._row("sru", "execution", "X", "dissect", 1, "s", fb)["engine"] == "dissect"
+
+
 def test_coverage_counts_match_pathlib_glob(tmp_path):
     """The shared globs module: the coverage regexes find what the EZ steps' pathlib glob finds."""
     from dfir.eztools import catalog
@@ -436,6 +450,28 @@ def test_open_in_rejects(case_root, tmp_path, monkeypatch, tool, rel, status):
     r = call(api, "POST", "/api/cases/case%20t/open", body=json.dumps({"tool": tool, "path": rel}).encode())
     assert r.status == status
     assert launch.calls == []
+
+
+def test_open_in_ezviewer_refuses_evidence_and_extracted_files(case_root, tmp_path, monkeypatch):
+    case_dir = _tool_case(case_root)
+    for rel in ("01_evidence/attacker.docx", "02_extracted/HOST1/C/Users/x/note.txt", "02_Extracted/h/y.pdf"):
+        p = case_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"synthetic")
+    ok = case_dir / "03_parsed" / "HOST1" / "summary.txt"
+    ok.write_text("analysis output", encoding="utf-8")
+    exe = _gui_ok(monkeypatch, tmp_path)
+    launch = _Launch()
+    api = _api(case_root, tmp_path, launcher=launch)
+    for rel in ("01_evidence/attacker.docx", "02_extracted/HOST1/C/Users/x/note.txt", "02_Extracted/h/y.pdf"):
+        with pytest.raises(openin.OpenError) as ei:
+            openin.open_in(case_dir, "EZViewer", rel, _settings(tmp_path), launcher=launch)
+        assert ei.value.status == 403 and "only opens analysis outputs" in ei.value.detail
+        r = call(api, "POST", "/api/cases/case%20t/open", body=json.dumps({"tool": "EZViewer", "path": rel}).encode())
+        assert r.status == 403
+    assert launch.calls == []
+    openin.open_in(case_dir, "EZViewer", "03_parsed/HOST1/summary.txt", _settings(tmp_path), launcher=launch)
+    assert launch.calls == [(exe, ok.resolve())]
 
 
 def test_open_in_unavailable_and_not_windows(case_root, tmp_path, monkeypatch):

@@ -9,6 +9,8 @@ Only the evidence is read. Every file written is declared as an output; the inde
 from __future__ import annotations
 
 import fnmatch
+import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -169,6 +171,15 @@ class ExtractTriage:
     root_what = "system volume"
     named_streams = True  # `file:stream` targets (e.g. $Extend/$UsnJrnl:$J) are NTFS named streams
 
+    def resume_key(self, item, settings) -> str:
+        """What the extraction depends on besides the image: the triage targets this class reads
+        (``targets_setting``; the Linux subclass has its own) and the per-file size cap. A change
+        runs it again, and the steps that follow its output after it."""
+        targets = [str(t) for t in getattr(settings, self.targets_setting, None) or ()]
+        blob = json.dumps({"targets": targets, "max_bytes": getattr(settings, "extract_max_bytes", None)},
+                          sort_keys=True)
+        return f"extract:{self.targets_setting}:{hashlib.sha256(blob.encode('utf-8')).hexdigest()[:16]}"
+
     def _start_notes(self, ctx) -> list[str]:
         """Notes the step always starts with (none: $UsnJrnl:$J is extracted as a target, and a
         missing journal gets its own per-drive note)."""
@@ -232,13 +243,13 @@ class ExtractTriage:
                 segs = [s for s in pat.split("/") if s]
                 try:
                     hits = list(_walk(root, segs, []))
+                    if (stream == "$J" and not hits and pat.lower() == "$extend/$usnjrnl"
+                            and _NO_USN.format(drive=drive) not in notes
+                            and any(_walk(root, ["$MFT"], []))):  # NTFS volume without a journal
+                        notes.append(_NO_USN.format(drive=drive))
                 except Exception as e:  # noqa: BLE001
                     notes.append(f"{self._in_image(drive, [pat])} not searched: {e}")
                     continue
-                if (stream == "$J" and not hits and pat.lower() == "$extend/$usnjrnl"
-                        and _NO_USN.format(drive=drive) not in notes
-                        and any(_walk(root, ["$MFT"], []))):  # NTFS volume without a journal
-                    notes.append(_NO_USN.format(drive=drive))
                 for node, rel in hits:
                     exact = f"{drive}/{'/'.join(rel)}{':' + stream if stream else ''}"
                     if exact in matched:  # same file matched by overlapping patterns

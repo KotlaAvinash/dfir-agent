@@ -80,3 +80,15 @@ def test_run_tool_never_raises(tmp_path):
     d = spaced(tmp_path)
     run = run_tool([str(d / "no such tool.exe")], cwd=d, log_path=d / "x.log", timeout_s=5)
     assert run.returncode is None and run.timed_out is False and run.error
+
+
+def test_run_tool_drops_capa_save_workspace_from_the_child_environment(tmp_path, monkeypatch):
+    d = spaced(tmp_path)
+    monkeypatch.setenv("CAPA_SAVE_WORKSPACE", "1")  # would make capa/FLOSS write .viv files beside evidence
+    monkeypatch.setenv("DFIR_KEEP_ME", "kept")
+    script = write_py_tool(d, "envdump", 'import os\nprint(os.environ.get("CAPA_SAVE_WORKSPACE", "absent"), '
+                                         'os.environ.get("DFIR_KEEP_ME", "absent"))\n')
+    out = d / "env.txt"
+    run = run_tool([sys.executable, str(script)], cwd=d, log_path=d / "t.log", timeout_s=60, stdout_path=out)
+    assert run.returncode == 0
+    assert out.read_text(encoding="utf-8").split() == ["absent", "kept"]

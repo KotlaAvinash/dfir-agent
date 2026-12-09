@@ -216,11 +216,16 @@ class ToolBox:
             takes = "a file" if e.run.input_flag_mode in ("file", "each_file") else "a folder or one file"
             lines.append(f"- {e.name}: {e.description or 'no description'}; takes {takes}"
                          + (f"; options: {opts}" if opts else ""))
+        if any(s.name == "sql" for s in self._specs):
+            find = ("find extracted files with `SELECT path, extracted_path FROM artifacts` "
+                    "(use extracted_path).")
+        else:  # no sql tool in this toolbox: the other lookups name the files
+            find = ("find extracted files with evidence_register (the evidence and its extraction) or "
+                    "step_results (what each step extracted).")
         desc = ("Run one allowlisted analysis tool on one case file or folder. Available tools:\n"
                 + "\n".join(lines) + "\n"
                 "input_path is relative to the case folder and must lie under "
-                + ", ".join(TOOL_RUN_ROOTS) + "; find extracted files with "
-                "`SELECT path, extracted_path FROM artifacts` (use extracted_path). Folder inputs are "
+                + ", ".join(TOOL_RUN_ROOTS) + "; " + find + " Folder inputs are "
                 "scanned recursively, so give the narrowest folder that holds what you need. options is an "
                 "object of the tool's options only (int: 0-100000; token: letters, digits, _ . , -; "
                 "text: plain text; bool: true/false; batch: a file name from RECmd's BatchExamples). "

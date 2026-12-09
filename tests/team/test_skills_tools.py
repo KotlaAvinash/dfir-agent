@@ -34,7 +34,8 @@ EMITTED = {
     "registry.autoruns", "registry.program_execution", "registry.services", "registry.threat_hunting",
     "registry.user_activity", "registry.installed_software", "registry.system_info", "registry.user_accounts",
     "registry.devices", "registry.network_shares", "registry.cloud_storage", "registry.other",
-    "runkeys", "services", "userassist", "bam",
+    "runkeys", "services", "userassist", "bam", "mru.opensave", "mru.lastvisited", "mru.recentdocs",
+    "mru.run", "mru.acmru", "mru.mstsc", "mru.networkdrive", "mru.msoffice",
     # LECmd, JLECmd, SBECmd, RBCmd (ez_lecmd, ez_jlecmd, ez_sbecmd, ez_rbcmd)
     "lnk", "jumplist.auto", "jumplist.custom", "shellbags", "recyclebin",
     # SrumECmd (ez_srumecmd): sru.<table kind in snake case>; Dissect fallback below

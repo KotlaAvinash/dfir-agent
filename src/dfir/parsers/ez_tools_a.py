@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 from typing import Iterator
 
+from dfir.eztools.catalog import engine_for
 from dfir.parsers.ez_step import _TRUNCATED, EzStep, Invocation, _clear_csvs, _rel, degraded
 from dfir.pipeline.base import StepContext, StepOutput, register
 from dfir.toolreg.argv import fill_args, set_flag
@@ -124,6 +125,18 @@ class EzMFTECmd(EzStep):
                 argv = self.extra_args(argv, ctx=ctx, exe=exe)
                 out.append(Invocation(argv, csv_dir, _rel(files[kind], base), [files[kind]]))
         return out
+
+    def uncovered_keys(self, invs: list[Invocation], ctx: StepContext) -> list[str]:
+        """The wanted ``ez`` keys (mft, usnjrnl) no invocation was built for: the extraction has no
+        file of that kind (a $MFT without $Extend/$J, or the reverse)."""
+        covered = set()
+        for inv in invs:
+            try:
+                covered.add(Path(inv.argv[inv.argv.index("--csvf") + 1]).stem)
+            except (ValueError, IndexError):
+                pass
+        return [k for k in self._wanted(ctx.settings)
+                if engine_for(k, ctx.settings) == "ez" and k not in covered]
 
     def map_csv(self, csv_path: Path, csv_rel: str, evidence_id: str, host: str) -> Iterator[dict]:
         drive = csv_path.parent.parent.name  # <raw>/<drive>/{mft,usn}/<name>.csv

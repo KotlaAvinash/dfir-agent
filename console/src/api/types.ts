@@ -286,6 +286,8 @@ export interface Step {
   /** Case-relative tool log (same as log_path). */
   log?: string | null;
   notes?: string[];
+  /** The engine the step reported ("ez", "dissect-fallback"); null when it reported none. */
+  engine?: string | null;
 }
 
 export type CoverageState = "parsed" | "no_records" | "not_parsed" | "missing" | "failed" | "engine_dissect";

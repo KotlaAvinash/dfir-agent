@@ -1499,3 +1499,40 @@ def test_ez_step_reruns_when_the_extraction_it_follows_reruns(env, monkeypatch):
     run_pipeline(case, manifest, settings, con)  # nothing reran: the EZ step is reused
     runs = [r["args"][0] for r in _custody(case) if r["action"] == "parse"]
     assert runs.count("ez_jle") == 2 and runs.count("extract") == 2
+
+
+def test_extract_triage_resume_key_follows_its_targets_and_caps(tmp_path):
+    from dfir.parsers.extract_triage import ExtractTriage, ExtractTriageLinux
+    item = EvidenceItem("E001", tmp_path / "i")
+    s = Settings(workers=1, tools={})
+    win, lin = ExtractTriage().resume_key(item, s), ExtractTriageLinux().resume_key(item, s)
+    assert win.startswith("extract:triage_targets:") and lin.startswith("extract:linux_triage_targets:")
+    s.triage_targets = [*s.triage_targets, "Windows/Temp/*.dll"]
+    assert ExtractTriage().resume_key(item, s) != win
+    assert ExtractTriageLinux().resume_key(item, s) == lin  # the Linux class reads its own targets
+    s.linux_triage_targets = [*s.linux_triage_targets, "etc/extra.conf"]
+    assert ExtractTriageLinux().resume_key(item, s) != lin
+    k = ExtractTriage().resume_key(item, s)
+    s.extract_max_bytes = {**s.extract_max_bytes, "default": 1}
+    assert ExtractTriage().resume_key(item, s) != k
+    st = __import__("dfir.pipeline.playbooks", fromlist=["PlaybookStep"]).PlaybookStep(
+        id="extract_triage", parser="extract_triage")
+    assert runner._resume_key(item, st, s, {}).startswith("extract:triage_targets:")
+
+
+def test_changed_triage_targets_rerun_extraction_and_its_followers(env):
+    case, manifest, settings, con, pbdir, ev = env
+    _write_pb(pbdir, "t", [("extract_triage", "fake_extract", []), ("ez_like", "follow_parser", ["extract_triage"])])
+
+    def runs(step):
+        return sum(1 for r in _custody(case) if r["action"] == "parse" and r["args"][0] == step)
+
+    run_pipeline(case, manifest, settings, con)
+    assert (runs("extract_triage"), runs("ez_like")) == (1, 1)
+    run_pipeline(case, manifest, settings, con)  # nothing changed: both reused
+    assert (runs("extract_triage"), runs("ez_like")) == (1, 1)
+    settings.triage_targets = [*settings.triage_targets, "Windows/Temp/*.dll"]
+    run_pipeline(case, manifest, settings, con)  # the targets changed: extraction and its follower again
+    assert (runs("extract_triage"), runs("ez_like")) == (2, 2)
+    run_pipeline(case, manifest, settings, con)
+    assert (runs("extract_triage"), runs("ez_like")) == (2, 2)

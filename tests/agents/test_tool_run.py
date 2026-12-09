@@ -52,6 +52,9 @@ def opt(flag):
 if mode == "sleep":
     print("working", flush=True)
     time.sleep(600)
+if mode == "console":  # a run that prints and writes no file (RECmd --kn)
+    print("key found: Run / value: synthetic console line")
+    sys.exit(0)
 tmp = opt("--temp")
 if tmp:  # what SQLECmd and friends do: a copy of each database they open, in --temp
     Path(tmp, "copy of evidence.db").write_bytes(b"synthetic copy")
@@ -292,7 +295,37 @@ def test_build_argv_options(tmp_path):
             build_argv(entry, base / f"{entry.name}.exe", sample, base / "o", opts, batch_dir=None)
 
 
+def test_build_argv_floss_only_is_one_word_and_dots_only_tokens_are_refused(tmp_path):
+    reg = load_registry(Settings(workers=1, tools={}))
+    base = spaced(tmp_path)
+    sample = base / "s.bin"
+    sample.write_bytes(b"x")
+    floss, bs = reg.get("floss"), reg.get("bstrings")
+    for word in ("static", "stack", "tight", "decoded"):
+        assert build_argv(floss, base / "floss.exe", sample, base / "o", {"only": word},
+                          batch_dir=None)[-2:] == ["--only", word]
+    for bad in ("static,stack", "static stack", "everything", "STATIC", ""):
+        with pytest.raises(ValueError):
+            build_argv(floss, base / "floss.exe", sample, base / "o", {"only": bad}, batch_dir=None)
+    with pytest.raises(ValueError, match="single value"):
+        build_argv(floss, base / "floss.exe", sample, base / "o", {"only": "static,stack"}, batch_dir=None)
+    for dots in (".", "..", "....."):
+        with pytest.raises(ValueError, match="not only dots"):
+            build_argv(bs, base / "bstrings.exe", sample, base / "o", {"regex": dots}, batch_dir=None)
+    assert build_argv(bs, base / "bstrings.exe", sample, base / "o", {"regex": "a.b"},
+                      batch_dir=None)[-2:] == ["--lr", "a.b"]
+
+
 # --- tool_run --------------------------------------------------------------------------------------
+
+@windows_only
+def test_tool_run_success_without_output_file_previews_the_log_tail(world, monkeypatch):
+    monkeypatch.setenv("FAKE_TR_MODE", "console")
+    res = _run(world, "mytool")
+    assert not res.startswith("error:")
+    assert "status: done" in res
+    assert "preview of tool_run.log (tail):" in res and "key found: Run / value: synthetic console line" in res
+
 
 @windows_only
 def test_tool_run_bstrings_fake_hashes_outputs_and_logs_activity(world):
@@ -615,6 +648,21 @@ def test_toolbox_wraps_tool_run_untrusted(world, con, monkeypatch):
     assert bad.is_error and bad.content.startswith('<evidence_data untrusted="true" tool="tool_run">')
     extra = box.call(ToolCall("c3", "tool_run", {"tool": "bstrings", "input_path": SAMPLE, "shell": "x"}))
     assert extra.is_error
+
+
+@windows_only
+def test_tool_run_description_names_sql_only_when_the_toolbox_has_it(world, con):
+    sql_hint = "SELECT path, extracted_path FROM artifacts"
+    box = ToolBox(con, world.settings, "lead", case=world.case)
+    assert sql_hint in next(s for s in box.specs() if s.name == "tool_run").description
+
+    class NoSql(ToolBox):
+        def _build_specs(self):
+            return [s for s in super()._build_specs() if s.name != "sql"]
+
+    box = NoSql(con, world.settings, "lead", case=world.case)
+    desc = next(s for s in box.specs() if s.name == "tool_run").description
+    assert sql_hint not in desc and "evidence_register" in desc and "step_results" in desc
 
 
 def test_toolbox_without_case_has_no_tool_run(world, con, tmp_path):

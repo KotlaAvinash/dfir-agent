@@ -62,17 +62,21 @@ def _state(engine: str, found: int, step: dict | None) -> str:
     rows = (step.get("rows") or 0) if step else 0
     if status in ("failed", "interrupted"):
         return "failed"
+    # the step's rows are shared by its keys (MFTECmd: mft and usnjrnl): with no input for this key in
+    # the extraction they are another key's, unless the whole step ran as the Dissect fallback
+    if found == 0 and not (step and step.get("engine") == "dissect-fallback" and rows > 0):
+        return "missing"
     if status in ("done", "partial") and rows > 0:
         return "parsed"
-    if found == 0:
-        return "missing"
     if status in ("done", "partial"):
         return "no_records"
     return "not_parsed"  # input found, but no step ran on it (none, running, or skipped)
 
 
 def _row(key, family, tool, engine, found, step_id, step) -> dict:
-    return {"key": key, "family": family, "tool": tool, "engine": engine, "found": found,
+    # the engine that parsed it, not the configured one, when the tool could not run
+    shown = "dissect-fallback" if (step and step.get("engine") == "dissect-fallback" and engine != "dissect")         else engine
+    return {"key": key, "family": family, "tool": tool, "engine": shown, "found": found,
             "parsed_rows": (step.get("rows") or 0) if step else 0, "step_id": step_id,
             "step_status": step.get("status") if step else None, "state": _state(engine, found, step)}
 

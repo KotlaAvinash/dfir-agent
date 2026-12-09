@@ -122,7 +122,8 @@ tools:
       engine_keys:
         registry:
           dissect_prefixes: [runkeys, services, userassist, bam, mru]
-          fallback: [runkeys, services, userassist, bam]
+          fallback: [runkeys, services, userassist, bam, mru.opensave, mru.lastvisited, mru.recentdocs,
+                     mru.run, mru.acmru, mru.mstsc, mru.networkdrive, mru.msoffice]
 
   - name: LECmd
     kind: cli
@@ -336,6 +337,8 @@ tools:
     authenticode: *ez_signers
     install: {dir: eztools/EZViewer, exe: EZViewer.exe}
     ez:
+      # the console refuses EZViewer on 01_evidence and 02_extracted (attacker documents); only
+      # analysis outputs are opened with it (see dfir.console.openin)
       gui_opens: ["*.txt", "*.csv", "*.log", "*.json", "*.md", "*.pdf", "*.docx", "*.xlsx"]
 
   - name: hasher

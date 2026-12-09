@@ -604,6 +604,23 @@ def test_extract_usnjrnl_absent_on_ntfs_is_a_note(env, sparse_ok):
     assert out.notes.count(_NO_J) == 1
 
 
+def test_extract_mft_probe_error_is_a_note_not_a_failure(env, sparse_ok, monkeypatch):
+    from dfir.parsers import extract_triage as et
+    real, seen = et._walk, []
+
+    def walk(node, segs, rel, depth=0):
+        seen.append([s.lower() for s in segs])
+        if segs == ["$MFT"] and ["$extend", "$usnjrnl"] in seen:  # the probe after the journal pattern
+            raise OSError("probe boom")
+        return real(node, segs, rel, depth)
+
+    monkeypatch.setattr(et, "_walk", walk)
+    out, ctx, ex = _run(env, {"Windows/System32/config/SYSTEM": b"hive", "$MFT": b"m"})
+    assert out.status in ("done", "partial"), out.notes
+    assert any("not searched: probe boom" in n for n in out.notes)
+    assert "C:/$MFT" in [r["path_in_image"] for r in _part(ctx)]  # the rest of the extraction went on
+
+
 def test_extract_usnjrnl_absent_not_ntfs_is_silent(env, sparse_ok):
     out, ctx, ex = _run(env, {"Windows/System32/config/SYSTEM": b"hive"})  # no $MFT: not NTFS
     assert out.status == "done" and [r["path_in_image"] for r in _part(ctx)] == [

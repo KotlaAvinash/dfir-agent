@@ -276,3 +276,20 @@ def test_builtin_registry_files_tracked():
     shipped = {p.name for p in BUILTIN_DIR.glob("*.yaml")}
     assert shipped, BUILTIN_DIR
     assert shipped <= tracked, f"untracked built-in registry files: {sorted(shipped - tracked)}"
+
+
+@pytest.mark.parametrize("arg,reason", [
+    ("-f{input}|calc", "contains forbidden character(s) '|'"),
+    ("-f`calc`", "contains forbidden character(s) '`'"),
+    ("%TEMP%", "contains forbidden character(s) '%'"),
+    ("-f" + chr(0) + "x", "contains forbidden character(s) " + repr(chr(0))),
+    ("{input", "has an unmatched brace"),
+    ("input}", "has an unmatched brace"),
+    ("{{input}", "has an unmatched brace"),
+])
+def test_run_args_rejects_shell_metacharacters_and_unmatched_braces(arg, reason):
+    from dfir.toolreg.registry import _check_arg
+    with pytest.raises(ValueError) as ei:
+        _check_arg(arg)
+    assert reason in str(ei.value) and "run.args item" in str(ei.value)
+    assert _check_arg("{input}") == "{input}"

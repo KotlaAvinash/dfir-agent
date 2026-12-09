@@ -19,6 +19,16 @@ class ToolRun:
     error: str | None
 
 
+# environment variables the child never inherits: capa/FLOSS save a vivisect workspace (a .viv file)
+# next to the sample when this is set, which would write into the evidence folder
+_DROPPED_ENV = frozenset({"CAPA_SAVE_WORKSPACE"})
+
+
+def child_env() -> dict[str, str]:
+    """This process's environment without ``_DROPPED_ENV`` (names compared case-insensitively)."""
+    return {k: v for k, v in os.environ.items() if k.upper() not in _DROPPED_ENV}
+
+
 def _creationflags() -> int:
     if os.name != "nt":
         return 0
@@ -69,7 +79,7 @@ def run_tool(argv: list[str], *, cwd: Path, log_path: Path, timeout_s: float | N
                 kwargs = {"creationflags": _creationflags()} if os.name == "nt" else {"start_new_session": True}
                 proc = subprocess.Popen([str(a) for a in argv], cwd=str(cwd), shell=False,
                                         stdin=subprocess.DEVNULL, stdout=out if out is not None else log,
-                                        stderr=log, **kwargs)
+                                        stderr=log, env=child_env(), **kwargs)
                 try:
                     rc = proc.wait(timeout=timeout_s)
                 except subprocess.TimeoutExpired:

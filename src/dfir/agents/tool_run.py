@@ -38,6 +38,8 @@ _INT_MAX = 100000
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_.,-]{1,64}")
 _IDS_RE = re.compile(r"[0-9,]{1,64}")
 _IDS_OPTIONS = ("include_ids", "exclude_ids")
+# token options that take exactly one of a fixed set of words ((tool, option) -> the words)
+_ENUM_OPTIONS = {("floss", "only"): ("static", "stack", "tight", "decoded")}
 _TEXT_MAX = 256
 # Built-in EZ tools whose template reads a folder (-d {input_dir}) but that also take one file with
 # -f. SBECmd is the exception: it only reads folders, so a single hive becomes its parent folder.
@@ -144,9 +146,12 @@ def _option_value(entry: ToolEntry, opt: str, kind: str, value, exe: Path,
         raise ValueError(f"{bad} must not start with '-'")
     if kind == "token":
         rx = _IDS_RE if opt in _IDS_OPTIONS else _TOKEN_RE
-        if not rx.fullmatch(value):
-            what = "digits and commas" if opt in _IDS_OPTIONS else "1-64 of A-Z a-z 0-9 _ . , -"
+        if not rx.fullmatch(value) or (opt not in _IDS_OPTIONS and not value.strip(".")):
+            what = "digits and commas" if opt in _IDS_OPTIONS else                 "1-64 of A-Z a-z 0-9 _ . , - (not only dots)"
             raise ValueError(f"{bad} must be {what}")
+        words = _ENUM_OPTIONS.get((entry.name.lower(), opt))
+        if words is not None and value not in words:
+            raise ValueError(f"{bad} must be one single value of {', '.join(words)} (no lists)")
         return value
     if kind == "text":
         if not value or len(value) > _TEXT_MAX or any(ord(c) < 32 or ord(c) == 127 for c in value):
@@ -538,10 +543,12 @@ def _run(case_dir: Path, settings, tool, input_path, options, *, agent, activity
     lines += [f"note: {n}" for n in notes]
     for p, pv in preview.items():
         lines += ["", f"preview of {p.name}:", pv]
-    if status != "done":
+    if status != "done" or not preview:
+        # a failed run, or a successful one that wrote no file besides the log (RECmd --kn prints to
+        # the console): the log is all there is to show
         tail = _scrub(_log_tail(log), case_dir, settings, exe)
         if tail:
-            lines += ["", "tool log (tail):", tail]
+            lines += ["", "tool log (tail):" if status != "done" else f"preview of {_LOG} (tail):", tail]
     return status != "failed", "\n".join(lines)
 
 

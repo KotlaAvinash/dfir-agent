@@ -245,6 +245,10 @@ class Settings:
         if not isinstance(b, str) or b in ("", ".", "..") or any(c in b for c in "/\\:\0"):
             raise ValueError(f"settings: ez_recmd_batch must be a bare file name (a batch file in RECmd's "
                              f"BatchExamples folder), not {b!r}")
+        for fname in ("tool_run_timeout_s", "yara_max_file_bytes"):
+            v = getattr(self, fname)
+            if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                raise ValueError(f"settings: {fname} must be a positive integer, not {v!r}")
         if not isinstance(self.yara_rule_sets, list) or not all(
                 isinstance(n, str) and n.strip() for n in self.yara_rule_sets):
             raise ValueError("settings: yara_rule_sets must be a list of rule-set names")
@@ -283,7 +287,8 @@ def load_settings(path: Path) -> Settings:
         p = Path(str(data["tools_dir"])).expanduser()
         data["tools_dir"] = p if p.is_absolute() else root / p
     if data.get("user_tools_dir"):
-        data["user_tools_dir"] = Path(str(data["user_tools_dir"])).expanduser()
+        p = Path(str(data["user_tools_dir"])).expanduser()
+        data["user_tools_dir"] = p if p.is_absolute() else root / p
     else:
         data["user_tools_dir"] = path.parent / "tools"
     mh = data.get("media_hash", "auto")

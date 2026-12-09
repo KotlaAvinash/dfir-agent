@@ -906,6 +906,9 @@ def run_pipeline(case: Case, manifest: Manifest, settings: Settings, con,
                                    duplicates=len(out.artifacts.get("duplicates") or {}))
             else:
                 details = {"rows_loaded": rows_loaded, "notes": notes, "timeout_s": step_timeout(st)}
+                engine = out.artifacts.get("engine") if isinstance(out.artifacts, dict) else None
+                if isinstance(engine, str):
+                    details["engine"] = engine
                 if verdict is not None:
                     details.update(acquisition_match=verdict, media_hashes=acquisition.media_hashes(item),
                                    acquisition_hashes=dict(item.acquisition_hashes),

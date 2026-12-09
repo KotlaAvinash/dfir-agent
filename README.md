@@ -302,7 +302,8 @@ The folder holds the tool archives under their download names (`PECmd.zip`, `WxT
 archives are verified exactly as downloads are. `-EzToolsZipDir` is an older name for `-Offline`;
 a relative path is taken from the current folder. With `-Offline` nothing is downloaded for the
 tools: a missing Hayabusa is taken only from the folder (`hayabusa-4.5.1-win-x64.zip`, or a
-bundle's `hayabusa\`), checked against the same pinned SHA-256, and its rules only from a bundle.
+bundle's `hayabusa\`), checked against the same pinned SHA-256, and its rules from the folder's `rules\` or
+`hayabusa\rules\` (a bundle has the latter).
 Without a `wheels` folder the Python packages still come from PyPI.
 
 **Bundles.** On a machine with internet, `dfir tools bundle --out D:\dfir-bundle.zip` writes one

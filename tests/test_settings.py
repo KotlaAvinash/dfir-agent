@@ -173,6 +173,15 @@ def test_memory_limit_overflow_rejected_naming_field():
             Settings(workers=1, tools={}, loader_memory_limit=bad)
 
 
+@pytest.mark.parametrize("field", ["tool_run_timeout_s", "yara_max_file_bytes"])
+@pytest.mark.parametrize("bad", [0, -5, 1.5, "600", True, None])
+def test_positive_int_tool_settings_are_enforced(field, bad):
+    from dfir.settings import Settings
+    with pytest.raises(ValueError, match=field):
+        Settings(workers=1, tools={}, **{field: bad})
+    assert getattr(Settings(workers=1, tools={}, **{field: 7}), field) == 7
+
+
 def test_tool_settings_defaults_and_relative_dir(tmp_path):
     from dfir.eztools.catalog import DEFAULT_ARTIFACT_ENGINE
     from dfir.settings import DEFAULT_ARTIFACT_CATEGORIES, Settings
@@ -193,7 +202,10 @@ def test_tool_settings_defaults_and_relative_dir(tmp_path):
     assert s.user_tools_dir == tmp_path / "config" / "tools"
     assert s.artifact_engine == {**DEFAULT_ARTIFACT_ENGINE, "prefetch": "dissect"}
     f.write_text("workers: 1\nuser_tools_dir: my tools\n", encoding="utf-8")
-    assert load_settings(f).user_tools_dir == Path("my tools")
+    assert load_settings(f).user_tools_dir == tmp_path / "my tools"  # relative: against the repo root
+    absolute = tmp_path / "abs tools"
+    f.write_text(f"workers: 1\nuser_tools_dir: '{absolute.as_posix()}'\n", encoding="utf-8")
+    assert load_settings(f).user_tools_dir == absolute
     f.write_text("workers: 1\nartifact_engine:\n  prefetch: sometimes\n", encoding="utf-8")
     with pytest.raises(ValueError, match="artifact_engine"):
         load_settings(f)

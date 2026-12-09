@@ -393,6 +393,34 @@ def test_record_hayabusa(d, monkeypatch):
     assert (missing.ok, missing.action) == (False, "skipped")
 
 
+def test_record_hayabusa_records_the_cached_zip(d, monkeypatch):
+    from dfir import deps
+    root = d / "root"
+    exe = root / "hayabusa" / "hayabusa.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ hayabusa")
+    monkeypatch.setattr(inst, "_hayabusa_version", lambda exe: "4.5.1")
+    settings = settings_for(root, tools={"hayabusa": exe})
+    # no cached zip: said so, archive md5 not recorded
+    res = inst.record_hayabusa(settings)
+    assert res.ok
+    e = read_lock(root)["tools"]["hayabusa"]
+    assert e["archive"] is None and e["archive_md5"] is None
+    assert "release zip not cached in" in e["runs_detail"]
+    # a verified zip in the cache (the pin patched to its hash): name, sha256 and md5 recorded
+    blob = b"PK synthetic hayabusa zip"
+    monkeypatch.setattr(deps, "HAYABUSA_ZIP_SHA256", {"windows": sha256(blob), "linux": sha256(blob)})
+    cache = root / ".cache" / "hayabusa"
+    cache.mkdir(parents=True)
+    (cache / "hayabusa-4.5.1-win-x64.zip").write_bytes(blob)
+    (cache / "hayabusa-4.5.0-win-x64.zip").write_bytes(b"PK other")  # not the pinned one
+    assert inst.record_hayabusa(settings).action == "updated"
+    e = read_lock(root)["tools"]["hayabusa"]
+    assert e["archive"] == "hayabusa-4.5.1-win-x64.zip" and e["archive_sha256"] == sha256(blob)
+    assert e["archive_md5"] == md5(blob) and e["runs_detail"] == ""
+    assert inst.record_hayabusa(settings).action == "unchanged"
+
+
 def test_sync_maps_runs_sync(d, monkeypatch):
     settings = _world(d, monkeypatch, extra=[
         {"name": "EvtxECmd", "kind": "cli",

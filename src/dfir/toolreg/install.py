@@ -819,19 +819,26 @@ def record_hayabusa(settings) -> InstallResult:
         transport = deps.hayabusa_install_info(deps._hayabusa_cache(settings)).get("transport")
         transport = transport if transport in ("urllib", "curl") else None
         via = "; via Windows curl (Python TLS verification failed)" if transport == "curl" else ""
+        # the verified release zip deps' installer kept in the cache (same check as fetch_hayabusa_zip)
+        cache = deps._hayabusa_cache(settings)
+        zip_path = deps.cached_hayabusa_zip(cache, os_name)
+        arc_sha, arc_md5 = _hashes(zip_path) if zip_path is not None else (deps.HAYABUSA_ZIP_SHA256.get(os_name), None)
+        detail = "" if zip_path is not None else f"release zip not cached in {cache}: its md5 is not recorded"
         with _root_lock(root):
             prev = lock_entry(root, name)
             if prev and (prev.get("exe_sha256"), prev.get("version"), prev.get("rules_fingerprint"),
-                         prev.get("transport")) == (sha, version, fingerprint, transport):
+                         prev.get("transport"), prev.get("archive"), prev.get("archive_md5"),
+                         prev.get("runs_detail")) == (sha, version, fingerprint, transport,
+                                                      zip_path.name if zip_path else None, arc_md5, detail):
                 return InstallResult(name, True, "unchanged", f"{version} already recorded{via}")
             write_lock_entry(root, name, {
                 "name": name, "kind": "cli", "version": version, "source": "deps",
                 "url": f"https://github.com/{deps.HAYABUSA_REPO}/releases/tag/{deps.HAYABUSA_TAG}",
-                "etag": None, "transport": transport, "archive": None,
-                "archive_sha256": deps.HAYABUSA_ZIP_SHA256.get(os_name),
-                "archive_md5": None, "path": _rel(exe.parent, root), "exe": exe.name, "exe_sha256": sha,
+                "etag": None, "transport": transport,
+                "archive": zip_path.name if zip_path else None, "archive_sha256": arc_sha,
+                "archive_md5": arc_md5, "path": _rel(exe.parent, root), "exe": exe.name, "exe_sha256": sha,
                 "exe_md5": md5, "verified_by": "sha256:pinned-release (dfir.deps installer)",
-                "signature": None, "runtime": "none", "runs": None, "runs_detail": "", "rules_files": None,
+                "signature": None, "runtime": "none", "runs": None, "runs_detail": detail, "rules_files": None,
                 "rules_fingerprint": fingerprint, "installed_utc": _now()})
         return InstallResult(name, True, "updated" if prev else "installed",
                              f"{version}; rules {fingerprint[:12]}{via}")

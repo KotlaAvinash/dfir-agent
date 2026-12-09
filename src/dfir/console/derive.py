@@ -361,6 +361,7 @@ def steps(run_recs: list[dict], case_dir: Path, live: bool, now: datetime | None
             "evidence_id": evidence_id,
             "status": status,
             "rows": _int_or_none(det.get("rows_loaded")),
+            "engine": det.get("engine") if isinstance(det.get("engine"), str) else None,
             "elapsed_s": elapsed,
             "timeout_s": _int_or_none(det.get("timeout_s")),
             "command": list(src.get("command") or []),
@@ -526,9 +527,10 @@ def _limitation_note(note: str) -> bool:
 
 def processing_status(item_steps: list[dict]) -> str:
     """parsed | parsed_with_limitations | failed | not_started, from an item's examination steps'
-    final statuses: all ok -> parsed; any partial, a done step with a limitation note, or a mix with
-    failed/interrupted/skipped steps -> parsed_with_limitations; all failed -> failed; none (or
-    only skipped: nothing was processed) -> not_started."""
+    final statuses: all ok -> parsed; any partial, a done step with a limitation note, ok steps
+    mixed with failed/interrupted steps, or ok steps next to skipped ones -> parsed_with_limitations;
+    every non-skipped step failed/interrupted -> failed (skipped steps are ignored, so failed plus
+    skipped is failed); none (or only skipped: nothing was processed) -> not_started."""
     final = [s for s in item_steps if s.get("status") in FINAL_STATUSES]
     skipped = [s for s in final if s["status"] == "skipped"]
     final = [s for s in final if s["status"] != "skipped"]

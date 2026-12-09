@@ -198,6 +198,20 @@ def hayabusa_offline_dirs(offline_dir: Path) -> list[Path]:
     return [offline_dir / "hayabusa", offline_dir]
 
 
+def cached_hayabusa_zip(cache_dir: Path, os_name: str | None = None) -> Path | None:
+    """The verified pinned Hayabusa zip already in `cache_dir` (sha256 equal to the pin), else None.
+    Never downloads."""
+    os_name = os_name or _detect_os()
+    pattern, _glob, _final = _hayabusa_layout(os_name)
+    pat, expected = re.compile(pattern), HAYABUSA_ZIP_SHA256[os_name]
+    cache_dir = Path(cache_dir)
+    if cache_dir.is_dir():
+        for p in sorted(cache_dir.iterdir()):
+            if p.is_file() and pat.search(p.name) and _file_sha256(p) == expected:
+                return p
+    return None
+
+
 def fetch_hayabusa_zip(cache_dir: Path, *, opener=urllib.request.urlopen, os_name: str | None = None,
                        offline_dir: Path | None = None) -> Path:
     """The pinned Hayabusa release zip, verified against HAYABUSA_ZIP_SHA256. With `offline_dir`:
@@ -224,10 +238,9 @@ def fetch_hayabusa_zip(cache_dir: Path, *, opener=urllib.request.urlopen, os_nam
         raise RuntimeError(f"no Hayabusa {HAYABUSA_TAG} zip in {offline_dir} (or its hayabusa folder); "
                            f"use a bundle from `dfir tools bundle`, or run dfir doctor --fix online")
     cache_dir = Path(cache_dir)
-    if cache_dir.is_dir():
-        for p in sorted(cache_dir.iterdir()):
-            if p.is_file() and pat.search(p.name) and _file_sha256(p) == expected:
-                return p
+    cached = cached_hayabusa_zip(cache_dir, os_name)
+    if cached is not None:
+        return cached
     archive, transport = download_release_asset_with_transport(HAYABUSA_REPO, pattern, cache_dir,
                                                                opener=opener, tag=HAYABUSA_TAG)
     got = _file_sha256(archive)
